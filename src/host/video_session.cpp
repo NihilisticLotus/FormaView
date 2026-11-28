@@ -463,6 +463,7 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
   auto start = QByteArray::number(
       QSettings().value(resumeKey(path), 0).toDouble(), 'f', 6);
   option("start", start.constData());
+  if (repeatCurrent_) option("loop-file", "inf");
 #ifdef FORMAVIEW_INDEXED_VIDEO
   e->index = VideoIndex::open(path);
   if (e->index) {
@@ -908,6 +909,16 @@ void VideoSession::step(bool forward) {
   command({forward ? "frame-step" : "frame-back-step"});
 }
 void VideoSession::setOption(const QString &name, const QVariant &value) {
+  if (name == "loop-file") {
+    if (engine_ && api().set_property_string(engine_->handle, "loop-file", value.toString().toUtf8().constData()) >= 0) {
+      const bool repeat = value.toString() == "inf";
+      if (repeat != repeatCurrent_) {
+        repeatCurrent_ = repeat;
+        emit repeatCurrentChanged();
+      }
+    }
+    return;
+  }
   if (name == "sid" && engine_) engine_->chooseSubtitle = false;
   if (name == "pause" && value.toString() == "yes")
     resumeAfterAlign_ = false;
@@ -915,7 +926,7 @@ void VideoSession::setOption(const QString &name, const QVariant &value) {
       "pause",   "volume",     "mute",           "speed",
       "sid",     "aid",        "sub-visibility", "sub-delay",
       "chapter", "brightness", "contrast",       "saturation",
-      "sharpen", "loop-file",  "audio-spdif",    "video-unscaled"};
+      "sharpen", "audio-spdif", "video-unscaled"};
   if (name == "chapter") {
     bool ok = false;
     const int chapter = value.toInt(&ok);

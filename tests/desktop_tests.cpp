@@ -1178,6 +1178,93 @@ private slots:
     finish();
     QTRY_VERIFY_WITH_TIMEOUT(session->status().value("eof-reached").toBool(), 8000);
   }
+  void videoPlaybackModeButton() {
+    QTemporaryDir media(root_ + "/playback-mode-XXXXXX");
+    QVERIFY(media.isValid());
+    const auto first = media.filePath("01.mp4"), last = media.filePath("02.mp4");
+    const auto clip = QFINDTESTDATA("fixtures/seek-clock.mp4");
+    QVERIFY(QFile::copy(clip, first));
+    QVERIFY(QFile::copy(clip, last));
+    auto *prefs = engine_->singletonInstance<QObject *>("FormaView.TestUI", "VideoPreferences");
+    QVERIFY(prefs);
+    const auto savedAuto = prefs->property("autoPlayNext"), savedList = prefs->property("loopPlaylist");
+    const auto originalSize = window_->size();
+    const auto restore = qScopeGuard([&] {
+      desktop_->clearAsset();
+      prefs->setProperty("autoPlayNext", savedAuto);
+      prefs->setProperty("loopPlaylist", savedList);
+      window_->resize(originalSize);
+    });
+    prefs->setProperty("autoPlayNext", false);
+    prefs->setProperty("loopPlaylist", false);
+    window_->resize(1280, 800);
+    desktop_->openPath(first);
+    QTRY_VERIFY(item("videoSession"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    auto *pane = item("videoPlayerPane");
+    QVERIFY(session && pane);
+    if (!QFileInfo::exists(QCoreApplication::applicationDirPath() + "/libmpv-2.dll"))
+      QSKIP("Playback assertions require the optional libmpv runtime");
+    const auto click = [&](const char *name) {
+      QVERIFY(QMetaObject::invokeMethod(pane, "revealControls"));
+      QSignalSpy rendered(window_, &QQuickWindow::frameSwapped);
+      window_->update();
+      QVERIFY(rendered.wait(3000));
+      auto *control = item(name);
+      QVERIFY2(control && control->isEnabled(), name);
+      QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
+                        control->mapToScene(control->boundingRect().center()).toPoint());
+    };
+    const auto icon = [&](const QString &expected) {
+      QVERIFY(QMetaObject::invokeMethod(pane, "revealControls"));
+      QTRY_VERIFY(item("videoPlaybackModeButton"));
+      QCOMPARE(item("videoPlaybackModeButton")->property("iconName").toString(), "playback-" + expected);
+      QVERIFY(QFile::exists(":/formaview/icons/normal/playback-" + expected + ".svg"));
+    };
+    const auto finish = [&] {
+      QTRY_COMPARE_WITH_TIMEOUT(session->status().value("duration").toDouble(), 60., 10000);
+      session->setOption("pause", "yes");
+      QTRY_VERIFY(session->status().value("pause").toBool());
+      session->seek(58., false);
+      QTRY_VERIFY(!session->seekPending() && session->status().value("time-pos").toDouble() == 58.);
+      session->setOption("pause", "no");
+    };
+    QTRY_COMPARE_WITH_TIMEOUT(session->status().value("duration").toDouble(), 60., 10000);
+    icon("stop-at-end");
+    click("videoPlaybackModeButton");
+    icon("sequential");
+    finish();
+    QTRY_COMPARE_WITH_TIMEOUT(session->source(), last, 8000);
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("eof-reached").toBool(), 8000);
+    QCOMPARE(session->source(), last);
+    click("videoFullscreenButton");
+    QTRY_COMPARE(window_->visibility(), QWindow::FullScreen);
+    click("videoLayoutToggle");
+    QTRY_VERIFY(pane->property("simple").toBool());
+    icon("sequential");
+    click("videoPlaybackModeButton");
+    icon("repeat-list");
+    finish();
+    QTRY_COMPARE_WITH_TIMEOUT(session->source(), first, 8000);
+    click("videoPlaybackModeButton");
+    icon("repeat-one");
+    QTRY_COMPARE(session->status().value("loop-file").toString(), QString("inf"));
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("time-pos").toDouble() < 3., 8000);
+    QCOMPARE(session->source(), first);
+    click("videoLayoutToggle");
+    click("videoFullscreenButton");
+    QTest::keyClick(window_, Qt::Key_Down, Qt::AltModifier);
+    QTRY_COMPARE(session->source(), last);
+    QTRY_COMPARE(session->status().value("loop-file").toString(), QString("inf"));
+    icon("repeat-one");
+    click("videoPlaybackModeButton");
+    icon("sequential");
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("eof-reached").toBool(), 8000);
+    QCOMPARE(session->source(), last);
+  }
   void videoReplayAndSpaceAfterControlClick() {
     QTemporaryDir media(root_ + "/video-replay-XXXXXX");
     QVERIFY(media.isValid());

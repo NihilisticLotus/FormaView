@@ -21,6 +21,16 @@ FocusScope {
     readonly property real duration: Number(stateMap.duration || 0)
     readonly property real speed: Number(stateMap.speed || 1)
     readonly property bool paused: !!stateMap.pause
+    readonly property string playbackMode: video.repeatCurrent ? "repeat-one"
+        : VideoPreferences.loopPlaylist ? "repeat-list"
+        : VideoPreferences.autoPlayNext ? "sequential" : "stop-at-end"
+    function cyclePlaybackMode() {
+        const current = playbackMode
+        video.setOption("loop-file", current === "repeat-list" ? "inf" : "no")
+        VideoPreferences.loopPlaylist = current === "sequential"
+        VideoPreferences.autoPlayNext = current !== "repeat-list"
+        focusPlayback()
+    }
     property real a: -1
     property real b: -1
     property string notice: ""
@@ -262,6 +272,17 @@ FocusScope {
         hint: (root.simple ? qsTr("切换到标准界面") : qsTr("切换到简易界面")) + KeyBindings.hint("simpleControls")
         onClicked: root.toggleControlsLayout()
     }
+    component PlaybackModeButton: Tool {
+        objectName: "videoPlaybackModeButton"
+        quiet: true
+        iconName: "playback-" + root.playbackMode
+        readonly property string modeName: root.playbackMode === "repeat-one"
+            ? Theme.t("单文件循环", "Repeat one", "單檔循環") : root.playbackMode === "repeat-list"
+            ? Theme.t("列表循环", "Repeat playlist", "清單循環") : root.playbackMode === "sequential"
+            ? Theme.t("顺序播放", "Sequential playback", "順序播放") : Theme.t("播完停止", "Stop at end", "播完停止")
+        hint: Theme.t("播放模式：%1（点击切换）", "Playback mode: %1 (click to switch)", "播放模式：%1（點擊切換）").arg(modeName)
+        onClicked: root.cyclePlaybackMode()
+    }
     component ShotButton: Tool {
         objectName: "videoShotButton"
         quiet: true
@@ -436,7 +457,7 @@ FocusScope {
             source: root.source
             onPlaybackFinished: {
                 if (!root.visible || !(VideoPreferences.autoPlayNext || VideoPreferences.loopPlaylist)
-                    || root.stateMap["loop-file"] === "inf" || (root.a >= 0 && root.b > root.a))
+                    || video.repeatCurrent || (root.a >= 0 && root.b > root.a))
                     return
                 const next = root.playlistController?.nextVideoAfterPlayback(video.source, VideoPreferences.loopPlaylist)
                 if (next === video.source && next) video.togglePause()
@@ -631,7 +652,7 @@ FocusScope {
             }
             GridLayout {
                 id: rows
-                columns: root.simple ? 10 : 1
+                columns: root.simple ? 11 : 1
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
@@ -721,6 +742,7 @@ FocusScope {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 2
                         LayoutToggle { visible: root.canSwitchControls }
+                        PlaybackModeButton {}
                         ShotButton { visible: root.canSwitchControls || (root.paused && !bar.compact) }
                     }
                     RowLayout {
@@ -835,6 +857,7 @@ FocusScope {
                     onClicked: subtitleMenu.open()
                 }
                 ShotButton { visible: root.simple }
+                PlaybackModeButton { visible: root.simple }
                 MuteButton { visible: root.simple }
                 PlayerVolume {
                     id: simpleVolume
@@ -1076,7 +1099,7 @@ FocusScope {
                     }
                     OptionCheck {
                         text: qsTr("单文件循环")
-                        checked: root.stateMap["loop-file"] === "inf"
+                        checked: video.repeatCurrent
                         onToggled: video.setOption("loop-file", checked ? "inf" : "no")
                     }
                     OptionCheck {

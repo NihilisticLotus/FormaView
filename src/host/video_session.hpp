@@ -15,6 +15,7 @@ struct VideoReviewFrame;
 class VideoSession : public QQuickItem {
   Q_OBJECT
   Q_PROPERTY(QString source READ source WRITE setSource NOTIFY sourceChanged)
+  Q_PROPERTY(bool repeatCurrent READ repeatCurrent NOTIFY repeatCurrentChanged)
   Q_PROPERTY(QVariantMap status READ status NOTIFY statusChanged)
   Q_PROPERTY(QVariantList tracks READ tracks NOTIFY tracksChanged)
   Q_PROPERTY(QVariantMap playbackInfo READ playbackInfo NOTIFY playbackInfoChanged)
@@ -25,6 +26,7 @@ public:
   explicit VideoSession(QQuickItem *parent = nullptr);
   ~VideoSession() override;
   QString source() const { return source_; }
+  bool repeatCurrent() const { return repeatCurrent_; }
   QVariantMap status() const { return status_; }
   QVariantList tracks() const { return status_.value("track-list").toList(); }
   QVariantMap playbackInfo() const { return playbackInfo_; }
@@ -55,6 +57,7 @@ public:
 signals:
   void shortcutPressed(const QString &action);
   void sourceChanged();
+  void repeatCurrentChanged();
   void statusChanged();
   void playbackFinished();
   void tracksChanged();
@@ -79,6 +82,7 @@ private:
   QVariantMap playbackBindings_;
   QPointer<QQuickWindow> shortcutWindow_;
   bool background_ = false;
+  bool repeatCurrent_ = false;
   std::unique_ptr<QWindow> backgroundTarget_;
   QTimer alignmentTimer_;
   QTimer prefetchTimer_;
