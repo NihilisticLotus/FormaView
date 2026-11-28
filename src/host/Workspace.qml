@@ -131,7 +131,7 @@ Item {
     Shortcut { sequence: KeyBindings.binding("address"); enabled: !root.settingsVisible && (!root.editing() || sequence === "Ctrl+L"); onActivated: root.openAddress() }
     Shortcut { sequence: KeyBindings.binding("back"); enabled: !root.settingsVisible && !root.editing(); onActivated: root.controller.history(-1) }
     Shortcut { sequence: KeyBindings.binding("forward"); enabled: !root.settingsVisible && !root.editing(); onActivated: root.controller.history(1) }
-    Shortcut { sequence: KeyBindings.binding("parent"); enabled: !root.settingsVisible && !root.editing(); onActivated: root.controller.parentDirectory() }
+    Shortcut { sequence: KeyBindings.binding("parent"); enabled: !root.videoWorkspace && !root.settingsVisible && !root.editing(); onActivated: root.controller.parentDirectory() }
     Connections {
         target: root.controller
         function onExplorerFileOpened() { root.navigate("assets") }

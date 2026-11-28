@@ -56,6 +56,7 @@ signals:
   void shortcutPressed(const QString &action);
   void sourceChanged();
   void statusChanged();
+  void playbackFinished();
   void tracksChanged();
   void playbackInfoChanged();
   void errorChanged();
@@ -93,6 +94,7 @@ private:
   bool customOutput_ = false;
   QSet<QString> outputAdjustments_;
   double requestedStep_ = -1;
+  bool pausedNavigation_ = false;
   std::optional<double> pendingSeekTarget_;
   quint64 pendingSeekRequest_ = 0;
   quint64 positionQuery_ = 0;

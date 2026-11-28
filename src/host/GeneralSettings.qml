@@ -12,7 +12,7 @@ Item {
     readonly property bool dirty: JSON.stringify(draft) !== savedSnapshot
     function reset(): void {
         controller.refreshExplorerPreferences()
-        draft = {shortcuts: KeyBindings.overrides, reuseImageWindow: controller.preferences.reuseImageWindow !== false, reuseModelWindow: controller.preferences.reuseModelWindow !== false, reuseVideoWindow: controller.preferences.reuseVideoWindow !== false, language: controller.language, appearance: controller.preferences.appearance || "light", reduceMotion: controller.preferences.reduceMotion === true, density: controller.preferences.density || "standard", videoForward: VideoPreferences.forward, videoBackward: VideoPreferences.backward, defaultAxes: controller.preferences.defaultAxes || "source", defaultUnit: controller.preferences.defaultUnit || "source", defaultImageTarget: controller.preferences.defaultImageTarget || "png", restoreLayout: controller.preferences.restoreLayout !== false, defaultFilesVisible: controller.preferences.defaultFilesVisible !== false, inspectorMode: controller.preferences.inspectorMode || "auto"}
+        draft = {shortcuts: KeyBindings.overrides, reuseImageWindow: controller.preferences.reuseImageWindow !== false, reuseModelWindow: controller.preferences.reuseModelWindow !== false, reuseVideoWindow: controller.preferences.reuseVideoWindow !== false, language: controller.language, appearance: controller.preferences.appearance || "light", reduceMotion: controller.preferences.reduceMotion === true, density: controller.preferences.density || "standard", autoPlayNext: VideoPreferences.autoPlayNext, videoForward: VideoPreferences.forward, videoBackward: VideoPreferences.backward, defaultAxes: controller.preferences.defaultAxes || "source", defaultUnit: controller.preferences.defaultUnit || "source", defaultImageTarget: controller.preferences.defaultImageTarget || "png", restoreLayout: controller.preferences.restoreLayout !== false, defaultFilesVisible: controller.preferences.defaultFilesVisible !== false, inspectorMode: controller.preferences.inspectorMode || "auto"}
         savedSnapshot = JSON.stringify(draft)
     }
     function change(key, value): void { const next = Object.assign({}, draft); next[key] = value; draft = next }
@@ -22,6 +22,7 @@ Item {
             if (saved[key] !== draft[key]) controller.preference(key, draft[key])
         if (draft.videoForward !== saved.videoForward) VideoPreferences.forward = draft.videoForward
         if (draft.videoBackward !== saved.videoBackward) VideoPreferences.backward = draft.videoBackward
+        if (draft.autoPlayNext !== saved.autoPlayNext) VideoPreferences.autoPlayNext = draft.autoPlayNext
         if (JSON.stringify(saved.shortcuts) !== JSON.stringify(draft.shortcuts)) {
             KeyBindings.overrides = draft.shortcuts
             KeyBindings.sync()
@@ -151,7 +152,11 @@ Item {
                     SettingsRow { visible: root.section === "cache"; label: Theme.t("缩略图缓存", "Thumbnail cache", "縮圖快取"); description: Theme.t("按需加载；最多占用 32 MiB，退出时释放。", "Loaded on demand; capped at 32 MiB and released on exit.", "按需載入；最多使用 32 MiB，結束時釋放。") }
                 }
                 SettingsGroup {
-                    visible: root.section === "video"; title: Theme.t("快进与回退","Seek intervals","快進與倒退")
+                    visible: root.section === "video"; title: Theme.t("播放","Playback","播放")
+                    SettingsRow {
+                        label: Theme.t("自动播放下一个视频", "Autoplay next video", "自動播放下一部影片")
+                        Toggle { checked: root.draft.autoPlayNext === true; onToggled: root.change("autoPlayNext", checked); Accessible.name: parent.label }
+                    }
                     SettingsRow {
                         label: Theme.t("快进（秒）","Forward (seconds)","快進（秒）")
                         NumberField { objectName: "settingsVideoForward"; form: true; from: 1; to: 600; value: root.draft.videoForward || 5; onValueModified: root.change("videoForward",value); Accessible.name: parent.label }

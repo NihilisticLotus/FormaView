@@ -36,8 +36,8 @@ QtObject {
         { id: "full", scope: "video", label: Theme.t("全屏播放", "Full screen", "全螢幕播放"), key: "" },
         { id: "simpleControls", scope: "video", label: Theme.t("切换简易 / 标准界面", "Switch simple / standard controls", "切換簡易 / 標準介面"), key: "I" },
         { id: "mini", scope: "video", label: Theme.t("置顶小窗", "Mini player", "置頂小窗"), key: "" },
-        { id: "prevVideo", scope: "video", label: Theme.t("上一个视频", "Previous video", "上一部影片"), key: "" },
-        { id: "nextVideo", scope: "video", label: Theme.t("下一个视频", "Next video", "下一部影片"), key: "" },
+        { id: "prevVideo", scope: "video", label: Theme.t("上一个视频", "Previous video", "上一部影片"), key: "Alt+Up" },
+        { id: "nextVideo", scope: "video", label: Theme.t("下一个视频", "Next video", "下一部影片"), key: "Alt+Down" },
         { id: "playSettings", scope: "video", label: Theme.t("播放设置", "Playback settings", "播放設定"), key: "" },
         { id: "loadSub", scope: "video", label: Theme.t("外挂字幕", "Load subtitles", "載入字幕"), key: "" },
         { id: "imageFit", scope: "image", label: Theme.t("适合窗口", "Fit to window", "符合視窗"), key: "F" },
@@ -52,6 +52,11 @@ QtObject {
         { id: "frameAll", scope: "model", label: Theme.t("显示全部", "Frame all", "顯示全部"), key: "Home" },
         { id: "anim", scope: "model", label: Theme.t("播放 / 暂停动画", "Play / pause animation", "播放 / 暫停動畫"), key: "Space" }
     ]
+    function overlap(first, second): bool {
+        if ((first.id === "parent" && second.scope === "video") || (second.id === "parent" && first.scope === "video"))
+            return false
+        return first.scope === second.scope || first.scope === "workspace" || second.scope === "workspace"
+    }
     function binding(id, custom = overrides): string {
         const row = actions.find(action => action.id === id)
         if (custom?.[id] !== undefined) return custom[id]
@@ -59,8 +64,8 @@ QtObject {
         // An existing user binding takes precedence over a newly introduced default.
         const taken = Object.keys(custom || {}).some(other => {
             if (custom[other] !== row.key) return false
-            const scope = actions.find(action => action.id === other)?.scope
-            return scope && (scope === row.scope || scope === "workspace" || row.scope === "workspace")
+            const action = actions.find(candidate => candidate.id === other)
+            return action && overlap(action, row)
         })
         return taken ? "" : row.key
     }

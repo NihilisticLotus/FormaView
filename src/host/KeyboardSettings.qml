@@ -27,7 +27,7 @@ ColumnLayout {
             return
         }
         const other = key && KeyBindings.actions.find(action => action.id !== row.id
-            && (action.scope === row.scope || row.scope === "workspace" || action.scope === "workspace")
+            && KeyBindings.overlap(action, row)
             && KeyBindings.binding(action.id, custom) === key)
         if (other) {
             feedback = Theme.t("已分配给", "Already assigned to", "已指派給") + " " + other.label

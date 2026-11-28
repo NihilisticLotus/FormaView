@@ -434,6 +434,11 @@ FocusScope {
             id: video
             objectName: "videoSession"
             source: root.source
+            onPlaybackFinished: {
+                if (VideoPreferences.autoPlayNext && root.visible
+                    && root.stateMap["loop-file"] !== "inf" && !(root.a >= 0 && root.b > root.a))
+                    root.playlistController?.advanceAfterPlayback(video.source)
+            }
             playbackBindings: {
                 const bindings = KeyBindings.mapping("video")
                 if (!root.canSwitchControls) delete bindings[KeyBindings.binding("simpleControls")]
@@ -1052,6 +1057,12 @@ FocusScope {
                     Tool {
                         text: qsTr("选择截图目录…")
                         onClicked: folder.present()
+                    }
+                    OptionCheck {
+                        objectName: "videoAutoPlayNext"
+                        text: Theme.t("自动播放下一个视频", "Autoplay next video", "自動播放下一部影片")
+                        checked: VideoPreferences.autoPlayNext
+                        onToggled: VideoPreferences.autoPlayNext = checked
                     }
                     OptionCheck {
                         text: qsTr("单文件循环")

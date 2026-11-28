@@ -432,6 +432,7 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
   }
   requestedStep_ = -1;
   source_ = path;
+  pausedNavigation_ = switchingWindow && options.value("pause") == "yes";
   engine_.reset();
   status_.clear();
   emit tracksChanged();
@@ -757,6 +758,7 @@ void VideoSession::seek(double seconds, bool relative) {
   requestedStep_ = -1;
   if (!std::isfinite(seconds) || !engine_)
     return;
+  pausedNavigation_ = status_.value("pause").toBool();
   ++navigationRevision_;
   if (relative)
     seconds += pendingSeekTarget_.value_or(
@@ -801,6 +803,7 @@ void VideoSession::requestExactSeek(double seconds) {
   }
 }
 void VideoSession::step(bool forward) {
+  pausedNavigation_ = true;
   ++navigationRevision_;
   const auto seekingTo = std::exchange(pendingSeekTarget_, std::nullopt);
   pendingSeekRequest_ = 0;
@@ -918,6 +921,7 @@ void VideoSession::setOption(const QString &name, const QVariant &value) {
     const int chapter = value.toInt(&ok);
     if (!ok || chapter < 0 || chapter >= status_.value("chapter-list").toList().size())
       return;
+    pausedNavigation_ = status_.value("pause").toBool();
     ++navigationRevision_;
     requestedStep_ = -1;
     clearReview();
@@ -1085,6 +1089,7 @@ void VideoSession::samplePlaybackInfo() {
 void VideoSession::events() {
   if (!engine_)
     return;
+  const bool wasAtEnd = status_.value("eof-reached").toBool();
   const auto query = [this](const char *name, mpv_format format) -> quint64 {
     const auto id = ++serial_;
     return api().get_property_async(engine_->handle, id, name, format) >= 0 ? id : 0;
@@ -1118,6 +1123,8 @@ void VideoSession::events() {
       }
       if (status_.value(p->name) != v) {
         status_.insert(p->name, v);
+        if (qstrcmp(p->name, "pause") == 0 && v.isValid() && !v.toBool())
+          pausedNavigation_ = false;
         if (qstrcmp(p->name, "track-list") == 0)
           emit tracksChanged();
         changed = true;
@@ -1222,6 +1229,10 @@ void VideoSession::events() {
   reviewReady();
   if (changed)
     emit statusChanged();
+  // With keep-open, natural completion holds the final frame. A paused
+  // seek or frame-step to that same boundary is still a review operation.
+  if (!wasAtEnd && status_.value("eof-reached").toBool() && !pausedNavigation_ && error_.isEmpty())
+    emit playbackFinished();
 }
 QSGNode *VideoSession::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
   auto *node = static_cast<Surface *>(old);

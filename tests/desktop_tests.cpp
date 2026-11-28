@@ -1072,6 +1072,74 @@ private slots:
     QCOMPARE(position(), 20.0);
     QVERIFY(session->status().value("pause").toBool());
   }
+  void videoPlaylistAutoplayAndShortcuts() {
+    QTemporaryDir media(root_ + "/video-queue-XXXXXX");
+    QVERIFY(media.isValid());
+    const auto first = media.filePath("01.mp4"), last = media.filePath("02.mp4");
+    const auto clip = QFINDTESTDATA("fixtures/seek-clock.mp4");
+    QVERIFY(QFile::copy(clip, first));
+    QVERIFY(QFile::copy(clip, last));
+    auto *prefs = engine_->singletonInstance<QObject *>("FormaView.TestUI", "VideoPreferences");
+    QVERIFY(prefs);
+    const auto saved = prefs->property("autoPlayNext");
+    const auto restore = qScopeGuard([&] {
+      prefs->setProperty("autoPlayNext", saved);
+      desktop_->clearAsset();
+    });
+    prefs->setProperty("autoPlayNext", false);
+    desktop_->openPath(first);
+    QTRY_COMPARE(desktop_->videos()->rowCount(), 2);
+    QTRY_VERIFY(item("videoSession"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    QVERIFY(session);
+    if (!QFileInfo::exists(QCoreApplication::applicationDirPath() + "/libmpv-2.dll"))
+      QSKIP("Playback assertions require the optional libmpv runtime");
+    auto finish = [&] {
+      QTRY_COMPARE_WITH_TIMEOUT(session->status().value("duration").toDouble(), 60., 10000);
+      session->setOption("pause", "yes");
+      QTRY_VERIFY(session->status().value("pause").toBool());
+      session->seek(58., false);
+      QTRY_VERIFY(!session->seekPending() && session->status().value("time-pos").toDouble() == 58.);
+      session->setOption("pause", "no");
+    };
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("eof-reached").toBool(), 8000);
+    QCOMPARE(session->source(), first);
+    auto *settings = window_->findChild<QObject *>("videoPlaybackSettings");
+    QVERIFY(settings && QMetaObject::invokeMethod(settings, "open"));
+    auto *autoplay = settings->findChild<QObject *>("videoAutoPlayNext");
+    QVERIFY(autoplay && QMetaObject::invokeMethod(autoplay, "click"));
+    QCOMPARE(prefs->property("autoPlayNext").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(settings, "close"));
+    QTRY_VERIFY(session->property("playbackKeysEnabled").toBool());
+    QTest::keyClick(window_, Qt::Key_Down, Qt::AltModifier);
+    QTRY_COMPARE(session->source(), last);
+    QTest::keyClick(window_, Qt::Key_Up, Qt::AltModifier);
+    QTRY_COMPARE(session->source(), first);
+    QTRY_COMPARE_WITH_TIMEOUT(session->status().value("duration").toDouble(), 60., 10000);
+    session->setOption("pause", "yes");
+    QTRY_VERIFY(session->status().value("pause").toBool());
+    QSignalSpy completed(session, &VideoSession::playbackFinished);
+    session->seek(60., false);
+    QTRY_VERIFY(session->status().value("eof-reached").toBool() ||
+                session->status().value("time-pos").toDouble() >= 59.5);
+    QCOMPARE(completed.count(), 0);
+    QCOMPARE(session->source(), first);
+    session->setOption("loop-file", "inf");
+    QTRY_COMPARE(session->status().value("loop-file").toString(), QString("inf"));
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("time-pos").toDouble() < 3., 8000);
+    QCOMPARE(session->source(), first);
+    session->setOption("loop-file", "no");
+    finish();
+    QTRY_COMPARE_WITH_TIMEOUT(session->source(), last, 8000);
+    QTRY_VERIFY(session->status().value("time-pos").toDouble() > 0 && !session->status().value("pause").toBool());
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("eof-reached").toBool(), 8000);
+    QCOMPARE(session->source(), last);
+    QTest::keyClick(window_, Qt::Key_Space);
+    QTRY_VERIFY(!session->status().value("eof-reached").toBool() && session->status().value("time-pos").toDouble() < 3.);
+  }
   void videoReplayAndSpaceAfterControlClick() {
     QTemporaryDir media(root_ + "/video-replay-XXXXXX");
     QVERIFY(media.isValid());
