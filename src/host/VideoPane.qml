@@ -435,9 +435,12 @@ FocusScope {
             objectName: "videoSession"
             source: root.source
             onPlaybackFinished: {
-                if (VideoPreferences.autoPlayNext && root.visible
-                    && root.stateMap["loop-file"] !== "inf" && !(root.a >= 0 && root.b > root.a))
-                    root.playlistController?.advanceAfterPlayback(video.source)
+                if (!root.visible || !(VideoPreferences.autoPlayNext || VideoPreferences.loopPlaylist)
+                    || root.stateMap["loop-file"] === "inf" || (root.a >= 0 && root.b > root.a))
+                    return
+                const next = root.playlistController?.nextVideoAfterPlayback(video.source, VideoPreferences.loopPlaylist)
+                if (next === video.source && next) video.togglePause()
+                else if (next) root.openVideo(next)
             }
             playbackBindings: {
                 const bindings = KeyBindings.mapping("video")
@@ -1061,11 +1064,19 @@ FocusScope {
                     OptionCheck {
                         objectName: "videoAutoPlayNext"
                         text: Theme.t("自动播放下一个视频", "Autoplay next video", "自動播放下一部影片")
-                        checked: VideoPreferences.autoPlayNext
+                        enabled: !VideoPreferences.loopPlaylist
+                        checked: VideoPreferences.autoPlayNext || VideoPreferences.loopPlaylist
                         onToggled: VideoPreferences.autoPlayNext = checked
                     }
                     OptionCheck {
+                        objectName: "videoLoopPlaylist"
+                        text: Theme.t("列表循环（末项播完回到首项）", "Repeat playlist (last to first)", "清單循環（末項播完回到首項）")
+                        checked: VideoPreferences.loopPlaylist
+                        onToggled: VideoPreferences.loopPlaylist = checked
+                    }
+                    OptionCheck {
                         text: qsTr("单文件循环")
+                        checked: root.stateMap["loop-file"] === "inf"
                         onToggled: video.setOption("loop-file", checked ? "inf" : "no")
                     }
                     OptionCheck {

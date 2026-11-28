@@ -12,7 +12,7 @@ Item {
     readonly property bool dirty: JSON.stringify(draft) !== savedSnapshot
     function reset(): void {
         controller.refreshExplorerPreferences()
-        draft = {shortcuts: KeyBindings.overrides, reuseImageWindow: controller.preferences.reuseImageWindow !== false, reuseModelWindow: controller.preferences.reuseModelWindow !== false, reuseVideoWindow: controller.preferences.reuseVideoWindow !== false, language: controller.language, appearance: controller.preferences.appearance || "light", reduceMotion: controller.preferences.reduceMotion === true, density: controller.preferences.density || "standard", autoPlayNext: VideoPreferences.autoPlayNext, videoForward: VideoPreferences.forward, videoBackward: VideoPreferences.backward, defaultAxes: controller.preferences.defaultAxes || "source", defaultUnit: controller.preferences.defaultUnit || "source", defaultImageTarget: controller.preferences.defaultImageTarget || "png", restoreLayout: controller.preferences.restoreLayout !== false, defaultFilesVisible: controller.preferences.defaultFilesVisible !== false, inspectorMode: controller.preferences.inspectorMode || "auto"}
+        draft = {shortcuts: KeyBindings.overrides, reuseImageWindow: controller.preferences.reuseImageWindow !== false, reuseModelWindow: controller.preferences.reuseModelWindow !== false, reuseVideoWindow: controller.preferences.reuseVideoWindow !== false, language: controller.language, appearance: controller.preferences.appearance || "light", reduceMotion: controller.preferences.reduceMotion === true, density: controller.preferences.density || "standard", autoPlayNext: VideoPreferences.autoPlayNext, loopPlaylist: VideoPreferences.loopPlaylist, videoForward: VideoPreferences.forward, videoBackward: VideoPreferences.backward, defaultAxes: controller.preferences.defaultAxes || "source", defaultUnit: controller.preferences.defaultUnit || "source", defaultImageTarget: controller.preferences.defaultImageTarget || "png", restoreLayout: controller.preferences.restoreLayout !== false, defaultFilesVisible: controller.preferences.defaultFilesVisible !== false, inspectorMode: controller.preferences.inspectorMode || "auto"}
         savedSnapshot = JSON.stringify(draft)
     }
     function change(key, value): void { const next = Object.assign({}, draft); next[key] = value; draft = next }
@@ -23,6 +23,7 @@ Item {
         if (draft.videoForward !== saved.videoForward) VideoPreferences.forward = draft.videoForward
         if (draft.videoBackward !== saved.videoBackward) VideoPreferences.backward = draft.videoBackward
         if (draft.autoPlayNext !== saved.autoPlayNext) VideoPreferences.autoPlayNext = draft.autoPlayNext
+        if (draft.loopPlaylist !== saved.loopPlaylist) VideoPreferences.loopPlaylist = draft.loopPlaylist
         if (JSON.stringify(saved.shortcuts) !== JSON.stringify(draft.shortcuts)) {
             KeyBindings.overrides = draft.shortcuts
             KeyBindings.sync()
@@ -155,7 +156,12 @@ Item {
                     visible: root.section === "video"; title: Theme.t("播放","Playback","播放")
                     SettingsRow {
                         label: Theme.t("自动播放下一个视频", "Autoplay next video", "自動播放下一部影片")
-                        Toggle { checked: root.draft.autoPlayNext === true; onToggled: root.change("autoPlayNext", checked); Accessible.name: parent.label }
+                        Toggle { enabled: !root.draft.loopPlaylist; checked: root.draft.autoPlayNext === true || root.draft.loopPlaylist === true; onToggled: root.change("autoPlayNext", checked); Accessible.name: parent.label }
+                    }
+                    SettingsRow {
+                        label: Theme.t("列表循环", "Repeat playlist", "清單循環")
+                        description: Theme.t("按顺序播放，末项播完回到首项。", "Play in order and return to the first video at the end.", "依序播放，末項播完回到首項。")
+                        Toggle { checked: root.draft.loopPlaylist === true; onToggled: root.change("loopPlaylist", checked); Accessible.name: parent.label }
                     }
                     SettingsRow {
                         label: Theme.t("快进（秒）","Forward (seconds)","快進（秒）")

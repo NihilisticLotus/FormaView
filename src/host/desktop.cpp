@@ -850,13 +850,18 @@ void Desktop::adjacentVideo(int direction) {
   if (const auto *entry = videos_.at(current + direction))
     openPath(entry->path);
 }
-void Desktop::advanceAfterPlayback(const QString &finishedPath) {
+QString Desktop::nextVideoAfterPlayback(const QString &finishedPath, bool loopPlaylist) const {
   if (finishedPath != asset_.value("path").toString())
-    return;
+    return {};
   for (const auto &job : jobs_)
     if (job.operation == "inspect" && job.revision == assetRevision_ && !job.consumed)
-      return;
-  adjacentVideo(1);
+      return {};
+  const int current = videos_.indexOf(finishedPath);
+  if (current < 0)
+    return {};
+  const int next = current + 1;
+  const auto *entry = videos_.at(loopPlaylist && next == videos_.rowCount() ? 0 : next);
+  return entry ? entry->path : QString{};
 }
 void Desktop::removePlaylistVideo(const QString &path) {
   const int row = videos_.indexOf(path);

@@ -1082,11 +1082,14 @@ private slots:
     auto *prefs = engine_->singletonInstance<QObject *>("FormaView.TestUI", "VideoPreferences");
     QVERIFY(prefs);
     const auto saved = prefs->property("autoPlayNext");
+    const auto savedLoop = prefs->property("loopPlaylist");
     const auto restore = qScopeGuard([&] {
       prefs->setProperty("autoPlayNext", saved);
+      prefs->setProperty("loopPlaylist", savedLoop);
       desktop_->clearAsset();
     });
     prefs->setProperty("autoPlayNext", false);
+    prefs->setProperty("loopPlaylist", false);
     desktop_->openPath(first);
     QTRY_COMPARE(desktop_->videos()->rowCount(), 2);
     QTRY_VERIFY(item("videoSession"));
@@ -1139,6 +1142,41 @@ private slots:
     QCOMPARE(session->source(), last);
     QTest::keyClick(window_, Qt::Key_Space);
     QTRY_VERIFY(!session->status().value("eof-reached").toBool() && session->status().value("time-pos").toDouble() < 3.);
+
+    prefs->setProperty("autoPlayNext", false);
+    QVERIFY(QMetaObject::invokeMethod(settings, "open"));
+    auto *repeat = settings->findChild<QObject *>("videoLoopPlaylist");
+    QVERIFY(repeat && QMetaObject::invokeMethod(repeat, "click"));
+    QCOMPARE(prefs->property("loopPlaylist").toBool(), true);
+    QVERIFY(autoplay->property("checked").toBool());
+    QVERIFY(!autoplay->property("enabled").toBool());
+    QVERIFY(QMetaObject::invokeMethod(settings, "close"));
+
+    session->setOption("loop-file", "inf");
+    QTRY_COMPARE(session->status().value("loop-file").toString(), QString("inf"));
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("time-pos").toDouble() < 3., 8000);
+    QCOMPARE(session->source(), last);
+    session->setOption("loop-file", "no");
+    finish();
+    QTRY_COMPARE_WITH_TIMEOUT(session->source(), first, 8000);
+    QTRY_VERIFY(session->status().value("time-pos").toDouble() > 0 && !session->status().value("pause").toBool());
+    finish();
+    QTRY_COMPARE_WITH_TIMEOUT(session->source(), last, 8000);
+
+    desktop_->removePlaylistVideo(first);
+    QCOMPARE(desktop_->videos()->rowCount(), 1);
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("time-pos").toDouble() < 3. &&
+                             !session->status().value("pause").toBool(), 8000);
+    QCOMPARE(session->source(), last);
+    QVERIFY(QMetaObject::invokeMethod(settings, "open"));
+    QVERIFY(QMetaObject::invokeMethod(repeat, "click"));
+    QVERIFY(!prefs->property("loopPlaylist").toBool());
+    QVERIFY(!autoplay->property("checked").toBool());
+    QVERIFY(QMetaObject::invokeMethod(settings, "close"));
+    finish();
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("eof-reached").toBool(), 8000);
   }
   void videoReplayAndSpaceAfterControlClick() {
     QTemporaryDir media(root_ + "/video-replay-XXXXXX");

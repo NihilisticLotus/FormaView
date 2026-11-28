@@ -6,4 +6,5 @@ Settings {
     property int forward: 5
     property bool playlistThumbnails: false
     property bool autoPlayNext: false
+    property bool loopPlaylist: false
 }

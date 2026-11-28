@@ -155,7 +155,7 @@ public:
   Q_INVOKABLE void activate(int row);
   Q_INVOKABLE void openPath(const QString &path);
   Q_INVOKABLE void adjacentVideo(int direction);
-  Q_INVOKABLE void advanceAfterPlayback(const QString &finishedPath);
+  Q_INVOKABLE QString nextVideoAfterPlayback(const QString &finishedPath, bool loopPlaylist) const;
   Q_INVOKABLE void openUrls(const QList<QUrl> &urls);
   Q_INVOKABLE bool appendVideoUrls(const QList<QUrl> &urls);
   Q_INVOKABLE void removePlaylistVideo(const QString &path);
