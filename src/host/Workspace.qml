@@ -8,32 +8,40 @@ Item {
     required property var controller
     property bool browsing: true
     readonly property string openedPath: controller.asset.path || ""
-    property var openedAssets: []
+    ListModel { id: openedAssets }
+    function tabIndex(path: string): int {
+        for (let i = 0; i < openedAssets.count; ++i)
+            if (openedAssets.get(i).filePath === path) return i
+        return -1
+    }
+    function revealCurrentTab(): void {
+        const index = tabIndex(openedPath)
+        if (index >= 0) assetTabs.positionViewAtIndex(index, ListView.Contain)
+    }
     onOpenedPathChanged: {
         if (!openedPath) return
         browsing = false
-        if (!openedAssets.includes(openedPath)) openedAssets = openedAssets.concat([openedPath])
-        Qt.callLater(() => assetTabs.positionViewAtIndex(openedAssets.indexOf(openedPath), ListView.Contain))
+        if (tabIndex(openedPath) < 0) openedAssets.append({filePath: openedPath})
+        Qt.callLater(revealCurrentTab)
     }
     function cycleAssetTab(offset: int): void {
-        const count = openedAssets.length
+        const count = openedAssets.count
         if (count < 2) return
-        let index = openedAssets.indexOf(controller.requested)
-        if (index < 0) index = openedAssets.indexOf(openedPath)
-        controller.openPath(openedAssets[(index + offset + count) % count])
+        let index = tabIndex(controller.requested)
+        if (index < 0) index = tabIndex(openedPath)
+        controller.openPath(openedAssets.get((index + offset + count) % count).filePath)
     }
     function closeAssetTab(path: string): void {
-        const index = openedAssets.indexOf(path)
+        const index = tabIndex(path)
         if (index < 0) return
-        const remaining = openedAssets.filter(tab => tab !== path)
-        openedAssets = remaining
-        if (path !== (openedPath || controller.requested) && remaining.length) {
+        openedAssets.remove(index)
+        if (path !== (openedPath || controller.requested) && openedAssets.count) {
             // Supersede a tab selection whose inspection has not finished yet.
             if (path === controller.requested && openedPath) controller.openPath(openedPath)
             return
         }
         controller.clearAsset()
-        if (remaining.length) controller.openPath(remaining[Math.min(index, remaining.length - 1)])
+        if (openedAssets.count) controller.openPath(openedAssets.get(Math.min(index, openedAssets.count - 1)).filePath)
         else {
             setFocusMode(false)
             navigate("browse")
@@ -125,8 +133,8 @@ Item {
     readonly property bool tabShortcutsEnabled: currentPage === "assets" && !!openedPath && !editing()
         && !root.settingsVisible && !drawer.visible && !compactInspector.visible && !(root.Window.window?.frostDepth > 0)
     Shortcut { sequence: KeyBindings.binding("close"); enabled: root.tabShortcutsEnabled; autoRepeat: false; onActivated: root.closeAssetTab(root.openedPath) }
-    Shortcut { sequence: KeyBindings.binding("nextTab"); enabled: root.tabShortcutsEnabled && root.openedAssets.length > 1; onActivated: root.cycleAssetTab(1) }
-    Shortcut { sequence: KeyBindings.binding("prevTab"); enabled: root.tabShortcutsEnabled && root.openedAssets.length > 1; onActivated: root.cycleAssetTab(-1) }
+    Shortcut { sequence: KeyBindings.binding("nextTab"); enabled: root.tabShortcutsEnabled && openedAssets.count > 1; onActivated: root.cycleAssetTab(1) }
+    Shortcut { sequence: KeyBindings.binding("prevTab"); enabled: root.tabShortcutsEnabled && openedAssets.count > 1; onActivated: root.cycleAssetTab(-1) }
     Shortcut { sequence: KeyBindings.binding("open"); enabled: !root.settingsVisible && (!root.editing() || sequence === "Ctrl+O"); onActivated: fileDialog.present() }
     Shortcut { sequence: KeyBindings.binding("address"); enabled: !root.settingsVisible && (!root.editing() || sequence === "Ctrl+L"); onActivated: root.openAddress() }
     Shortcut { sequence: KeyBindings.binding("back"); enabled: !root.settingsVisible && !root.editing(); onActivated: root.controller.history(-1) }
@@ -297,11 +305,11 @@ Item {
             }
             ListView {
                 id: assetTabs; orientation: ListView.Horizontal; clip: true; spacing: 4
-                Layout.fillWidth: true; Layout.fillHeight: true; model: root.openedAssets
+                Layout.fillWidth: true; Layout.fillHeight: true; model: openedAssets
                 delegate: Item {
                     id: tab
-                    required property string modelData
-                    readonly property string label: modelData.split("/").pop()
+                    required property string filePath
+                    readonly property string label: filePath.split("/").pop()
                     readonly property bool showClose: hover.hovered || selectTab.visualFocus || closeTab.visualFocus
                     width: Math.min(194, selectTab.implicitWidth)
                     height: selectTab.implicitHeight
@@ -310,11 +318,11 @@ Item {
                     Tool {
                         id: selectTab
                         anchors.fill: parent
-                        text: tab.label; quiet: true; checked: root.openedPath === tab.modelData; hint: tab.modelData
-                        fileKind: root.controller.fileKindForPath(tab.modelData) || "file"
+                        text: tab.label; quiet: true; checked: root.openedPath === tab.filePath; hint: tab.filePath
+                        fileKind: root.controller.fileKindForPath(tab.filePath) || "file"
                         onClicked: {
-                            if (tab.modelData !== root.openedPath || root.controller.requested !== tab.modelData)
-                                root.controller.openPath(tab.modelData)
+                            if (tab.filePath !== root.openedPath || root.controller.requested !== tab.filePath)
+                                root.controller.openPath(tab.filePath)
                             else root.navigate("assets")
                         }
                     }
@@ -326,7 +334,7 @@ Item {
                         iconName: "close"
                         hint: Theme.t("关闭标签", "Close tab", "關閉標籤") + " · " + tab.label
                         background: Rectangle { radius: 5; color: closeTab.hovered || closeTab.visualFocus ? Theme.hover : selectTab.checked ? Theme.selection : Theme.raised }
-                        onClicked: root.closeAssetTab(tab.modelData)
+                        onClicked: root.closeAssetTab(tab.filePath)
                     }
                 }
             }
@@ -377,8 +385,8 @@ Item {
                 }
                 Rectangle {
                     objectName: "filesPaneSplitterHitArea"
-                    visible: files.visible; Layout.fillHeight: true; Layout.preferredWidth: 10
-                    Layout.leftMargin: -4; Layout.rightMargin: -4; color: "transparent"
+                    visible: files.visible; Layout.fillHeight: true; Layout.preferredWidth: 14
+                    Layout.leftMargin: -6; Layout.rightMargin: -6; color: "transparent"
                     Rectangle {
                         objectName: "filesPaneSplitterVisual"
                         anchors.horizontalCenter: parent.horizontalCenter; width: 4; height: parent.height

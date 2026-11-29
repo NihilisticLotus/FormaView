@@ -957,6 +957,7 @@ struct ImageBatchService::Impl {
                                                              : "discovery");
       auto data = copy(record);
       data.remove("idempotency_key");
+      data.remove("submission_digest");
       data["cancellation_requested"] = record->stop.stop_requested();
       if (summary) return plan ? export_plan_summary(data) : export_job_progress(data);
       return page(data, request);

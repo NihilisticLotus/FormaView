@@ -98,7 +98,9 @@ async def run(runtime, clip, out, window=False):
             await call('load_video_subtitle',path=str(out/'outside.srt'),error='out_of_scope')
             await call('control_video',action='seek',value=60)
             sid = (await call('load_video_subtitle',path=str(subtitle)))['subtitle_id']
-            assert sid and sid==(await call('load_video_subtitle',path=str(subtitle)))['subtitle_id']
+            await call('set_video_toggle', name='sub-visibility', enabled=False)
+            reloaded = await call('load_video_subtitle',path=str(subtitle))
+            assert sid and sid == reloaded['subtitle_id'] and reloaded['subtitles_visible']
             assert sum(t.get('external',False) for t in (await call('list_video_tracks'))['tracks'])==1
             async def shot(name,sub=False):
                 dest = frames/(name+'.png')
@@ -110,7 +112,9 @@ async def run(runtime, clip, out, window=False):
             report['subtitle_changed_pixels'] = sum(plain[i:i+3]!=caption[i:i+3] for i in range(0,len(plain),3))
             assert report['subtitle_changed_pixels'] > 15
             embedded = next(t['id'] for t in tracks if t['type']=='sub')
-            assert (await call('select_video_track',type='sub',id=embedded))['subtitle_id']==embedded
+            await call('set_video_toggle', name='sub-visibility', enabled=False)
+            selected = await call('select_video_track',type='sub',id=embedded)
+            assert selected['subtitle_id'] == embedded and selected['subtitles_visible']
             assert (await call('select_video_track',type='sub',id=sid))['subtitle_id']==sid
             def chroma(data):
                 return sum(max(data[i:i+3])-min(data[i:i+3]) for i in range(0,len(data),3))/(len(data)/3)

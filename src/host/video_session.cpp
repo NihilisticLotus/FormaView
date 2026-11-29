@@ -1024,13 +1024,14 @@ void VideoSession::toggleSubtitles() {
 }
 void VideoSession::loop(double a, double b) {
   if (std::isfinite(a) && std::isfinite(b) && a >= 0 && b > a) {
-    command({"set", "ab-loop-a", QByteArray::number(a, 'f', 6)});
-    command({"set", "ab-loop-b", QByteArray::number(b, 'f', 6)});
+    if (command({"set", "ab-loop-a", QByteArray::number(a, 'f', 6)}) &&
+        command({"set", "ab-loop-b", QByteArray::number(b, 'f', 6)}))
+      emit loopRangeChanged(a, b);
   }
 }
 void VideoSession::clearLoop() {
-  command({"set", "ab-loop-b", "no"});
-  command({"set", "ab-loop-a", "no"});
+  if (command({"set", "ab-loop-b", "no"}) && command({"set", "ab-loop-a", "no"}))
+    emit loopRangeChanged(-1., -1.);
 }
 void VideoSession::addSubtitle(const QUrl &url) {
   if (url.isLocalFile()) {

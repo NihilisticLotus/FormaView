@@ -1325,11 +1325,15 @@ void Desktop::poll() {
                              {"detail", detail},
                              {"cancelRequested", snap.cancellation_requested}});
   }
-  while (jobs_.size() > 64) {
+  // Folder menus use the scheduler but have no entry in the task history.
+  std::erase_if(jobs_, [](const auto &job) { return job.consumed && job.operation == "folders"; });
+  while (rows.size() > 64) {
     const auto it = std::find_if(jobs_.begin(), jobs_.end(),
                                  [](const auto &j) { return j.consumed; });
     if (it == jobs_.end())
       break;
+    const auto id = QString::fromStdString(it->handle.snapshot().id.value);
+    rows.removeIf([&](const QVariant &row) { return row.toMap().value("id") == id; });
     jobs_.erase(it);
   }
   if (rows != taskRows_ || active != active_) {

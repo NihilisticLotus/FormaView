@@ -287,7 +287,14 @@ void endpointBoundary(const QString &root) {
   }
   const auto plan = start(*groups, requests(root, 129, "approved-"));
   const auto planId = plan["id"].toString();
+  require(!groups->has_submission_key("another-client-key", QString()), "Unused submission key");
+  require(send(query("pause", planId)).contains("error"), "A plan cannot be paused as a job");
+  require(checked(send(query("list_jobs")))["items"].toArray().isEmpty(),
+          "Unsubmitted group acquired a phantom job during lookup");
   const auto jobId = checked(send(submission(plan)))["job_id"].toString();
+  const auto details = checked(send(query("get_job", jobId)));
+  require(!details.contains("idempotency_key") && !details.contains("submission_digest"),
+          "Grouped job pages must use the same public fields as single-batch jobs");
   const auto summary = query("get_job_progress", jobId);
   require(checked(send(query("pause", jobId)))["accepted"].toBool(), "Pause grouped export over endpoint");
   const auto pauseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);

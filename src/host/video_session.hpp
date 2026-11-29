@@ -60,6 +60,7 @@ signals:
   void repeatCurrentChanged();
   void statusChanged();
   void playbackFinished();
+  void loopRangeChanged(double first, double last);
   void tracksChanged();
   void playbackInfoChanged();
   void errorChanged();

@@ -439,7 +439,11 @@ class Session final : public QObject {
       }
       require(found && id >= 0, ErrorCode::InvalidArgument, "Unknown track ID");
       v->setOption(type == "audio" ? "aid" : "sid", id ? QString::number(id) : QStringLiteral("no"));
-      ready = [type,id](const auto &s){return selectedTrack(s,type).value("id",0).toInt() == id;};
+      if (type == "sub" && id) v->setOption("sub-visibility", "yes");
+      ready = [type,id](const auto &s) {
+        return selectedTrack(s,type).value("id",0).toInt() == id &&
+               (type != "sub" || !id || s.value("sub-visibility").toBool());
+      };
     } else if (op == "desktop.subtitle") {
       auto lease = InputIdentityLease::open(scope, r["path"].toString().toStdWString());
       const auto file = QDir::fromNativeSeparators(QString::fromStdWString(lease.snapshot().resolved_path.wstring()));
@@ -453,8 +457,14 @@ class Session final : public QObject {
       }
       require(subtitles.contains(file) || subtitles.size() < 32, ErrorCode::ResourceLimit, "External subtitle limit reached");
       subtitles.insert_or_assign(file,std::move(lease));
-      if (existing) v->setOption("sid",existing); else v->addSubtitle(QUrl::fromLocalFile(file));
-      ready = [file](const auto &s){return QFileInfo(selectedTrack(s,"sub").value("external-filename").toString()) == QFileInfo(file);};
+      if (existing) {
+        v->setOption("sid",existing);
+        v->setOption("sub-visibility", "yes");
+      } else v->addSubtitle(QUrl::fromLocalFile(file));
+      ready = [file](const auto &s) {
+        return s.value("sub-visibility").toBool() &&
+               QFileInfo(selectedTrack(s,"sub").value("external-filename").toString()) == QFileInfo(file);
+      };
     } else if (op == "desktop.loop") {
       if (action == "clear") {
         v->clearLoop();

@@ -218,6 +218,10 @@ struct ImageTaskGroups::Impl {
     const std::lock_guard lock(state);
     (job ? g->job : g->plan) = snapshot(g, job, items);
   }
+  QJsonArray publishedItems(const std::shared_ptr<Group> &g, bool job) {
+    const std::lock_guard lock(state);
+    return (job ? g->job : g->plan).value("items").toArray();
+  }
   std::shared_ptr<Group> find(const QString &id) {
     const std::lock_guard lock(state);
     for (const auto &[key, g] : groups)
@@ -256,7 +260,7 @@ struct ImageTaskGroups::Impl {
   }
   void run(const std::shared_ptr<Group> &g, bool job, std::stop_token schedulerStop) {
     std::stop_callback callback(schedulerStop, [&] { g->stop.request_stop(); });
-    auto items = (job ? g->job : g->plan)["items"].toArray();
+    auto items = publishedItems(g, job);
     const bool direct = job && g->manifest["direct"].toBool();
     QElapsedTimer elapsed; elapsed.start();
     const auto fromRequest = [&]() -> qint64 {
@@ -345,7 +349,7 @@ struct ImageTaskGroups::Impl {
         // A member may have been renamed or replaced since approval. Retain
         // its approved identity as well as the currently readable identities,
         // so an earlier output cannot replace the moved source file.
-        for (auto value : g->plan["items"].toArray()) {
+        for (auto value : publishedItems(g, false)) {
           const auto preflight = value.toObject()["preflight"].toObject();
           auto sources = preflight["sources"].toArray();
           sources.append(preflight["input"]);
@@ -579,7 +583,7 @@ struct ImageTaskGroups::Impl {
     if (!submitted.task) {
       g->manifest[job ? "job_state" : "plan_state"] = "failed";
       g->manifest["error"] = QJsonObject{{"code", "resource_limit"}, {"message", QString::fromStdString(submitted.error->message)}};
-      publish(g, job, (job ? g->job : g->plan)["items"].toArray());
+      publish(g, job, publishedItems(g, job));
       fail(submitted.error->code, submitted.error->message.c_str());
     }
   }
@@ -608,11 +612,13 @@ struct ImageTaskGroups::Impl {
     }
     auto g = std::make_shared<Group>();
     const auto uuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    g->manifest = {{"version", 1}, {"id", "group-" + uuid}, {"plan_state", "planning"}};
+    const auto planId = "group-" + uuid;
+    const auto jobId = planId + "-job";
+    g->manifest = {{"version", 1}, {"id", planId}, {"plan_state", "planning"}};
     if (direct) {
       g->manifest["direct"] = true;
       g->manifest["plan_state"] = "interrupted"; // Not a publicly approvable batch plan.
-      g->manifest["job_id"] = "group-" + uuid + "-job";
+      g->manifest["job_id"] = jobId;
       g->manifest["job_state"] = "queued";
       g->manifest["idempotency_key"] = uuid;
       g->manifest["acknowledge_losses"] = false;
@@ -771,16 +777,16 @@ struct ImageTaskGroups::Impl {
     g->manifest["actor_source_guards"] = true;
     g->manifest["batches"] = batches;
     save(path(g) + "/index.json", g->manifest);
-    { const std::lock_guard lock(state); g->plan = snapshot(g, false, items); groups.emplace(g->manifest["id"].toString(), g); }
+    { const std::lock_guard lock(state); g->plan = snapshot(g, false, items); groups.emplace(planId, g); }
     if (direct) {
       auto timing = g->manifest["timings"].toObject(); timing["queue_setup_ms"] = preparation.elapsed();
       timing["protection_inspections"] = protectionInspections;
       g->manifest["timings"] = timing;
       publish(g, true, items); enqueue(g, true);
-      return {{"version", 1}, {"job_id", g->manifest["job_id"]}};
+      return {{"version", 1}, {"job_id", jobId}};
     }
     enqueue(g, false);
-    return {{"version", 1}, {"plan_id", g->manifest["id"]}};
+    return {{"version", 1}, {"plan_id", planId}};
   }
   QJsonObject dispatch(const QJsonObject &q, std::stop_token stop, const PreparationProgress &progress) {
     const auto op = q["operation"].toString();
@@ -799,6 +805,8 @@ struct ImageTaskGroups::Impl {
       }
       if (result["id"].toString() != q["id"].toString())
         fail(ErrorCode::InvalidArgument, "Requested kind does not match group identifier");
+      result.remove("idempotency_key");
+      result.remove("submission_digest");
       if (summary) return plan ? export_plan_summary(result) : export_job_progress(result);
       return result;
     }
@@ -828,7 +836,7 @@ struct ImageTaskGroups::Impl {
     if (op == "pause" || op == "resume") {
       auto g = find(q["id"].toString());
       const std::lock_guard lock(state);
-      if (g->job["id"].toString() != q["id"].toString())
+      if (g->job.value("id").toString() != q["id"].toString())
         fail(ErrorCode::InvalidArgument, "Requested job identifier does not match group job");
       if (!active(g->job["state"].toString()) || g->stop.stop_requested())
         fail(ErrorCode::Conflict, "Only active groups can pause or resume");
@@ -889,13 +897,14 @@ struct ImageTaskGroups::Impl {
           if (!v.toObject()["preflight"].toObject()["losses"].toArray().isEmpty() && !q["acknowledge_losses"].toBool())
             fail(ErrorCode::InvalidArgument, "Group losses require explicit acknowledgement");
       }
-      g->manifest["job_id"] = g->manifest["id"].toString() + "-job";
+      const auto jobId = q["plan_id"].toString() + "-job";
+      g->manifest["job_id"] = jobId;
       g->manifest["job_state"] = "queued"; g->manifest["idempotency_key"] = q["idempotency_key"];
       g->manifest["submission_digest"] = hash(q); g->manifest["acknowledge_losses"] = q["acknowledge_losses"].toBool();
-      auto items = g->plan["items"].toArray();
+      auto items = publishedItems(g, false);
       for (qsizetype i = 0; i < items.size(); ++i) { auto item = items[i].toObject(); item["status"] = "pending"; items[i] = item; }
       publish(g, true, items); enqueue(g, true);
-      return {{"job_id", g->manifest["job_id"]}};
+      return {{"job_id", jobId}};
     }
     fail(ErrorCode::InvalidArgument, "Unknown conversion group operation");
   }
@@ -915,7 +924,7 @@ QJsonObject ImageTaskGroups::request(const QJsonObject &q, std::stop_token stop,
 bool ImageTaskGroups::has_submission_key(const QString &key, const QString &exceptPlan) const {
   const std::lock_guard lock(impl_->state);
   return std::any_of(impl_->groups.begin(), impl_->groups.end(), [&](const auto &entry) {
-    return entry.first != exceptPlan && entry.second->job["idempotency_key"] == key;
+    return entry.first != exceptPlan && entry.second->job.value("idempotency_key") == key;
   });
 }
 bool ImageTaskGroups::contains(const QString &id) const {

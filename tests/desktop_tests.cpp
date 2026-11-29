@@ -794,6 +794,7 @@ private slots:
     QCOMPARE(desktop_->sessionRevision(), revision);
     tab("tasks");
     QCOMPARE(query->property("text").toString(), QString("png"));
+    query->setProperty("text", QString());
     window_->resize(820, 620);
     // Hit-test the tab in the first frame laid out at the new client size.
     QSignalSpy resizedFrame(window_, &QQuickWindow::frameSwapped);
@@ -1349,6 +1350,13 @@ private slots:
     QTRY_VERIFY(session->status().value("pause").toBool());
     session->seek(10., false);
     QTRY_COMPARE(pane->property("position").toDouble(), 10.);
+    // The attached MCP client uses the session API while the timeline is visible.
+    session->loop(9., 13.);
+    QTRY_COMPARE(pane->property("a").toDouble(), 9.);
+    QTRY_COMPARE(pane->property("b").toDouble(), 13.);
+    session->clearLoop();
+    QTRY_COMPARE(pane->property("a").toDouble(), -1.);
+    QTRY_COMPARE(pane->property("b").toDouble(), -1.);
     QTest::keyClick(window_, Qt::Key_Q);
     QCOMPARE(pane->property("a").toDouble(), 10.);
     session->seek(12., false);
@@ -2573,12 +2581,14 @@ private slots:
     evidence_["file_views"] = "legacy migration, persistence, invalid values, 3 modes at persisted 176/600 widths (Workspace clamps 220..400; pane 216/396), tiles 1/2 columns, 10024 rows virtualized, logical scroll restore, keyboard choice/grid, translation stability";
   }
   void filesPaneSplitterCanBeDraggedAndPersistsWidth() {
+    window_->resize(1600, 900);
+    QVERIFY(QMetaObject::invokeMethod(item("workspace"), "navigate", Q_ARG(QVariant, "assets")));
     desktop_->preference("fileWidth", 236);
     desktop_->preference("filesVisible", true);
     auto *files = item("filesPane");
     auto *handle = item("filesPaneSplitterMouseArea");
     QVERIFY(files);
-    QVERIFY(handle && handle->width() >= 14);
+    QTRY_VERIFY(handle && handle->isVisible() && handle->width() >= 14);
     window_->requestActivate();
     QTRY_COMPARE(QGuiApplication::focusWindow(), window_);
     QTRY_COMPARE(qRound(files->width()), 236);
@@ -2635,7 +2645,12 @@ private slots:
     QTRY_VERIFY(idle());
     const auto session = desktop_->sessionRevision();
     const auto selection = desktop_->currentIndex();
-    const auto tasks = desktop_->tasks().size();
+    for (int i = 0; i < 64 && desktop_->tasks().size() < 64; ++i) {
+      desktop_->refresh();
+      QTRY_VERIFY(idle());
+    }
+    const auto tasks = desktop_->tasks();
+    QCOMPARE(tasks.size(), 64);
     desktop_->saveView(3);
     desktop_->listFolders(base);
     QTRY_VERIFY(!desktop_->folderMenu().value("busy").toBool());
@@ -2644,7 +2659,7 @@ private slots:
     QCOMPARE(desktop_->currentIndex(), selection);
     QCOMPARE(desktop_->sessionRevision(), session);
     QCOMPARE(desktop_->scrollPosition(), 3.0);
-    QCOMPARE(desktop_->tasks().size(), tasks);
+    QCOMPARE(desktop_->tasks(), tasks);
     for (auto i = 0; i < 8; ++i) {
       desktop_->listFolders(fixture_);
       desktop_->listFolders(base + "/克劳德");
@@ -2695,6 +2710,7 @@ private slots:
     workspace->setProperty("tasksVisible", false);
     workspace->setProperty("settingsVisible", false);
     workspace->setProperty("conversionVisible", false);
+    QVERIFY(QMetaObject::invokeMethod(workspace, "navigate", Q_ARG(QVariant, "assets")));
     workspace->setProperty("focusMode", false);
     desktop_->preference("filesVisible", true);
     desktop_->navigate(root_ + "/目录导航/Model/克劳德/Texture");
@@ -2775,7 +2791,7 @@ private slots:
     QCOMPARE(hitPath,model + "/场景");
     QTRY_COMPARE(desktop_->directory(), model + "/场景");
     QTRY_VERIFY(idle());
-    auto *childrenPopup=window_->findChild<QObject *>("folderChildrenPopup");
+    auto *childrenPopup=navigation->findChild<QObject *>("folderChildrenPopup");
     QVERIFY(childrenPopup);
     QTRY_VERIFY(!childrenPopup->property("visible").toBool());
     QSignalSpy navigationFrame(window_,&QQuickWindow::frameSwapped);
@@ -2832,7 +2848,7 @@ private slots:
     QTRY_VERIFY(item("hiddenAncestors"));
     QVERIFY(item("hiddenAncestors")->width() >= 32);
     QVERIFY(item("hiddenAncestors")->height() >= 32);
-    auto *ancestors=window_->findChild<QObject *>("ancestorMenu");
+    auto *ancestors=navigation->findChild<QObject *>("ancestorMenu");
     QVERIFY(ancestors);
     QCOMPARE(ancestors->property("count").toInt(),0);
     click(item("hiddenAncestors"));
@@ -2890,7 +2906,10 @@ private slots:
     auto *name=findPath("breadcrumbName",currentRoot);
     QTRY_VERIFY((name=findPath("breadcrumbName",currentRoot)));
     click(name);
-    auto *popup=window_->findChild<QObject *>("folderDrivesPopup"); QVERIFY(popup);
+    auto *navigation = item("folderNavigation");
+    QVERIFY(navigation);
+    auto *popup = navigation->findChild<QObject *>("folderDrivesPopup");
+    QVERIFY(popup);
     QTRY_VERIFY(popup->property("opened").toBool());
     QCOMPARE(desktop_->directory(),small_);
     QStringList choices;
@@ -3082,6 +3101,7 @@ private slots:
                         }));
   }
   void uiImeStateAndLanguages() {
+    QVERIFY(QMetaObject::invokeMethod(item("workspace"), "navigate", Q_ARG(QVariant, "assets")));
     desktop_->navigate(fixture_);
     QTRY_COMPARE(desktop_->count(), 10024);
     QTRY_VERIFY(idle());
@@ -3104,13 +3124,13 @@ private slots:
     QTRY_VERIFY(!desktop_->asset().isEmpty());
     QTRY_VERIFY(idle());
     const auto session = desktop_->sessionRevision();
-    auto *tasks = item("tasksButton");
+    auto *tasks = item("workspaceTab-tasks");
     QVERIFY(tasks);
     QMetaObject::invokeMethod(tasks, "clicked");
     QTest::qWait(100);
     save("03-tasks");
-    QVERIFY(item("nav-assets"));
-    QMetaObject::invokeMethod(item("nav-assets"), "clicked");
+    QVERIFY(item("workspaceTab-assets"));
+    QMetaObject::invokeMethod(item("workspaceTab-assets"), "clicked");
     QCOMPARE(desktop_->sessionRevision(), session);
     desktop_->preference("thumbnails", true);
     QTest::qWait(400);
@@ -3122,7 +3142,7 @@ private slots:
       save("05-" + language);
       QCOMPARE(desktop_->sessionRevision(), session);
     }
-    window_->resize(1280, 800);
+    window_->resize(1000, 800);
     QTest::qWait(100);
     save("06-narrow");
     auto *rail = item("fileRail");
@@ -3589,6 +3609,7 @@ private slots:
     QTRY_VERIFY(idle());
   }
   void keyboardMouseDropAndReadOnly() {
+    QVERIFY(QMetaObject::invokeMethod(item("workspace"), "navigate", Q_ARG(QVariant, "assets")));
     window_->requestActivate();
     QTRY_VERIFY(window_->isActive());
     desktop_->navigate(fixture_);
@@ -3612,6 +3633,11 @@ private slots:
                       target->mapToScene(QPointF(30, 15)).toPoint());
     QCOMPARE(desktop_->selectedCount(), 2);
     QCOMPARE(desktop_->sessionRevision(), session);
+    auto *inspector = item("inspectorPane");
+    QVERIFY(inspector);
+    const auto previousTab = inspector->property("showInfo");
+    const auto restoreTab = qScopeGuard([&] { inspector->setProperty("showInfo", previousTab); });
+    inspector->setProperty("showInfo", true);
     QQuickItem *value = nullptr;
     for (auto *child : visualItems(window_->contentItem(), "readoutValue"))
       if (child->isVisible() &&
@@ -4020,6 +4046,9 @@ private slots:
   }
   void nativeFrameAppearance() {
 #if defined(Q_OS_WIN) && defined(FORMAVIEW_IMAGE_UI)
+    const auto previousAppearance = desktop_->preferences().value("appearance", "light");
+    const auto restoreAppearance = qScopeGuard([&] { desktop_->preference("appearance", previousAppearance); });
+    desktop_->preference("appearance", "dark");
     auto *shortcut = window_->findChild<QObject *>("quickTextureExport");
     desktop_->openPath(small_ + "/唯一图片.png");
     QTRY_COMPARE(desktop_->asset().value("path").toString(), small_ + "/唯一图片.png");
@@ -4053,7 +4082,11 @@ private slots:
       // Require content coverage as well as checking the complete edge band.
       if (client.left > frame.left || client.top > frame.top ||
           client.right < frame.right || client.bottom < frame.bottom) return false;
-      const auto screen = GetDC(nullptr);
+      MONITORINFO monitor{};
+      monitor.cbSize = sizeof(monitor);
+      if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+      const auto pixels = w->screen()->grabWindow(0).toImage();
+      if (pixels.isNull()) return false;
       std::array<int, 4> visible{};
       int bright = 0;
       const int band = std::max(3, qRound(4 * w->devicePixelRatio()));
@@ -4067,14 +4100,14 @@ private slots:
           for (std::size_t side = 0; side < points.size(); ++side) {
             const auto p = points[side];
             if (GetAncestor(WindowFromPoint(p), GA_ROOT) != hwnd) continue;
-            const auto rgb = GetPixel(screen, p.x, p.y);
-            if (rgb == CLR_INVALID) continue;
+            const QPoint point(p.x - monitor.rcMonitor.left, p.y - monitor.rcMonitor.top);
+            if (!pixels.rect().contains(point)) continue;
+            const auto rgb = pixels.pixel(point);
             ++visible[side];
-            if (GetRValue(rgb) > 195 && GetGValue(rgb) > 195 && GetBValue(rgb) > 195) ++bright;
+            if (qRed(rgb) > 195 && qGreen(rgb) > 195 && qBlue(rgb) > 195) ++bright;
           }
         }
       }
-      ReleaseDC(nullptr, screen);
       return std::all_of(visible.begin(), visible.end(), [band](int n) { return n >= 3 * band; }) && bright == 0;
     };
     const auto saveNativeFrame = [this](QWindow *w, const QString &state) {
@@ -4466,6 +4499,7 @@ private slots:
   }
   void paneFocusRecovery() {
     window_->resize(1600, 900);
+    QVERIFY(QMetaObject::invokeMethod(item("workspace"), "navigate", Q_ARG(QVariant, "assets")));
     desktop_->preference("thumbnails", false);
     desktop_->navigate(fixture_);
     QTRY_COMPARE(desktop_->count(), 10024);
@@ -4507,7 +4541,8 @@ private slots:
     QMetaObject::invokeMethod(rail, "clicked");
     QTRY_VERIFY(address->hasActiveFocus());
     QCOMPARE(address->property("text").toString(), fixture_);
-    window_->resize(1280, 800);
+    constexpr int drawerWidth = 1000;
+    window_->resize(drawerWidth, 800);
     QTRY_VERIFY(rail->isVisible());
     auto *drawer = window_->findChild<QObject *>("fileDrawer");
     QVERIFY(drawer);
@@ -4537,7 +4572,7 @@ private slots:
     QTRY_VERIFY(!drawer->property("visible").toBool());
     QTRY_VERIFY(rail->hasActiveFocus());
     const auto session = desktop_->sessionRevision();
-    for (auto width : {1600, 1280}) {
+    for (auto width : {1600, drawerWidth}) {
       window_->resize(width, 900);
       workspace->setProperty("focusMode", true);
       QTest::qWait(60);
@@ -4546,13 +4581,13 @@ private slots:
       QVERIFY(!item("navigationRail"));
       QVERIFY(!item("fileRail"));
       QTest::keyClick(window_, Qt::Key_L, Qt::ControlModifier);
-      if (width == 1280)
+      if (width == drawerWidth)
         QTRY_VERIFY(drawer->property("opened").toBool());
       address = item("address");
       QTRY_VERIFY((address = item("address")));
       QTRY_VERIFY(address->hasActiveFocus());
       QCOMPARE(desktop_->sessionRevision(), session);
-      if (width == 1280) {
+      if (width == drawerWidth) {
         QTest::keyClick(window_, Qt::Key_Escape);
         QTest::keyClick(window_, Qt::Key_Escape);
         QTRY_VERIFY(!drawer->property("opened").toBool());
@@ -5161,11 +5196,13 @@ private slots:
   }
   void pinnedSampleRepickAndWindowStates() {
     auto *session = qobject_cast<ImageSession *>(desktop_->image());
-    desktop_->openPath(small_ + "/唯一图片.png");
-    QTRY_VERIFY(session->available() && !session->busy());
+    const auto path = small_ + "/唯一图片.png";
+    desktop_->openPath(path);
+    QTRY_VERIFY(session->path() == path && session->available() && !session->busy());
     auto *view = qobject_cast<ImageView *>(item("imageViewport"));
     QVERIFY(view);
-    QTest::qWait(100);
+    view->fit();
+    QTRY_VERIFY(view->boundingRect().contains(view->imageRect().center()));
     auto click = [&](QPointF point) {
       QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
                        view->mapToScene(point).toPoint());
@@ -7642,7 +7679,7 @@ private slots:
       QSignalSpy rendered(window_, &QQuickWindow::frameSwapped);
       window_->update();
       QTRY_VERIFY_WITH_TIMEOUT(!rendered.isEmpty(), 5000);
-      auto *button = item("convertImagesButton");
+      auto *button = item("workspaceTab-conversion");
       QVERIFY(button);
       QSignalSpy activated(button, SIGNAL(clicked()));
       QVERIFY(activated.isValid());
@@ -7670,7 +7707,7 @@ private slots:
         if (auto *control = item(region)) frame[region] = bounds(control);
       frames.append(frame);
     };
-    for (const auto &size : {QSize(1600,900), QSize(1280,800)}) {
+    for (const auto &size : {QSize(1600,900), QSize(1000,800)}) {
       window_->resize(size);
       QTRY_COMPARE(window_->size(), size);
       for (const auto &language : {QString("zh-CN"), QString("en"), QString("zh-TW")}) {
@@ -7679,8 +7716,8 @@ private slots:
         QTest::qWait(100);
         QVERIFY(item("topBar") && item("statusBar"));
         QCOMPARE(qRound(item("topBar")->height()), 60);
-        QCOMPARE(qRound(item("statusBar")->height()), 44);
-        QCOMPARE(qRound(item("inspectorPane")->width()), size.width() == 1600 ? 312 : 300);
+        QCOMPARE(qRound(item("statusBar")->height()), 28);
+        QCOMPARE(qRound(item("inspectorPane")->width()), size.width() == 1600 ? 340 : 300);
         if (size.width() == 1600) QCOMPARE(qRound(item("filesPane")->width()), 236);
         else QVERIFY(!item("filesPane"));
         QVERIFY(!item("pixelToggle")->property("checked").toBool());
@@ -7690,7 +7727,7 @@ private slots:
         capture("fidelity-menu-" + suffix);
         QTest::keyClick(window_, Qt::Key_Escape);
         QTest::keyClick(window_, Qt::Key_Escape);
-        if (size.width() == 1280) {
+        if (size.width() == 1000) {
           click(item("fileRail"));
           QTRY_VERIFY(item("address"));
           capture("fidelity-drawer-" + suffix);
@@ -7704,6 +7741,8 @@ private slots:
         capture("fidelity-focus-" + suffix);
         workspace->setProperty("focusMode", false);
         clickConvert();
+        QTRY_VERIFY(item("conversionSteps"));
+        item("conversionSteps")->setProperty("currentIndex", 0);
         QTRY_VERIFY(item("conversionOutputRoot"));
         QVERIFY(!item("previewPane"));
         auto *output = item("conversionOutputRoot");
@@ -7794,7 +7833,7 @@ private slots:
         capture("fidelity-jobs-" + suffix);
         QTest::keyClick(window_, Qt::Key_Escape);
         QTRY_VERIFY(item("previewPane"));
-        QVERIFY(item("convertImagesButton")->hasActiveFocus());
+        QVERIFY(item("workspaceTab-conversion")->hasActiveFocus());
       }
     }
     window_->resize(1600,900);
@@ -7837,6 +7876,8 @@ private slots:
       const auto list = visualItems(window_->contentItem(), name);
       return list.isEmpty() ? nullptr : list.front();
     };
+    QTRY_VERIFY(find("conversionSteps"));
+    find("conversionSteps")->setProperty("currentIndex", 0);
     QTRY_VERIFY(find("conversionOutputRoot"));
     const auto closePopup =
         qScopeGuard([popup = QPointer<QObject>(
@@ -8170,11 +8211,13 @@ private slots:
     QJsonArray results;
     for (int i = 0; i < targets.size(); ++i) {
       const auto target = targets[i];
-      auto *open = item("convertImagesButton");
+      auto *open = item("workspaceTab-conversion");
       QVERIFY(open && open->isEnabled());
       QTest::mouseClick(
           window_, Qt::LeftButton, Qt::NoModifier,
           open->mapToScene({open->width() / 2, open->height() / 2}).toPoint());
+      QTRY_VERIFY(item("conversionSteps"));
+      item("conversionSteps")->setProperty("currentIndex", 0);
       QTRY_VERIFY(item("conversionTarget"));
       QPointer<QObject> dialog(
           window_->findChild<QObject *>("conversionWorkspace"));
@@ -8344,11 +8387,8 @@ private slots:
 #ifdef FORMAVIEW_IMAGE_UI
     auto *service = qobject_cast<ImageJobs *>(desktop_->imageJobs());
     QVERIFY(service && !service->mcpEnabled());
-    const auto scope = service->scope();
-    QVERIFY2(scope.value("output_roots").toList().size() == 1,
-             "A successfully configured scope is required before UI settings "
-             "checks");
-    const auto output = scope.value("output_roots").toList()[0].toString();
+    const auto output = root_ + "/mcp-settings-output";
+    QVERIFY(QDir().mkpath(output));
     const auto python = requireFixture("FORMAVIEW_TEST_MCP_PYTHON");
     const auto adapter = requireFixture("FORMAVIEW_TEST_MCP_ADAPTER");
     desktop_->preference("mcpInputRoot", small_);
@@ -8361,10 +8401,16 @@ private slots:
         QMetaObject::invokeMethod(popup, "close");
     });
     QTRY_VERIFY(item("mcpEnableButton"));
+    auto *modal = dialog->findChild<QObject *>("settingsModal");
+    QTRY_VERIFY(modal && modal->property("opened").toBool());
     auto *input = item("mcpInput");
     QVERIFY(input);
-    input->forceActiveFocus();
+    QTRY_VERIFY(window_->isActive());
+    QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
+                      input->mapToScene(input->boundingRect().center()).toPoint());
+    QTRY_VERIFY(input->hasActiveFocus());
     QTest::keyClick(window_, Qt::Key_A, Qt::ControlModifier);
+    QTRY_COMPARE(input->property("selectedText"), input->property("text"));
     QInputMethodEvent commit;
     commit.setCommitString(small_);
     QCoreApplication::sendEvent(input, &commit);
@@ -8843,10 +8889,12 @@ private slots:
     changed.write("changed after preflight"); changed.close();
     service->submit(true);
     QTRY_VERIFY_WITH_TIMEOUT(!service->busy() && service->job().value("state") == "partially_succeeded", 15000);
-    workspace->setProperty("tasksVisible", true);
+    QVERIFY(QMetaObject::invokeMethod(workspace, "navigate", Q_ARG(QVariant, "tasks")));
     QTRY_VERIFY(item("imageJobsTable"));
     const auto verifyJobChoice = [&] {
-      auto *choice = item("imageJobChoice");
+      auto *batches = item("conversionBatchList");
+      QVERIFY(batches);
+      auto *choice = batches->parentItem()->findChild<QQuickItem *>("imageJobChoice");
       QVERIFY(choice);
       auto jobs = service->jobs();
       // The batch selector presents newest first, independently of journal order.
@@ -8859,7 +8907,9 @@ private slots:
         if (jobs[i].toMap().value("id") == id) selected = static_cast<int>(i);
       QVERIFY(selected >= 0);
       QTRY_COMPARE(choice->property("currentIndex").toInt(), selected);
-      QTRY_COMPARE(item("conversionBatchList")->property("currentIndex").toInt(), choice->property("currentIndex").toInt());
+      QTRY_COMPARE(batches->property("currentIndex").toInt(), selected);
+      auto *card = qvariant_cast<QQuickItem *>(batches->property("currentItem"));
+      QVERIFY(card && card->property("checked").toBool());
       QTRY_VERIFY(item("selectedBatchHeading")->property("text").toString().contains(
           service->job().value("name").toString().isEmpty() ? id.toString() : service->job().value("name").toString()));
       const auto state = service->job().value("state").toString();
@@ -9847,6 +9897,11 @@ private slots:
     QTRY_VERIFY(idle() && !desktop_->asset().isEmpty());
     auto *model=qobject_cast<ModelSession *>(desktop_->model());
     QTRY_VERIFY(!model->busy() && !model->preparing());
+    auto *inspector = item("inspectorPane");
+    QVERIFY(inspector);
+    const auto previousTab = inspector->property("showInfo");
+    const auto restoreTab = qScopeGuard([&] { inspector->setProperty("showInfo", previousTab); });
+    inspector->setProperty("showInfo", true);
     QTRY_VERIFY(item("genericResourceSection"));
     auto *section=item("genericResourceSection");
     QVERIFY(desktop_->reportMissingResource(desktop_->sessionRevision(),"review-fold","missing.png"));

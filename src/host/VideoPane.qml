@@ -118,9 +118,9 @@ FocusScope {
         b = -1
     }
     function markA() {
+        video.clearLoop();
         a = position;
         b = -1;
-        video.clearLoop();
     }
     function markB() {
         if (a >= 0 && position > a) {
@@ -455,6 +455,7 @@ FocusScope {
             id: video
             objectName: "videoSession"
             source: root.source
+            onLoopRangeChanged: (first, last) => { root.a = first; root.b = last }
             onPlaybackFinished: {
                 if (!root.visible || !(VideoPreferences.autoPlayNext || VideoPreferences.loopPlaylist)
                     || video.repeatCurrent || (root.a >= 0 && root.b > root.a))
