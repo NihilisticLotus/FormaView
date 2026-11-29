@@ -262,7 +262,7 @@ struct ModelDocument {
   }
 };
 
-std::shared_ptr<ModelDocument> readGltfModel(const QString &, std::stop_token);
+std::shared_ptr<ModelDocument> readGltfModel(const QString &, std::stop_token, const QString &resourceRoot = {});
 // Shared tail of every reader: classification candidates, UV bounds, display
 // basis, statistics, budgets and bounds. allowEmpty admits documents without
 // triangles (an empty geometry-cache sample) and gives them unit bounds.
@@ -273,7 +273,8 @@ QByteArray modelSourceDigest(const ModelDocument &);
 std::shared_ptr<ModelDocument> readModelDocument(const QString &,
                                                  std::stop_token,
                                                  const QString &reference = {},
-                                                 const QString &companion = {});
+                                                 const QString &companion = {},
+                                                 const QString &resourceRoot = {});
 struct ModelTextureLink {
   std::shared_ptr<const formaview::render::Texture> pixels;
   QString path;

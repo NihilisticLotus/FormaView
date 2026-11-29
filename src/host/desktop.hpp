@@ -1,4 +1,5 @@
 #pragma once
+#include "archive_browser.hpp"
 #include "formaview/scheduler.hpp"
 #include <QAbstractListModel>
 #include <QImage>
@@ -52,6 +53,7 @@ class Desktop final : public QObject {
   Q_OBJECT
   Q_PROPERTY(QAbstractItemModel *files READ files CONSTANT)
   Q_PROPERTY(QAbstractItemModel *videos READ videos CONSTANT)
+  Q_PROPERTY(QObject *archiveBrowser READ archiveBrowser CONSTANT)
   Q_PROPERTY(QObject *image READ image CONSTANT)
   Q_PROPERTY(QObject *model READ model CONSTANT)
   Q_PROPERTY(QObject *imageJobs READ imageJobs CONSTANT)
@@ -86,6 +88,7 @@ public:
   ~Desktop() override;
   QAbstractItemModel *files() { return &files_; }
   QAbstractItemModel *videos() { return &videos_; }
+  QObject *archiveBrowser() { return &archives_; }
   QObject *image() const { return image_.get(); }
   QObject *model() const { return model_.get(); }
   QObject *imageJobs() const { return imageJobs_.get(); }
@@ -213,6 +216,7 @@ private:
   void publish(Job &);
   void refreshVideoPlaylist(bool assetOpened = false);
   FileList files_;
+  ArchiveBrowser archives_;
   FileList videos_;
   QString videoDirectory_;
   bool manualVideoPlaylist_{};

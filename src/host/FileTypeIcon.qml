@@ -29,7 +29,7 @@ Item {
     AppIcon {
         anchors.fill: parent
         visible: !root.category
-        name: root.folder ? "folder" : "file"
+        name: root.folder || root.kind === "archive" ? "folder" : "file"
         size: root.size
         variant: "muted"
     }

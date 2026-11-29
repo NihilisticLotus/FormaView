@@ -422,7 +422,8 @@ void finalizeModelGeometry(ModelDocument &document, std::stop_token stop,
 std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
                                                  std::stop_token stop,
                                                  const QString &reference,
-                                                 const QString &companion) {
+                                                 const QString &companion,
+                                                 const QString &resourceRoot) {
   if (QFileInfo(path).suffix().compare("abc", Qt::CaseInsensitive) == 0)
     // Geometry caches lease and index the whole archive, then present the
     // first timeline sample; later samples are read on demand.
@@ -634,7 +635,7 @@ std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
         } else {
           const std::filesystem::path imagePath(resolved.toStdWString());
           AccessScope imageScope;
-          imageScope.input_roots = {imagePath.parent_path()};
+          imageScope.input_roots = {resourceRoot.isEmpty() ? imagePath.parent_path() : std::filesystem::path(resourceRoot.toStdWString())};
           auto textureLease = InputLease::open(imageScope, imagePath,
                                                64ULL * 1024 * 1024, stop);
           const auto encodedSize = textureLease.snapshot().size_bytes;
@@ -1296,7 +1297,7 @@ std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
     d->meshes.push_back(std::move(m));
   } else if (suffix == "gltf" || suffix == "glb") {
 #ifdef FORMAVIEW_GLTF
-    d = readGltfModel(path, stop);
+    d = readGltfModel(path, stop, resourceRoot);
 #else
     throw skeletal::Failure(ErrorCode::Unsupported,
                             "glTF adapter unavailable in this build");
@@ -1595,6 +1596,10 @@ QString ModelSession::companionCandidate(const QString &psa) const {
 }
 
 void ModelSession::open(const QString &p) {
+  openScoped(p, {});
+}
+void ModelSession::openScoped(const QString &p, const QString &resourceRoot) {
+  resourceRoot_ = resourceRoot;
   // Session reference memory: every PSA open in this process retries the
   // user's remembered PSK choice; each file re-verifies compatibility and
   // rejects with a warning instead of silently reusing a wrong skeleton.
@@ -1646,10 +1651,10 @@ void ModelSession::startPending() {
   const auto reference = referencePath_, companion = companionPath_;
   std::stop_source stop;
   const auto token = stop.get_token();
-  auto future = std::async(std::launch::async, [p, reference, companion, token] {
+  auto future = std::async(std::launch::async, [p, reference, companion, resourceRoot = resourceRoot_, token] {
     Result r;
     try {
-      auto document = readModelDocument(p, token, reference, companion);
+      auto document = readModelDocument(p, token, reference, companion, resourceRoot);
       check(token);
       const int mesh=document ? initialMeshFor(*document) : 0;
       const int binding=document && !document->meshes.empty() &&

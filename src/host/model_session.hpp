@@ -252,6 +252,7 @@ public:
   Q_INVOKABLE void cancelTexture();
   Q_INVOKABLE void retryTexture();
   Q_INVOKABLE void open(const QString &);
+  void openScoped(const QString &path, const QString &resourceRoot);
   Q_INVOKABLE void setAnimationReference(const QString &reference);
   Q_INVOKABLE void setAnimationCompanion(const QString &companion);
   Q_INVOKABLE void clear();
@@ -413,7 +414,7 @@ private:
   QTimer animTimer_;
   QElapsedTimer animClock_;
   QString path_, pending_, error_;
-  QString referencePath_, companionPath_;
+  QString referencePath_, companionPath_, resourceRoot_;
   // Session-level reference memory (process lifetime only, never persisted):
   // the user's last explicit PSK choice, re-verified per PSA on every open.
   QString sessionReferencePath_;

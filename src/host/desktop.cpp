@@ -108,6 +108,7 @@ QString kind(const QString &name) {
   // batch conversion inputs; the preview exports its current frame only.
   if (suffix == "abc")
     return "cache";
+  if (ArchiveBrowser::supports(name)) return "archive";
   return "other";
 }
 QString stateName(formaview::TaskState state) {
@@ -248,6 +249,7 @@ void Desktop::styleToolWindow(QObject *window) {
 Desktop::Desktop(QObject *parent, std::function<QString()> desktopLocation)
     : QObject(parent), files_(this), videos_(this),
       desktopLocation_(std::move(desktopLocation)) {
+  connect(&archives_, &ArchiveBrowser::ready, this, &Desktop::openPath);
   if (!desktopLocation_)
     desktopLocation_ = [] { return QStandardPaths::writableLocation(QStandardPaths::DesktopLocation); };
   recentWriter_.setMaxThreadCount(1);
@@ -775,7 +777,7 @@ void Desktop::select(int row, int modifiers) {
   files_.select(row, modifiers);
   emit changed();
   if (!(modifiers & (Qt::ControlModifier | Qt::ShiftModifier)) &&
-      !entry->directory)
+      !entry->directory && entry->kind != "archive")
     openPath(entry->path);
 }
 void Desktop::activate(int row) {
@@ -809,6 +811,13 @@ void Desktop::openPath(const QString &input) {
   const auto path = localPath(input);
   requested_ = path;
   error_.clear();
+  if (ArchiveBrowser::supports(path) && !QFileInfo(path).isDir()) {
+    ++assetRevision_;
+    archives_.open(path);
+    emit changed();
+    return;
+  }
+  archives_.dismiss();
   emit changed();
   const auto navigationRevision = directoryRevision_;
   start("inspect", path, ++assetRevision_,
@@ -890,6 +899,13 @@ void Desktop::refreshVideoPlaylist(bool assetOpened) {
     manualVideoPlaylist_ = false;
     videoDirectory_ = folder;
     videos_.replace({});
+  }
+  if (!archives_.sourceFor(path).isEmpty()) {
+    if (videos_.indexOf(path) < 0) {
+      const QFileInfo info(path);
+      videos_.replace({{path,info.fileName(),"video",info.size(),info.lastModified().toMSecsSinceEpoch(),false}});
+    }
+    return;
   }
   if (folder.isEmpty() || directory_ != folder || !source_)
     return;
@@ -993,7 +1009,9 @@ void Desktop::retry(const QString &id) {
 void Desktop::copy(const QString &text) {
   QGuiApplication::clipboard()->setText(text);
 }
-void Desktop::reveal(const QString &path) {
+void Desktop::reveal(const QString &input) {
+  const auto archive = archives_.sourceFor(input);
+  const auto path = archive.isEmpty() ? input : archive;
   if (path.isEmpty()) return;
 #ifdef Q_OS_WIN
   revealTimer_.stop();
@@ -1019,6 +1037,7 @@ void Desktop::reveal(const QString &path) {
       QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
 }
 void Desktop::clearAsset() {
+  archives_.dismiss();
 #ifdef FORMAVIEW_MODEL_UI
   static_cast<ModelSession *>(model_.get())->clear();
 #endif
@@ -1251,7 +1270,7 @@ void Desktop::publish(Job &job) {
     // the model workspace as skeleton documents.
     if (asset_["kind"] == "model" || asset_["kind"] == "animation" ||
         asset_["kind"] == "cache")
-      static_cast<ModelSession *>(model_.get())->open(job.path);
+      static_cast<ModelSession *>(model_.get())->openScoped(job.path, archives_.resourceRoot(job.path));
     else
       static_cast<ModelSession *>(model_.get())->clear();
 #endif
@@ -1273,7 +1292,9 @@ void Desktop::publish(Job &job) {
           files_.select(row, 0);
       }
     }
-    if (parent != directory_ &&
+    const auto archive = archives_.sourceFor(job.path);
+    if (!archive.isEmpty()) asset_["archive"] = archive;
+    if (archive.isEmpty() && parent != directory_ &&
         job.result->navigationRevision == directoryRevision_) {
       const auto path = job.path;
       const auto revision = assetRevision_;

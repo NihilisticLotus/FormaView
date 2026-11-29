@@ -5,6 +5,7 @@ import QtQuick.Dialogs
 Item {
     id: root
     objectName: "workspace"
+    ArchiveContents { controller: root.controller; onPreviewSelected: root.navigate("assets") }
     required property var controller
     property bool browsing: true
     readonly property string openedPath: controller.asset.path || ""
@@ -35,6 +36,7 @@ Item {
         const index = tabIndex(path)
         if (index < 0) return
         openedAssets.remove(index)
+        Qt.callLater(() => { if (root.tabIndex(path) < 0) root.controller.archiveBrowser.release(path) })
         if (path !== (openedPath || controller.requested) && openedAssets.count) {
             // Supersede a tab selection whose inspection has not finished yet.
             if (path === controller.requested && openedPath) controller.openPath(openedPath)
@@ -219,6 +221,13 @@ Item {
                     onClicked: root.toggleFiles()
                 }
                 Tool { iconName: "folder"; quiet: true; text: root.width > 1100 ? Theme.t("打开","Open","開啟") : ""; hint: Theme.t("打开文件","Open file","開啟檔案"); onClicked: fileDialog.present() }
+                Tool {
+                    objectName: "returnToArchive"; visible: !!root.controller.asset.archive
+                    iconName: "assets"; quiet: true
+                    text: root.width > 1100 ? Theme.t("包内文件","Archive contents","壓縮檔內容") : ""
+                    hint: Theme.t("查看压缩包内容","Show archive contents","檢視壓縮檔內容")
+                    onClicked: root.controller.openPath(root.controller.asset.archive)
+                }
                 Item { Layout.fillWidth: true }
                 Rectangle {
                     readonly property bool captionClient: true

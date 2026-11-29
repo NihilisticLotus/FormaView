@@ -29,7 +29,7 @@ find_package(Qt6 6.12.0 EXACT REQUIRED COMPONENTS PngPrivate BundledLibpng)
 if(TARGET formaview_models)
     target_link_libraries(formaview_models PRIVATE Qt6::PngPrivate Qt6::BundledLibpng)
 endif()
-qt_add_library(formaview_desktop STATIC desktop.cpp desktop.hpp window_chrome.cpp window_chrome.hpp desktop_trace.cpp desktop_trace.hpp thumbnail.cpp thumbnail.hpp)
+qt_add_library(formaview_desktop STATIC desktop.cpp desktop.hpp archive_browser.cpp archive_browser.hpp window_chrome.cpp window_chrome.hpp desktop_trace.cpp desktop_trace.hpp thumbnail.cpp thumbnail.hpp)
 target_link_libraries(formaview_desktop PRIVATE Qt6::PngPrivate Qt6::BundledLibpng)
 target_link_libraries(formaview_desktop PUBLIC FormaView::Core Qt6::Quick PRIVATE formaview_options)
 if(WIN32)
@@ -123,7 +123,7 @@ target_compile_definitions(formaview PRIVATE
 set_target_properties(formaview PROPERTIES QT_QMLCACHEGEN_ARGUMENTS "--only-bytecode")
 set_source_files_properties(Theme.qml Explain.qml VideoPreferences.qml KeyBindings.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 set(desktop_qml FrostEffect.qml FrostRequest.qml PickerBackdrop.qml FrostDialog.qml FrostFileDialog.qml FrostFolderDialog.qml Main.qml GlassPanel.qml VideoPreferences.qml KeyBindings.qml Theme.qml Explain.qml ExplainedText.qml AppIcon.qml FileTypeIcon.qml NavButton.qml NavigationRail.qml Tool.qml Field.qml Readout.qml Choice.qml AppPopupMenu.qml AppMenuItem.qml SectionHeader.qml PageTab.qml OptionCheck.qml FormGroup.qml NumberField.qml FolderNavigation.qml LibraryFileGroups.qml LibraryWorkspace.qml FilesPane.qml
-    Inspector.qml VideoControlGlass.qml VideoPane.qml PlaybackInfo.qml VideoTimeline.qml VideoPlaylist.qml PreviewPane.qml TasksPane.qml SettingsDialog.qml GeneralSettings.qml KeyboardSettings.qml SettingsGroup.qml SettingsRow.qml Toggle.qml AppMenu.qml Workspace.qml)
+    ArchiveContents.qml Inspector.qml VideoControlGlass.qml VideoPane.qml PlaybackInfo.qml VideoTimeline.qml VideoPlaylist.qml PreviewPane.qml TasksPane.qml SettingsDialog.qml GeneralSettings.qml KeyboardSettings.qml SettingsGroup.qml SettingsRow.qml Toggle.qml AppMenu.qml Workspace.qml)
 if(TARGET formaview_models)
     list(APPEND desktop_qml SkeletonComparePane.qml
         AnimationBar.qml AnimationClipChoice.qml AnimationSpeedField.qml CacheTimeline.qml

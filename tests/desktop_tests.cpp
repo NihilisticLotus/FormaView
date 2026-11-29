@@ -967,6 +967,207 @@ private slots:
     desktop_->clearAsset();
   }
 #endif
+  void archivePreview_data() {
+    QTest::addColumn<QString>("format");
+    QTest::addColumn<QString>("suffix");
+    QTest::newRow("zip") << QString("zip") << QString("zip");
+    QTest::newRow("zip-utf8") << QString("zip") << QString("zip");
+    QTest::newRow("7z") << QString("7zip") << QString("7z");
+    QTest::newRow("tar-gzip") << QString("pax") << QString("tar.gz");
+  }
+  void archivePreview() {
+#if defined(Q_OS_WIN) && defined(FORMAVIEW_IMAGE_UI) &&                        \
+    defined(FORMAVIEW_MODEL_UI)
+    QFETCH(QString, format);
+    QFETCH(QString, suffix);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString base = temp.filePath("内容");
+    QVERIFY(QDir().mkpath(base + "/models"));
+    QVERIFY(QDir().mkpath(base + "/textures"));
+    QImage pixels(32, 16, QImage::Format_RGB32);
+    pixels.fill(Qt::green);
+    QVERIFY(pixels.save(base + "/textures/预览.png"));
+    pixels.fill(Qt::blue);
+    QVERIFY(pixels.save(base + "/models/预览.png"));
+    QVERIFY(QFile::copy(QFINDTESTDATA("fixtures/seek-clock.mp4"),
+                        base + "/video.mp4"));
+    QFile original(QFINDTESTDATA("fixtures/direction-plane.gltf"));
+    QVERIFY(original.open(QIODevice::ReadOnly));
+    auto gltf = QJsonDocument::fromJson(original.readAll()).object();
+    auto buffer = gltf["buffers"].toArray().first().toObject();
+    const auto data = QByteArray::fromBase64(
+        buffer["uri"].toString().section(',', 1).toLatin1());
+    buffer["uri"] = "mesh.bin";
+    gltf["buffers"] = QJsonArray{buffer};
+    gltf["images"] = QJsonArray{QJsonObject {
+      {"uri", "../textures/预览.png"}
+    }};
+    gltf["textures"] = QJsonArray{QJsonObject { {"source", 0} }};
+    gltf["materials"] = QJsonArray{QJsonObject {
+      { "pbrMetallicRoughness",
+        QJsonObject {
+          { "baseColorTexture",
+            QJsonObject {
+              {"index", 0}
+            } }
+        } }
+    }};
+    auto meshes = gltf["meshes"].toArray();
+    auto mesh = meshes.first().toObject();
+    auto primitives = mesh["primitives"].toArray();
+    auto primitive = primitives.first().toObject();
+    primitive["material"] = 0;
+    primitives[0] = primitive;
+    mesh["primitives"] = primitives;
+    meshes[0] = mesh;
+    gltf["meshes"] = meshes;
+    QFile geometry(base + "/models/mesh.bin"),
+        model(base + "/models/model.gltf");
+    QVERIFY(geometry.open(QIODevice::WriteOnly));
+    QCOMPARE(geometry.write(data), data.size());
+    geometry.close();
+    QVERIFY(model.open(QIODevice::WriteOnly));
+    QVERIFY(model.write(QJsonDocument(gltf).toJson()) > 0);
+    model.close();
+    const auto path = temp.filePath("测试." + suffix);
+    QStringList args{"-c", "--format", format};
+    if (QByteArray(QTest::currentDataTag()) == "zip-utf8")
+      args << "--options" << "zip:hdrcharset=UTF-8";
+    if (suffix.endsWith("gz"))
+      args << "-z";
+    args << "-f" << path << "-C" << base << ".";
+    QCOMPARE(QProcess::execute(QDir::fromNativeSeparators(
+                                   qEnvironmentVariable("SystemRoot")) +
+                                   "/System32/tar.exe",
+                               args),
+             0);
+    auto *browser = qobject_cast<ArchiveBrowser *>(desktop_->archiveBrowser());
+    auto *dialog = window_->findChild<QObject *>("archiveContents");
+    QVERIFY(browser && dialog);
+    auto click = [&](QQuickItem *button) {
+      QTest::mouseClick(
+          window_, Qt::LeftButton, Qt::NoModifier,
+          button->mapToScene(button->boundingRect().center()).toPoint());
+    };
+    auto preview = [&](const QString &name) {
+      QTRY_VERIFY(dialog->property("opened").toBool() && !browser->busy());
+      QVERIFY2(browser->error().isEmpty(), qPrintable(browser->error()));
+      QVERIFY2(browser->members().contains(name),
+               qPrintable(browser->members().join(" | ")));
+      auto *search = item("archiveSearch");
+      QVERIFY(search);
+      search->setProperty("text", name);
+      QTRY_VERIFY(item("archiveEntry") &&
+                  item("archiveEntry")->property("modelData").toString() ==
+                      name);
+      click(item("archiveEntry"));
+      QTRY_VERIFY2_WITH_TIMEOUT(!dialog->property("visible").toBool(),
+                                qPrintable(browser->error()), 10000);
+      QTRY_COMPARE(desktop_->asset().value("archive").toString(), path);
+      QTRY_VERIFY(
+          desktop_->asset().value("path").toString().endsWith("/" + name));
+    };
+    auto reopen = [&] {
+      QTRY_VERIFY(item("returnToArchive"));
+      click(item("returnToArchive"));
+    };
+    desktop_->openUrls({QUrl::fromLocalFile(path)});
+    preview("textures/预览.png");
+    const auto first = desktop_->asset().value("path").toString();
+    auto *image = qobject_cast<ImageSession *>(desktop_->image());
+    QTRY_VERIFY(image->available() && image->path() == first);
+    QCOMPARE(QImage(first).pixelColor(0, 0), QColor(Qt::green));
+    QVERIFY(
+        !QFileInfo::exists(QFileInfo(first).dir().filePath("../video.mp4")));
+    reopen();
+    preview("models/预览.png");
+    QCOMPARE(
+        QImage(desktop_->asset().value("path").toString()).pixelColor(0, 0),
+        QColor(Qt::blue));
+    reopen();
+    preview("models/model.gltf");
+    auto *scene = qobject_cast<ModelSession *>(desktop_->model());
+    QTRY_VERIFY_WITH_TIMEOUT(scene->available() && scene->frame(), 10000);
+    const auto hasGreenTexture = [&] {
+      const auto pose = scene->frame();
+      // GPU poses refer to the resident geometry that owns the draw textures.
+      const auto frame = pose && pose->geometry ? pose->geometry : pose;
+      return frame &&
+             std::any_of(frame->textures.begin(), frame->textures.end(),
+                         [](const auto &texture) {
+                           return texture && texture->width == 32 &&
+                                  texture->height == 16 &&
+                                  texture->rgba.size() >= 4 &&
+                                  texture->rgba[0] < .01F &&
+                                  texture->rgba[1] > .99F &&
+                                  texture->rgba[2] < .01F;
+                         });
+    };
+    QTRY_VERIFY2(hasGreenTexture(), qPrintable(QString::fromUtf8(
+        QJsonDocument::fromVariant(scene->resources()).toJson(QJsonDocument::Compact))
+        + " " + scene->warnings().join(" | ")));
+    const auto folder = QFileInfo(scene->path()).dir();
+    QVERIFY(!QFileInfo::exists(folder.filePath("预览.png")));
+    QCOMPARE(QImage(folder.filePath("../textures/预览.png")).pixelColor(0, 0),
+             QColor(Qt::green));
+    QFile copied(folder.filePath("mesh.bin"));
+    QVERIFY(copied.open(QIODevice::ReadOnly));
+    QCOMPARE(copied.readAll(), data);
+    reopen();
+    preview("video.mp4");
+    QTRY_VERIFY(item("videoSession"));
+    auto *video = qobject_cast<VideoSession *>(item("videoSession"));
+    QTRY_VERIFY_WITH_TIMEOUT(video->status().value("duration").toDouble() > 3.,
+                             10000);
+    video->setOption("pause", "yes");
+    video->seek(2., false);
+    QTRY_VERIFY(!video->seekPending() &&
+                std::abs(video->status().value("time-pos").toDouble() - 2.) <
+                    .25);
+    QCOMPARE(desktop_->videos()->rowCount(), 1);
+    reopen();
+    preview("textures/预览.png");
+    QCOMPARE(desktop_->asset().value("path").toString(), first);
+    QVERIFY(QMetaObject::invokeMethod(item("workspace"), "closeAssetTab",
+                                      Q_ARG(QString, first)));
+    QTRY_VERIFY(!QFileInfo::exists(first));
+    desktop_->clearAsset();
+#else
+    QSKIP("Requires Windows archive writer and media preview components");
+#endif
+  }
+  void archiveRarAndInvalidInput() {
+#ifdef Q_OS_WIN
+    QTemporaryDir folder;
+    const auto damaged = folder.filePath("broken.zip");
+    QFile broken(damaged);
+    QVERIFY(broken.open(QIODevice::WriteOnly));
+    broken.write("not an archive");
+    broken.close();
+    ArchiveBrowser browser;
+    QSignalSpy ready(&browser, &ArchiveBrowser::ready);
+    browser.open(damaged);
+    QTRY_VERIFY(!browser.busy());
+    QVERIFY(!browser.error().isEmpty());
+    QVERIFY(browser.members().isEmpty());
+    const auto rar = QFINDTESTDATA("fixtures/preview-stored.rar");
+    QVERIFY(!rar.isEmpty());
+    browser.open(damaged);
+    browser.open(rar);
+    QTRY_VERIFY(!browser.busy());
+    QVERIFY2(browser.error().isEmpty(), qPrintable(browser.error()));
+    QCOMPARE(browser.members(), QStringList{"preview.bmp"});
+    browser.preview("preview.bmp");
+    QTRY_COMPARE(ready.count(), 1);
+    const auto path = ready.first().first().toString();
+    QCOMPARE(QImage(path).pixelColor(0, 0), QColor(43, 131, 207));
+    browser.release(path);
+    QVERIFY(!QFileInfo::exists(path));
+#else
+    QSKIP("Windows inbox archive reader");
+#endif
+  }
   void videoPlaylistFollowsPlaybackFolder() {
     QTemporaryDir media(root_ + "/video-playlist-XXXXXX");
     QVERIFY(media.isValid());

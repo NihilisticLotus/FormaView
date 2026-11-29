@@ -67,13 +67,14 @@ struct Budget {
 };
 struct Inputs {
   std::stop_token stop;
+  QString resourceRoot;
   std::vector<InputLease> leases;
   std::uint64_t bytes{};
   QByteArray read(const QString &path) {
     check(stop);
     const std::filesystem::path p(path.toStdWString());
     AccessScope scope;
-    scope.input_roots = {p.parent_path()};
+    scope.input_roots = {resourceRoot.isEmpty() ? p.parent_path() : std::filesystem::path(resourceRoot.toStdWString())};
     auto lease = InputLease::open(scope, p, 512ULL * 1024 * 1024, stop);
     if (lease.snapshot().size_bytes > 512ULL * 1024 * 1024 - bytes)
       throw skeletal::Failure(ErrorCode::ResourceLimit,
@@ -268,10 +269,11 @@ std::map<std::size_t, NodeLod> sceneLods(const cgltf_data &data,
 } // namespace
 
 std::shared_ptr<ModelDocument> readGltfModel(const QString &path,
-                                             std::stop_token stop) {
+                                             std::stop_token stop, const QString &resourceRoot) {
   Budget budget;
   budget.stop = stop;
   Inputs inputs;
+  inputs.resourceRoot = resourceRoot;
   inputs.stop = stop;
   const auto main = inputs.read(path);
   auto result = std::make_shared<ModelDocument>();
