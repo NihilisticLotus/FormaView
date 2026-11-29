@@ -228,6 +228,22 @@ Item {
                     hint: Theme.t("查看压缩包内容","Show archive contents","檢視壓縮檔內容")
                     onClicked: root.controller.openPath(root.controller.asset.archive)
                 }
+                Row {
+                    visible: !!root.controller.asset.archive && root.currentPage === "assets"
+                    Repeater {
+                        model: [-1, 1]
+                        Tool {
+                            required property int modelData
+                            readonly property string neighbor: root.controller.archiveBrowser.adjacent(root.openedPath, modelData)
+                            objectName: modelData < 0 ? "archivePrevious" : "archiveNext"
+                            quiet: true; iconName: "return"; iconRotation: modelData < 0 ? 0 : 180
+                            enabled: !!neighbor && !root.controller.archiveBrowser.busy
+                            hint: (modelData < 0 ? Theme.t("上一个文件","Previous file","上一個檔案") : Theme.t("下一个文件","Next file","下一個檔案"))
+                                  + (neighbor ? " · " + neighbor.split("/").pop() : "")
+                            onClicked: root.controller.archiveBrowser.previewAdjacent(root.openedPath, modelData)
+                        }
+                    }
+                }
                 Item { Layout.fillWidth: true }
                 Rectangle {
                     readonly property bool captionClient: true

@@ -1,4 +1,6 @@
 #include "thumbnail.hpp"
+#include "archive_browser.hpp"
+#include "desktop.hpp"
 #ifdef FORMAVIEW_VIDEO_THUMBNAILS
 #include "video_frames.hpp"
 #endif
@@ -407,28 +409,61 @@ struct ThumbnailProvider::Impl {
         if (stop.stop_requested())
           result.error = "Thumbnail cancelled";
         else {
-          const bool video = work.id.startsWith(u"video/");
-          const auto encoded = QByteArray::fromBase64(
-              work.id.section('?', 0, 0).mid(video ? 6 : 0).toLatin1(),
-              QByteArray::Base64UrlEncoding |
-                  QByteArray::AbortOnBase64DecodingErrors);
+          const auto id = work.id.section('?', 0, 0);
+          const bool packed = id.startsWith(u"archive/");
+          const auto unbase64 = [](const QString &text) {
+            return QByteArray::fromBase64(
+                text.toLatin1(), QByteArray::Base64UrlEncoding |
+                                     QByteArray::AbortOnBase64DecodingErrors);
+          };
+          const auto member =
+              packed ? QString::fromUtf8(unbase64(id.section('/', 2)))
+                     : QString{};
+          const bool video = packed ? Desktop::assetKind(member) == "video"
+                                    : id.startsWith(u"video/");
           const auto path =
-              QString::fromUtf8(QByteArray::fromPercentEncoding(encoded));
+              packed ? QString::fromUtf8(unbase64(id.section('/', 1, 1)))
+                     : QString::fromUtf8(QByteArray::fromPercentEncoding(
+                           unbase64(id.mid(video ? 6 : 0))));
           const QFileInfo file(path);
           if (path.isEmpty() || !file.isAbsolute() || !file.isFile() ||
-              (!video && file.size() > maxInput))
+              (!packed && !video && file.size() > maxInput))
             result.error =
                 "Image unavailable or exceeds thumbnail input budget";
           else {
             const auto before = stamp(file);
-            const auto key = (video ? QStringLiteral("video/") : QString{}) + path + '\n' + before;
+            const auto key =
+                (packed
+                     ? id
+                     : (video ? QStringLiteral("video/") : QString{}) + path) +
+                '\n' + before;
             {
               std::lock_guard lock(mutex);
               if (const auto *image = cache.object(key))
                 result.image = *image;
             }
             if (result.image.isNull()) {
-              result = decode(path, video, stop);
+              if (packed) {
+                // Most videos can provide their first frame from the opening
+                // packets. A tail-indexed container may require the complete
+                // seekable file.
+                bool partial = false;
+                const auto budget = video ? (qint64{32} << 30) : maxInput;
+                auto temp = ArchiveBrowser::thumbnailInput(
+                    path, member, budget, stop, video ? &partial : nullptr);
+                result = temp ? decode(temp->filePath(member), video, stop)
+                              : Result{{}, "Archive thumbnail unavailable"};
+                if (temp && partial && result.image.isNull() &&
+                    !stop.stop_requested()) {
+                  temp.reset();
+                  temp = ArchiveBrowser::thumbnailInput(path, member, budget,
+                                                        stop);
+                  if (temp)
+                    result = decode(temp->filePath(member), video, stop);
+                }
+              } else {
+                result = decode(path, video, stop);
+              }
               if (before != stamp(QFileInfo(path)))
                 result = {{}, "Image changed while loading"};
               if (!result.image.isNull() && !stop.stop_requested()) {

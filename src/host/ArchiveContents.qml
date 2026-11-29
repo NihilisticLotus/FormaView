@@ -37,6 +37,7 @@ FrostDialog {
         Field {
             id: search; objectName: "archiveSearch"; Layout.fillWidth: true
             placeholderText: Theme.t("搜索包内路径","Search archive paths","搜尋壓縮檔路徑")
+            onTextChanged: root.browser.filter(text)
             onAccepted: { if (members.count > 0) { members.currentIndex = 0; members.forceActiveFocus() } }
         }
         Label {
@@ -51,27 +52,53 @@ FrostDialog {
             id: members; objectName: "archiveMemberList"
             Layout.fillWidth: true; Layout.fillHeight: true
             clip: true; reuseItems: true; enabled: !root.browser.busy
-            model: {
-                const names = root.browser.members
-                const keyword = search.text.toLowerCase().trim()
-                return keyword ? names.filter(name => name.toLowerCase().includes(keyword)) : names
-            }
+            model: root.browser.rows
             ScrollBar.vertical: ScrollBar {}
-            Keys.onReturnPressed: if (currentItem && currentItem.enabled) root.browser.preview(currentItem.modelData)
+            Keys.onReturnPressed: if (currentItem && currentItem.enabled) currentItem.activate()
+            Keys.onRightPressed: if (currentItem && currentItem.folder && !currentItem.unfolded) currentItem.activate()
+            Keys.onLeftPressed: if (currentItem && currentItem.folder && currentItem.unfolded) currentItem.activate()
             delegate: ItemDelegate {
                 id: row; required property string modelData; required property int index
                 objectName: "archiveEntry"
                 readonly property string kind: root.controller.fileKindForPath(modelData)
-                width: ListView.view.width; height: 34
-                enabled: ["image","video","model","animation","cache"].includes(kind) && !modelData.endsWith("/")
+                readonly property bool folder: modelData.endsWith("/")
+                readonly property string relativeName: folder ? modelData.slice(0, -1) : modelData
+                readonly property bool searching: search.text.trim().length > 0
+                readonly property int depth: searching ? 0 : relativeName.split("/").length - 1
+                property bool unfolded: false
+                function refreshExpanded(): void { unfolded = folder && root.browser.expanded(modelData) }
+                onModelDataChanged: refreshExpanded()
+                Component.onCompleted: refreshExpanded()
+                Connections { target: root.browser; function onRowsChanged() { row.refreshExpanded() } }
+                function activate(): void {
+                    if (folder) {
+                        const path = modelData
+                        root.browser.toggleFolder(path)
+                        members.currentIndex = root.browser.rows.indexOf(path)
+                        members.forceActiveFocus()
+                    } else root.browser.preview(modelData)
+                }
+                width: ListView.view.width; height: 38
+                leftPadding: 6 + Math.min(depth, 12) * 14
+                enabled: folder || ["image","video","model","animation","cache"].includes(kind)
                 Accessible.name: modelData
-                onClicked: root.browser.preview(modelData)
+                onClicked: activate()
                 background: Rectangle {
                     radius: 5; color: row.hovered || (members.activeFocus && members.currentIndex === row.index) ? Theme.hover : "transparent"
                 }
                 contentItem: RowLayout {
-                    FileTypeIcon { kind: row.kind; folder: row.modelData.endsWith("/"); size: 18 }
-                    Label { Layout.fillWidth: true; text: row.modelData; textFormat: Text.PlainText; elide: Text.ElideMiddle; color: row.enabled ? Theme.text : Theme.muted }
+                    Label { Layout.preferredWidth: 12; text: row.folder ? (row.unfolded ? "▾" : "▸") : ""; color: Theme.muted }
+                    Item {
+                        Layout.preferredWidth: 46; Layout.preferredHeight: 32
+                        FileTypeIcon { anchors.centerIn: parent; visible: thumb.status !== Image.Ready; kind: row.kind; folder: row.folder; size: 18 }
+                        Image {
+                            id: thumb; objectName: "archiveThumbnail"
+                            anchors.fill: parent; asynchronous: true; fillMode: Image.PreserveAspectFit
+                            source: root.visible && row.visible && (row.kind === "image" || row.kind === "video")
+                                    ? root.browser.thumbnailUrl(row.modelData) : ""
+                        }
+                    }
+                    Label { Layout.fillWidth: true; text: row.searching ? row.modelData : row.relativeName.split("/").pop(); textFormat: Text.PlainText; elide: Text.ElideMiddle; color: row.enabled ? Theme.text : Theme.muted }
                 }
                 ToolTip.visible: hovered && truncatedLabelNeeded
                 readonly property bool truncatedLabelNeeded: contentItem.implicitWidth > availableWidth

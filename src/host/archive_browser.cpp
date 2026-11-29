@@ -1,5 +1,6 @@
 #include "archive_browser.hpp"
 #include "desktop.hpp"
+#include <QCollator>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -20,7 +21,23 @@
 #include <sys/types.h>
 #endif
 
+struct ArchiveDirectory {
+  QStringList members;
+  QHash<QString, QStringList>
+      children; // directory keys include the trailing slash
+};
 namespace {
+QString parentFolder(const QString &name) {
+  const auto end = name.size() - (name.endsWith('/') ? 1 : 0);
+  return name.left(name.left(end).lastIndexOf('/') + 1);
+}
+bool previewable(const QString &member) {
+  if (member.endsWith('/'))
+    return false;
+  const auto kind = Desktop::assetKind(member);
+  return kind == "image" || kind == "video" || kind == "model" ||
+         kind == "animation" || kind == "cache";
+}
 // libarchive's public reader ABI. Resolve it at runtime so an older Windows
 // installation without the inbox reader can still use all other previews.
 struct archive;
@@ -91,7 +108,9 @@ constexpr qint64 cacheBudget = qint64{32} << 30;
 struct ReadResult {
   QString error;
   QStringList names;
+  std::shared_ptr<ArchiveDirectory> index;
   qint64 bytes{};
+  bool partial{};
   std::shared_ptr<QTemporaryDir> directory;
 };
 QString safeName(QString path) {
@@ -157,7 +176,8 @@ std::optional<QSet<QString>> gltfResources(const QString &member,
 }
 void readPass(ReadResult &result, const QString &path, const QString &member,
               qint64 budget, std::stop_token stop, bool sidecars,
-              const std::optional<QSet<QString>> &references) {
+              const std::optional<QSet<QString>> &references,
+              qint64 prefix = 0) {
   static const ReaderApi api;
   if (!api.available) {
     result.error = QObject::tr("此系统没有可用的压缩包读取组件。");
@@ -243,7 +263,8 @@ void readPass(ReadResult &result, const QString &path, const QString &member,
       result.names.append(name);
       continue;
     }
-    if (api.size(entry) > budget - result.bytes) {
+    if ((prefix ? std::min(prefix, api.size(entry)) : api.size(entry)) >
+        budget - result.bytes) {
       result.error = QObject::tr("预览缓存空间不足。");
       return;
     }
@@ -256,7 +277,14 @@ void readPass(ReadResult &result, const QString &path, const QString &member,
     }
     std::array<char, 128 * 1024> buffer;
     while (!stop.stop_requested()) {
-      const auto size = api.data(a, buffer.data(), buffer.size());
+      if (prefix && result.bytes == prefix) {
+        result.partial = api.size(entry) != prefix;
+        break;
+      }
+      const auto chunkSize = prefix ? static_cast<size_t>(std::min<qint64>(
+                                          prefix - result.bytes, buffer.size()))
+                                    : buffer.size();
+      const auto size = api.data(a, buffer.data(), chunkSize);
       if (size == 0)
         break;
       if (size < 0) {
@@ -282,8 +310,44 @@ void readPass(ReadResult &result, const QString &path, const QString &member,
   if (!listing && !sidecars && !found)
     result.error = QObject::tr("压缩包中找不到选中的文件。");
 }
+void indexDirectory(ReadResult &result, std::stop_token stop) {
+  auto index = std::make_shared<ArchiveDirectory>();
+  QSet<QString> included;
+  qsizetype chars = 0;
+  for (auto name : result.names) {
+    if (stop.stop_requested())
+      return;
+    while (!name.isEmpty() && !included.contains(name)) {
+      chars += name.size();
+      if (included.size() >= 100000 || chars > 8 * 1024 * 1024) {
+        result.error = QObject::tr("压缩包目录过大。");
+        return;
+      }
+      included.insert(name);
+      const auto parent = parentFolder(name);
+      index->children[parent].append(name);
+      name = parent;
+    }
+  }
+  QCollator order;
+  order.setNumericMode(true);
+  order.setCaseSensitivity(Qt::CaseInsensitive);
+  for (auto &group : index->children) {
+    if (stop.stop_requested())
+      return;
+    std::sort(group.begin(), group.end(),
+              [&order](const QString &a, const QString &b) {
+                if (a.endsWith('/') != b.endsWith('/'))
+                  return a.endsWith('/');
+                const int compared = order.compare(a, b);
+                return compared ? compared < 0 : a < b;
+              });
+  }
+  index->members = std::move(result.names);
+  result.index = std::move(index);
+}
 ReadResult readArchive(const QString &path, const QString &member,
-                       qint64 budget, std::stop_token stop) {
+                       qint64 budget, std::stop_token stop, qint64 prefix = 0) {
   ReadResult result;
   const bool listing = member.isEmpty();
   if (!listing) {
@@ -297,7 +361,9 @@ ReadResult readArchive(const QString &path, const QString &member,
     if (storage.isValid() && storage.bytesAvailable() >= 0)
       budget = std::min(budget, storage.bytesAvailable() - (qint64{64} << 20));
   }
-  readPass(result, path, member, budget, stop, false, std::nullopt);
+  readPass(result, path, member, budget, stop, false, std::nullopt, prefix);
+  if (listing && result.error.isEmpty() && !stop.stop_requested())
+    indexDirectory(result, stop);
   if (result.error.isEmpty() && !stop.stop_requested() && !listing &&
       Desktop::assetKind(member) == "model") {
     std::optional<QSet<QString>> references;
@@ -357,20 +423,117 @@ void ArchiveBrowser::open(const QString &path) {
   }
   path_ = path;
   listed_ = false;
-  members_.clear();
+  index_.reset();
+  expanded_.clear();
+  updateRows();
   read({});
   emit showContents();
 }
-void ArchiveBrowser::preview(const QString &member) {
-  if (busy_ || !members_.contains(member) || member.endsWith('/'))
-    return;
-  const auto kind = Desktop::assetKind(member);
-  if (kind != "image" && kind != "video" && kind != "model" &&
-      kind != "animation" && kind != "cache")
-    return;
-  read(member);
+QStringList ArchiveBrowser::members() const {
+  return index_ ? index_->members : QStringList{};
 }
-void ArchiveBrowser::read(const QString &member) {
+void ArchiveBrowser::filter(const QString &text) {
+  if (filter_ == text.trimmed())
+    return;
+  filter_ = text.trimmed();
+  updateRows();
+}
+bool ArchiveBrowser::expanded(const QString &folder) const {
+  return expanded_.contains(folder);
+}
+void ArchiveBrowser::toggleFolder(const QString &folder) {
+  if (!index_ || !folder.endsWith('/') || !filter_.isEmpty())
+    return;
+  if (!expanded_.remove(folder))
+    expanded_.insert(folder);
+  updateRows();
+}
+void ArchiveBrowser::updateRows() {
+  rows_.clear();
+  if (index_) {
+    QStringList stack;
+    auto appendChildren = [&](const QString &folder) {
+      const auto it = index_->children.constFind(folder);
+      if (it != index_->children.cend())
+        for (auto r = it->crbegin(); r != it->crend(); ++r)
+          stack.append(*r);
+    };
+    appendChildren({});
+    while (!stack.isEmpty()) {
+      const auto name = stack.takeLast();
+      const bool folder = name.endsWith('/');
+      if (filter_.isEmpty() ||
+          (!folder && name.contains(filter_, Qt::CaseInsensitive)))
+        rows_.append(name);
+      if (folder && (!filter_.isEmpty() || expanded(name)))
+        appendChildren(name);
+    }
+  }
+  emit rowsChanged();
+}
+QString ArchiveBrowser::thumbnailUrl(const QString &member) const {
+  const auto enc = [](const QString &s) {
+    return QString::fromLatin1(s.toUtf8().toBase64(
+        QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+  };
+  return "image://thumb/archive/" + enc(path_) + "/" + enc(member) + "?" +
+         QString::number(size_) + "-" + QString::number(modified_);
+}
+std::shared_ptr<QTemporaryDir>
+ArchiveBrowser::thumbnailInput(const QString &path, const QString &member,
+                               qint64 budget, std::stop_token stop,
+                               bool *partial) {
+  const auto kind = Desktop::assetKind(member);
+  if (!supports(path) || member.isEmpty() || safeName(member) != member ||
+      (kind != "video" && kind != "image"))
+    return {};
+  auto result =
+      readArchive(path, member, budget, stop, partial ? (qint64{16} << 20) : 0);
+  if (partial)
+    *partial = result.partial;
+  return result.error.isEmpty() && !stop.stop_requested() ? result.directory
+                                                          : nullptr;
+}
+QString ArchiveBrowser::adjacent(const QString &file, int direction) const {
+  const auto it = cache_.constFind(file);
+  if (it == cache_.cend() || (direction != 1 && direction != -1))
+    return {};
+  const auto group = it->index->children.constFind(parentFolder(it->member));
+  if (group == it->index->children.cend())
+    return {};
+  const auto current = group->indexOf(it->member);
+  if (current < 0)
+    return {};
+  for (auto i = current + direction; i >= 0 && i < group->size();
+       i += direction)
+    if (previewable(group->at(i)))
+      return group->at(i);
+  return {};
+}
+void ArchiveBrowser::previewAdjacent(const QString &file, int direction) {
+  if (busy_)
+    return;
+  const auto target = adjacent(file, direction);
+  if (target.isEmpty())
+    return;
+  const auto &item = cache_.constFind(file).value();
+  if (item.index != index_) {
+    path_ = item.archive;
+    index_ = item.index;
+    size_ = item.size;
+    modified_ = item.modified;
+    listed_ = true;
+    expanded_.clear();
+    updateRows();
+  }
+  read(target, true);
+}
+void ArchiveBrowser::preview(const QString &member) {
+  if (!busy_ && index_ && index_->members.contains(member) &&
+      previewable(member))
+    read(member);
+}
+void ArchiveBrowser::read(const QString &member, bool fromPreview) {
   const QFileInfo info(path_);
   const qint64 size = info.size(),
                modified = info.lastModified().toMSecsSinceEpoch();
@@ -378,6 +541,8 @@ void ArchiveBrowser::read(const QString &member) {
   if (!member.isEmpty() && (size != size_ || modified != modified_)) {
     error_ = tr("压缩包已更改，请重新打开。");
     emit changed();
+    if (fromPreview)
+      emit showContents();
     return;
   }
   size_ = size;
@@ -396,7 +561,7 @@ void ArchiveBrowser::read(const QString &member) {
   busy_ = true;
   emit changed();
   pool_.start([this, path = path_, member, budget, size, modified, revision,
-               stop = stop_.get_token()] {
+               fromPreview, stop = stop_.get_token()] {
     auto result = readArchive(path, member, budget, stop);
     if (stop.stop_requested())
       return;
@@ -405,20 +570,24 @@ void ArchiveBrowser::read(const QString &member) {
         after.lastModified().toMSecsSinceEpoch() != modified)
       result.error = tr("压缩包已更改，请重新打开。");
     QMetaObject::invokeMethod(this, [this, result = std::move(result), revision,
-                                     path, member, size, modified]() mutable {
+                                     path, member, size, modified,
+                                     fromPreview]() mutable {
       if (revision != revision_)
         return;
       busy_ = false;
       error_ = result.error;
       if (member.isEmpty() && error_.isEmpty()) {
-        members_ = std::move(result.names);
+        index_ = std::move(result.index);
+        updateRows();
         listed_ = true;
       }
       emit changed();
+      if (fromPreview && !error_.isEmpty())
+        emit showContents();
       if (!member.isEmpty() && error_.isEmpty()) {
         const auto physical = result.directory->filePath(member);
         cache_.insert(physical, {path, member, size, modified, result.bytes,
-                                 std::move(result.directory)});
+                                 std::move(result.directory), index_});
         emit ready(physical);
       }
     });

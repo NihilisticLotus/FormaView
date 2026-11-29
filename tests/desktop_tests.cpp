@@ -1030,18 +1030,49 @@ private slots:
     QVERIFY(model.open(QIODevice::WriteOnly));
     QVERIFY(model.write(QJsonDocument(gltf).toJson()) > 0);
     model.close();
+    QVERIFY(QDir().mkpath(base + "/series/nested"));
+    QVERIFY(QFile::copy(base + "/video.mp4", base + "/series/clip10.mp4"));
+    QVERIFY(QFile::copy(base + "/textures/预览.png", base + "/series/clip2.png"));
+    QVERIFY(QFile::copy(base + "/models/预览.png", base + "/series/nested/clip2.png"));
+    const bool checkLargeVideo = QByteArray(QTest::currentDataTag()) == "zip";
+    if (checkLargeVideo) {
+      QFile padded(base + "/series/clip10.mp4");
+      QVERIFY(padded.open(QIODevice::ReadWrite));
+      QVERIFY(padded.resize(17 * 1024 * 1024));
+    }
+    QFile notes(base + "/series/clip3.txt");
+    QVERIFY(notes.open(QIODevice::WriteOnly));
+    notes.close();
     const auto path = temp.filePath("测试." + suffix);
     QStringList args{"-c", "--format", format};
     if (QByteArray(QTest::currentDataTag()) == "zip-utf8")
       args << "--options" << "zip:hdrcharset=UTF-8";
     if (suffix.endsWith("gz"))
       args << "-z";
-    args << "-f" << path << "-C" << base << ".";
+    args << "-f" << path << "-C" << base;
+    const bool implicitFolders = QByteArray(QTest::currentDataTag()) == "zip-utf8";
+    if (implicitFolders) {
+      // ZIP directory records are optional, including for nested folders.
+      args << "models/mesh.bin" << "models/model.gltf" << "models/预览.png"
+           << "textures/预览.png" << "video.mp4" << "series/clip10.mp4"
+           << "series/clip3.txt" << "series/clip2.png" << "series/nested/clip2.png";
+    } else {
+      args << ".";
+    }
     QCOMPARE(QProcess::execute(QDir::fromNativeSeparators(
                                    qEnvironmentVariable("SystemRoot")) +
                                    "/System32/tar.exe",
                                args),
              0);
+    if (checkLargeVideo) {
+      bool partial = false;
+      auto scratch = ArchiveBrowser::thumbnailInput(path, "series/clip10.mp4", 32 << 20, {}, &partial);
+      QVERIFY(scratch && partial);
+      QCOMPARE(QFileInfo(scratch->filePath("series/clip10.mp4")).size(), 16 << 20);
+      const auto scratchPath = scratch->path();
+      scratch.reset();
+      QVERIFY(!QFileInfo::exists(scratchPath));
+    }
     auto *browser = qobject_cast<ArchiveBrowser *>(desktop_->archiveBrowser());
     auto *dialog = window_->findChild<QObject *>("archiveContents");
     QVERIFY(browser && dialog);
@@ -1073,6 +1104,62 @@ private slots:
       click(item("returnToArchive"));
     };
     desktop_->openUrls({QUrl::fromLocalFile(path)});
+    QTRY_VERIFY(dialog->property("opened").toBool() && !browser->busy());
+    const auto rowFor = [&](const QString &name) -> QQuickItem * {
+      for (auto *row : visualItems(window_->contentItem(), "archiveEntry"))
+        if (row->property("modelData").toString() == name) return row;
+      return nullptr;
+    };
+    QTRY_VERIFY(rowFor("series/"));
+    if (implicitFolders) QVERIFY(!browser->members().contains("series/"));
+    QVERIFY(!browser->rows().contains("series/clip2.png"));
+    click(rowFor("series/"));
+    QTRY_VERIFY(rowFor("series/nested/"));
+    QVERIFY(!browser->rows().contains("series/nested/clip2.png"));
+    click(rowFor("series/nested/"));
+    QTRY_VERIFY(browser->rows().contains("series/nested/clip2.png"));
+    click(rowFor("series/"));
+    QTRY_VERIFY(!browser->rows().contains("series/nested/clip2.png"));
+    auto *searchBox = item("archiveSearch");
+    QVERIFY(searchBox);
+    searchBox->setProperty("text", "nested/clip2");
+    QTRY_COMPARE(browser->rows(), QStringList{"series/nested/clip2.png"});
+    searchBox->setProperty("text", "");
+    QTRY_VERIFY(!browser->rows().contains("series/nested/clip2.png"));
+    click(rowFor("series/"));
+    QTRY_VERIFY(browser->rows().contains("series/nested/clip2.png"));
+    auto thumbReady = [&](const QString &name) {
+      auto *entry = rowFor(name);
+      if (!entry) return false;
+      const auto thumbs = visualItems(entry, "archiveThumbnail");
+      return !thumbs.isEmpty() && thumbs.front()->property("status").toInt() == 1;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(thumbReady("series/clip2.png"), 10000);
+#ifdef FORMAVIEW_VIDEO_THUMBNAILS
+    QTRY_VERIFY_WITH_TIMEOUT(thumbReady("series/clip10.mp4"), 10000);
+#endif
+    preview("series/clip2.png");
+    const auto clip = desktop_->asset()["path"].toString();
+    QCOMPARE(browser->adjacent(clip, -1), QString{});
+    QCOMPARE(browser->adjacent(clip, 1), QString("series/clip10.mp4"));
+    QTRY_VERIFY(item("archiveNext") && item("archiveNext")->isEnabled());
+    QVERIFY(!item("archivePrevious")->isEnabled());
+    if (checkLargeVideo) {
+      // Browsing another archive must not change an open preview's siblings.
+      desktop_->openPath(QFINDTESTDATA("fixtures/preview-stored.rar"));
+      QTRY_VERIFY(dialog->property("opened").toBool() && !browser->busy());
+      QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+      QTRY_VERIFY(!dialog->property("visible").toBool());
+    }
+    click(item("archiveNext"));
+    QTRY_VERIFY(desktop_->asset()["path"].toString().endsWith("/series/clip10.mp4"));
+    QTRY_VERIFY(item("videoSession") && qobject_cast<VideoSession *>(item("videoSession"))->status()["duration"].toDouble() > 3.);
+    QVERIFY(!dialog->property("visible").toBool());
+    QVERIFY(!item("archiveNext")->isEnabled());
+    click(item("archivePrevious"));
+    QTRY_COMPARE(desktop_->asset()["path"].toString(), clip);
+    QTRY_VERIFY(!item("videoSession"));
+    reopen();
     preview("textures/预览.png");
     const auto first = desktop_->asset().value("path").toString();
     auto *image = qobject_cast<ImageSession *>(desktop_->image());
