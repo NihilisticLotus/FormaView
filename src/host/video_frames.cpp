@@ -5,7 +5,6 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
 }
-#include <QColorSpace>
 #include <QSet>
 #include <algorithm>
 #include <chrono>
@@ -102,17 +101,9 @@ struct Decoder {
     return result;
   }
   QImage reviewImage(QSize bounds) {
-    QImage result = image(bounds, QImage::Format_RGBA64);
-    if (result.isNull())
-      return {};
-    // swscale expands video levels and applies the YUV matrix, but its RGB
-    // values are still BT.1886 display signals. Match mpv's sRGB SDR target.
-    static const auto toPlaybackOutput =
-        QColorSpace(QColorSpace::Primaries::SRgb, 2.4f)
-            .transformationToColorSpace(QColorSpace::SRgb);
-    // Quantize once, after transfer conversion, including on ten-bit sources.
-    result.applyColorTransform(toPlaybackOutput, QImage::Format_RGBA8888);
-    return result;
+    // Match native SDR playback: expand the video range and apply the YUV
+    // matrix in high precision, then quantize without changing the transfer curve.
+    return image(bounds, QImage::Format_RGBA64).convertToFormat(QImage::Format_RGBA8888);
   }
 };
 } // namespace

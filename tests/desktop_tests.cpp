@@ -2408,6 +2408,83 @@ private slots:
     QVERIFY(!session->status().value("pause").toBool());
     QVERIFY(session->error().isEmpty());
   }
+  void videoSdrDisplayReference_data() {
+    QTest::addColumn<QString>("clip");
+    QTest::addColumn<QString>("referenceFile");
+    QTest::addColumn<QRect>("interior");
+    const QRect pictureInterior(4, 6, 72, 30);
+    QTest::newRow("untagged-gray-steps") << QFINDTESTDATA("fixtures/sdr-gray-steps.mp4") << QString() << pictureInterior;
+    // The SDR target must still tone-map PQ. Its 10-bit Y' bars 122/180/239
+    // produced levels 2/9/25 under the previous sRGB target; auto gives 8/18/31.
+    QTest::newRow("hdr-pq-to-sdr") << QFINDTESTDATA("fixtures/hdr-pq-gray-steps.mkv")
+                                  << QFINDTESTDATA("fixtures/hdr-srgb-reference.png") << QRect(6, 6, 13, 30);
+    const auto clip = qEnvironmentVariable("FORMAVIEW_SDR_REFERENCE_VIDEO");
+    const auto png = qEnvironmentVariable("FORMAVIEW_SDR_REFERENCE_PNG");
+    if (!clip.isEmpty() || !png.isEmpty()) {
+      QVERIFY2(!clip.isEmpty() && !png.isEmpty(), "Supply both the reference video and its independently decoded first frame");
+      QTest::newRow("reference-first-frame") << clip << png << pictureInterior;
+    }
+  }
+  void videoSdrDisplayReference() {
+    QFETCH(QString, clip);
+    QFETCH(QString, referenceFile);
+    QFETCH(QRect, interior);
+    if (!QFileInfo::exists(QCoreApplication::applicationDirPath() + "/libmpv-2.dll"))
+      QSKIP("Requires the video runtime");
+    QImage reference;
+    if (referenceFile.isEmpty()) {
+      // The untagged H.264 fixture stores five neutral YUV bars at
+      // Y' = 32, 64, 96, 128, 160 and Cb = Cr = 128 (8-bit limited range).
+      reference = QImage(80, 45, QImage::Format_RGB32);
+      for (int x = 0; x < reference.width(); ++x) {
+        const int yCode = 32 + 32 * (x / 16);
+        const int rgb = qRound((yCode - 16) * 255. / 219.);
+        for (int y = 0; y < reference.height(); ++y)
+          reference.setPixel(x, y, qRgb(rgb, rgb, rgb));
+      }
+    } else {
+      QVERIFY2(reference.load(referenceFile), qPrintable(referenceFile));
+    }
+    QVERIFY2(QFileInfo::exists(clip), qPrintable(clip));
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); });
+    desktop_->openPath(clip);
+    QTRY_VERIFY(item("videoSession"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    QTRY_VERIFY_WITH_TIMEOUT(session->status().value("duration").toDouble() > 0, 10000);
+    session->setOption("pause", "yes");
+    QTRY_VERIFY(session->status().value("pause").toBool());
+    session->seek(0, false);
+    QTRY_VERIFY_WITH_TIMEOUT(!session->seekPending() && session->status().value("time-pos", -1).toDouble() == 0., 10000);
+    const auto expected = reference.scaled(80, 45, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    QImage sampled;
+    const auto compareDisplay = [&] {
+      const auto frame = window_->grabWindow();
+      const auto area = session->mapRectToScene(session->boundingRect());
+      const auto size = QSizeF(reference.size()).scaled(area.size(), Qt::KeepAspectRatio);
+      QRectF picture(QPointF(), size);
+      picture.moveCenter(area.center());
+      if (frame.isNull() || picture.isEmpty()) return 255.;
+      const auto dpr = double(frame.width()) / window_->width();
+      sampled = frame.copy(QRectF(picture.topLeft() * dpr, size * dpr).toRect())
+                    .scaled(expected.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+      if (sampled.isNull()) return 255.;
+      // Compare block means across the interior, clear of player chrome.
+      double error = 0;
+      for (int y = interior.top(); y <= interior.bottom(); ++y) {
+        for (int x = interior.left(); x <= interior.right(); ++x) {
+          const auto a = sampled.pixelColor(x, y), b = expected.pixelColor(x, y);
+          error += qAbs(a.red() - b.red()) + qAbs(a.green() - b.green()) + qAbs(a.blue() - b.blue());
+        }
+      }
+      return error / (3 * interior.width() * interior.height());
+    };
+    double error = 255.;
+    const bool matched = QTest::qWaitFor([&] { error = compareDisplay(); return error < 2.; }, 5000);
+    if (!sampled.isNull())
+      QVERIFY(sampled.save(root_ + "/sdr-" + QString::fromLatin1(QTest::currentDataTag()) + ".png"));
+    qInfo() << "Rendered first frame vs independent SDR reference, mean absolute RGB error:" << error;
+    QVERIFY2(matched, qPrintable(QString("Mean absolute RGB error %1 exceeds tolerance on the 0-255 scale").arg(error)));
+  }
   void videoReviewDisplayLevels_data() {
     QTest::addColumn<bool>("full");
     QTest::addColumn<bool>("pauseDuringPlayback");

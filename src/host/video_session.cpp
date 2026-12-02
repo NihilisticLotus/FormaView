@@ -150,6 +150,7 @@ struct VideoEngine {
   std::unique_ptr<VideoFrames> worker;
 #endif
   QVariantMap presentation;
+  QByteArray targetTransfer;
   bool samplePresentation = false;
   Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
   mpv_handle *handle = nullptr;
@@ -537,9 +538,12 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
     option(it.key().constData(), it.value().constData());
   for (const auto &sub : subtitles)
     option("sub-files-append", sub.toUtf8().constData());
-  option("target-trc", hdr ? "pq" : "srgb");
   option("target-prim", hdr ? "bt.2020" : "bt.709");
-  if (hdr) option("target-peak", "1000");
+  if (hdr) {
+    e->targetTransfer = "pq";
+    option("target-trc", "pq");
+    option("target-peak", "1000");
+  }
   if (api().initialize(e->handle) < 0) {
     fail(tr("视频播放器初始化失败"));
     return;
@@ -1135,6 +1139,19 @@ void VideoSession::events() {
       }
       if (status_.value(p->name) != v) {
         status_.insert(p->name, v);
+        if (qstrcmp(p->name, "video-params") == 0 && engine_->targetTransfer != "pq" && v.isValid()) {
+          // Use mpv's decoded parameters, including its fallback for untagged media.
+          // Keep ordinary SDR code values; HDR and linear sources need a display mapping.
+          const auto transfer = v.toMap().value("gamma").toString();
+          const bool ordinarySdr = transfer == "bt.1886" || transfer == "srgb" || transfer.startsWith("gamma");
+          const QByteArray target = ordinarySdr ? "auto" : "srgb";
+          if (target != engine_->targetTransfer) {
+            const int rc = api().set_property_string(engine_->handle, "target-trc", target.constData());
+            if (rc < 0) fail(QString::fromUtf8(api().error_string(rc)));
+            else engine_->targetTransfer = target;
+            update();
+          }
+        }
         if (qstrcmp(p->name, "pause") == 0 && v.isValid() && !v.toBool())
           pausedNavigation_ = false;
         if (qstrcmp(p->name, "track-list") == 0)
@@ -1314,7 +1331,8 @@ QSGNode *VideoSession::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
     return nullptr;
   }
   if (!engine_->loaded) loadVideo();
-  node->setRect(boundingRect());
+  // Decode into the texture immediately, but present it only once its output curve is known.
+  node->setRect(engine_->targetTransfer.isEmpty() ? QRectF{} : boundingRect());
   if(node->epoch!=videoEpoch_){node->invalidate();node->epoch=videoEpoch_;}
   node->showReview(win, device, reviewTick_, reviewFrame_.get(), boundingRect(),
                    status_.value("review-caption").toString().isEmpty());
