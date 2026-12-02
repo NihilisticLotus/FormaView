@@ -80,7 +80,7 @@ class Desktop final : public QObject {
   Q_PROPERTY(QVariantMap preferences READ preferences NOTIFY preferencesChanged)
   Q_PROPERTY(QStringList addedAssets READ addedAssets NOTIFY libraryChanged)
   Q_PROPERTY(QStringList favoriteAssets READ favoriteAssets NOTIFY libraryChanged)
-  Q_PROPERTY(QStringList recent READ recent NOTIFY changed)
+  Q_PROPERTY(QStringList recent READ recent NOTIFY recentChanged)
   Q_PROPERTY(QVariantList resourceIssues READ resourceIssues NOTIFY changed)
   Q_PROPERTY(double scrollPosition READ scrollPosition NOTIFY viewRestored)
   Q_PROPERTY(QVariantMap folderMenu READ folderMenu NOTIFY folderMenuChanged)
@@ -140,6 +140,7 @@ public:
   Q_INVOKABLE void toggleFavorite(const QString &path);
   Q_INVOKABLE void reloadLibrary();
   Q_INVOKABLE QVariantMap libraryFileGroups(const QString &collection, const QString &search) const;
+  Q_INVOKABLE void removeListedFolders(const QStringList &paths);
   QStringList recent() const { return recent_; }
   QVariantList resourceIssues() const { return resourceIssues_; }
   // Adapter entry: only reports belonging to the currently displayed session
@@ -186,6 +187,7 @@ signals:
   void tasksChanged();
   void languageChanged();
   void libraryChanged();
+  void recentChanged();
   void sourceFileChanged(const QString &oldPath, const QString &newPath);
   void preferencesChanged();
   void viewRestored();
@@ -215,7 +217,8 @@ private:
     double scroll{};
     QSet<QString> selection;
   };
-  void scan(const QString &, int historyTarget = -1);
+  void scan(const QString &, int historyTarget = -1, bool recordVisit = true);
+  void updateFolderHistory(const QString &visited, const QSet<QString> &removed);
   void
   start(QString operation, QString path, quint64 revision,
         std::function<formaview::TaskResult(std::stop_token, Result &)> work,
@@ -250,6 +253,8 @@ private:
   QMap<QString, View> views_;
   QStringList addedAssets_, favoriteAssets_;
   QStringList viewOrder_, history_, recent_;
+  QSet<QString> hiddenFolderIds_;
+  QString pendingFolderVisit_;
   int historyAt_{-1}, type_{}, sort_{}, current_{-1}, active_{};
   quint64 directoryRevision_{}, filterRevision_{}, assetRevision_{},
       sessionRevision_{}, resourceRevision_{}, folderRevision_{};

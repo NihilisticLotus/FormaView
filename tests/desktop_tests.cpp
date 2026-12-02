@@ -11278,6 +11278,144 @@ private slots:
     evidence_["stress_trace_overhead"]=QJsonObject{{"runs",runs},
       {"boundary","Same empty synchronous sendEvent receiver, ABBA x3; both use the legacy measured notify path. Buffer allocation and JSON serialization excluded. This is a synthetic observer-cost calibration, not a correction to pressure-test latency or proof of zero workload perturbation."}};
   }
+  void removeFoldersFromLibrarySidebar() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const auto picture = temp.filePath("keep.png");
+    QVERIFY(QFile::copy(small_ + "/唯一图片.png", picture));
+    QStringList folders;
+    for (const auto &name : {"A", "B", "C", "D", "E", "F"}) {
+      const auto path = temp.filePath(name);
+      QVERIFY(QDir().mkpath(path));
+      folders.append(path);
+    }
+    auto *workspace = item("workspace");
+    QVERIFY(workspace);
+    QVERIFY(QMetaObject::invokeMethod(workspace, "navigate", Q_ARG(QVariant, "browse")));
+    auto *library = item("libraryWorkspace");
+    QVERIFY(library);
+    QVERIFY(QMetaObject::invokeMethod(library, "choose", Q_ARG(QString, "directory")));
+    desktop_->navigate(temp.path());
+    QTRY_VERIFY(idle() && desktop_->directory() == temp.path());
+    auto *list = item("libraryFolderList");
+    QVERIFY(list);
+    const auto row = [&](const QString &path) -> QQuickItem * {
+      for (auto *entry : visualItems(list, "libraryFolderRow"))
+        if (entry->property("modelData").toString() == path) return entry;
+      return nullptr;
+    };
+    const auto click = [&](const QString &path, Qt::MouseButton button, Qt::KeyboardModifiers modifiers = {}) {
+      QTRY_VERIFY(row(path));
+      QSignalSpy frame(window_, &QQuickWindow::frameSwapped);
+      window_->update();
+      QTRY_VERIFY(!frame.isEmpty());
+      auto *entry = row(path);
+      QVERIFY(entry);
+      const auto center = entry->mapToScene(entry->boundingRect().center());
+      QVERIFY(list->contains(list->mapFromScene(center)));
+      QTest::mouseClick(window_, button, modifiers, center.toPoint());
+    };
+
+    // Right-clicking a different row targets only that row.
+    const auto pictureCard = [&]() -> QQuickItem * {
+      for (auto *card : visualItems(library, "libraryCard"))
+        if (card->property("path").toString() == picture) return card;
+      return nullptr;
+    };
+    QTRY_VERIFY(pictureCard());
+    auto *card = pictureCard();
+    QTest::mouseClick(window_, Qt::LeftButton, {}, card->mapToScene(card->boundingRect().center()).toPoint());
+    QTRY_COMPARE(library->property("fileActionPath").toString(), picture);
+    click(folders[0], Qt::LeftButton, Qt::ControlModifier);
+    QTRY_VERIFY(library->property("fileActionPath").toString().isEmpty());
+    QTest::keyClick(window_, Qt::Key_Delete, Qt::AltModifier);
+    auto *fileDialog = window_->findChild<QObject *>("sourceFileDialog");
+    QVERIFY(fileDialog && !fileDialog->property("visible").toBool());
+    QTest::mouseClick(window_, Qt::LeftButton, {}, card->mapToScene(card->boundingRect().center()).toPoint());
+    QTRY_COMPARE(library->property("fileActionPath").toString(), picture);
+    QTest::keyClick(window_, Qt::Key_F2);
+    QTRY_VERIFY(fileDialog->property("opened").toBool());
+    QTest::keyClick(window_, Qt::Key_Escape);
+    QTRY_VERIFY(!fileDialog->property("visible").toBool());
+    click(folders[2], Qt::LeftButton, Qt::ControlModifier);
+    click(folders[1], Qt::RightButton);
+    clickVisibleMenuItem("removeListedFoldersItem");
+    QTRY_VERIFY(!row(folders[1]) && row(folders[0]) && row(folders[2]));
+    QCOMPARE(desktop_->directory(), temp.path());
+
+    // Right-clicking inside the selection applies the action to all selected rows.
+    click(folders[0], Qt::LeftButton, Qt::ControlModifier);
+    click(folders[2], Qt::LeftButton, Qt::ControlModifier);
+    click(folders[0], Qt::RightButton);
+    clickVisibleMenuItem("removeListedFoldersItem");
+    QTRY_VERIFY(!row(folders[0]) && !row(folders[2]) && row(folders[3]));
+
+    click(folders[3], Qt::LeftButton, Qt::ControlModifier);
+    click(folders[5], Qt::LeftButton, Qt::ShiftModifier);
+    click(folders[4], Qt::RightButton);
+    clickVisibleMenuItem("removeListedFoldersItem");
+    QTRY_VERIFY(!row(folders[3]) && !row(folders[4]) && !row(folders[5]));
+    QCOMPARE(desktop_->directory(), temp.path());
+    QCOMPARE(desktop_->files()->rowCount(), folders.size() + 1);
+    QVERIFY(QFileInfo(picture).isFile());
+    for (const auto &path : folders) QVERIFY(QFileInfo(path).isDir());
+
+    desktop_->navigate(folders[0]);
+    QTRY_VERIFY(idle() && desktop_->directory() == folders[0]);
+    click(temp.path(), Qt::LeftButton);
+    QTRY_VERIFY(idle() && desktop_->directory() == temp.path());
+    QTRY_VERIFY(row(folders[0]) && !row(folders[1]));
+  }
+
+  void removedFolderRecordsPersist() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const auto parent = temp.filePath("first");
+    const auto removed = parent + "/共享";
+    const auto kept = temp.filePath("second/共享");
+    const auto absent = temp.filePath("已移动");
+    for (const auto &path : {removed, kept, absent}) QVERIFY(QDir().mkpath(path));
+    for (const auto &path : {removed, kept}) {
+      QFile file(path + "/保留.txt");
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      QCOMPARE(file.write(path.toUtf8()), path.toUtf8().size());
+    }
+    const auto visit = [&](Desktop &browser, const QString &path) {
+      browser.navigate(path);
+      QTRY_VERIFY(!browser.busy() && browser.activeTasks() == 0 && browser.directory() == path);
+    };
+    {
+      Desktop browser;
+      for (const auto &path : {kept, absent, removed, parent}) visit(browser, path);
+      QVERIFY(QDir().rmdir(absent));
+      browser.removeListedFolders({removed, absent, parent});
+      QCOMPARE(browser.directory(), parent);
+      QVERIFY(browser.canBack());
+      browser.refresh();
+      QTRY_VERIFY(!browser.busy() && browser.activeTasks() == 0);
+      for (const auto &path : {removed, absent, parent}) QVERIFY(!browser.recent().contains(path));
+      QVERIFY(browser.recent().contains(kept));
+    }
+    {
+      Desktop reopened;
+      for (const auto &path : {removed, absent, parent}) QVERIFY(!reopened.recent().contains(path));
+      QVERIFY(reopened.recent().contains(kept));
+      visit(reopened, parent);
+      QVERIFY(!reopened.libraryFileGroups("directory", "").value("folder").toStringList().contains(removed));
+      QCOMPARE(reopened.files()->rowCount(), 1);
+      QCOMPARE(reopened.files()->index(0, 0).data(FileList::Path).toString(), removed);
+      visit(reopened, removed);
+      QVERIFY(reopened.recent().contains(removed));
+      visit(reopened, parent);
+      QVERIFY(reopened.libraryFileGroups("directory", "").value("folder").toStringList().contains(removed));
+    }
+    for (const auto &path : {removed, kept}) {
+      QFile file(path + "/保留.txt");
+      QVERIFY(file.open(QIODevice::ReadOnly));
+      QCOMPARE(file.readAll(), path.toUtf8());
+    }
+  }
+
   void recentHistoryPersistsOnClose() {
     QTRY_VERIFY(idle());
     const auto previous=QSettings{}.value("recent");

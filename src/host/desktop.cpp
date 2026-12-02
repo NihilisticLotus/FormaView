@@ -10,6 +10,7 @@
 #endif
 #include <QClipboard>
 #include <QCollator>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -96,6 +97,15 @@ QString sourceFilePath(const QString &input) {
   const auto path = url.isLocalFile() ? url.toLocalFile() : QDir::fromNativeSeparators(input);
   if (path.startsWith(':') || !QDir::isAbsolutePath(path)) return {};
   return QDir::cleanPath(path);
+}
+// A suppressed sidebar entry can also be a child of a browsed folder. Keep a
+// stable identifier for that entry without retaining its name in the history.
+QString listedFolderId(const QString &path) {
+  auto normalized = QDir::cleanPath(QDir::fromNativeSeparators(path));
+#ifdef Q_OS_WIN
+  normalized = normalized.toCaseFolded();
+#endif
+  return QString::fromLatin1(QCryptographicHash::hash(normalized.toUtf8(), QCryptographicHash::Sha256).toHex());
 }
 void replaceSelectedPath(QSet<QString> &selection, const QString &oldPath, const QString &newPath) {
   if (selection.removeIf([&](const QString &item) { return sameSourcePath(item, oldPath); })
@@ -315,6 +325,10 @@ Desktop::Desktop(QObject *parent, std::function<QString()> desktopLocation)
   }
   reloadLibrary();
   recent_ = settings.value("recent").toStringList().mid(0, 20);
+  settings.beginGroup("library/hiddenFolders");
+  const auto hidden = settings.childKeys();
+  hiddenFolderIds_ = QSet<QString>(hidden.begin(), hidden.end());
+  recent_.removeIf([this](const QString &path) { return hiddenFolderIds_.contains(listedFolderId(path)); });
   pollTimer_.setInterval(30);
   pollTimer_.setObjectName("desktopJobPoll");
   connect(&pollTimer_, &QTimer::timeout, this, &Desktop::poll);
@@ -482,6 +496,8 @@ QVariantMap Desktop::libraryFileGroups(const QString &collection, const QString 
   if (collection == "directory") {
     for (int row = 0; row < files_.rowCount(); ++row) {
       const auto *entry = files_.at(row);
+      if (entry->directory && !hiddenFolderIds_.isEmpty() && hiddenFolderIds_.contains(listedFolderId(entry->path)))
+        continue;
       append(entry->path, entry->directory ? QStringLiteral("folder") : entry->kind);
     }
   } else {
@@ -495,6 +511,47 @@ QVariantMap Desktop::libraryFileGroups(const QString &collection, const QString 
   for (auto it = groups.cbegin(); it != groups.cend(); ++it)
     result.insert(it.key(), it.value());
   return result;
+}
+
+void Desktop::removeListedFolders(const QStringList &paths) {
+  QSet<QString> removed;
+  for (const auto &input : paths) {
+    const auto path = sourceFilePath(input);
+    if (!path.isEmpty()) removed.insert(listedFolderId(path));
+  }
+  if (removed.isEmpty()) return;
+  if (!pendingFolderVisit_.isEmpty() && removed.contains(listedFolderId(pendingFolderVisit_)))
+    pendingFolderVisit_.clear();
+  updateFolderHistory({}, removed);
+  emit libraryChanged();
+}
+
+void Desktop::updateFolderHistory(const QString &visited, const QSet<QString> &removed) {
+  const auto visitId = visited.isEmpty() ? QString{} : listedFolderId(visited);
+  const auto updateRecent = [visited, visitId, removed](QStringList &recent) {
+    recent.removeIf([&](const QString &path) {
+      const auto id = listedFolderId(path);
+      return id == visitId || removed.contains(id);
+    });
+    if (!visited.isEmpty()) recent.prepend(visited);
+    recent = recent.mid(0, 20);
+  };
+  const auto previousRecent = recent_;
+  updateRecent(recent_);
+  hiddenFolderIds_.unite(removed);
+  hiddenFolderIds_.remove(visitId);
+  if (recent_ != previousRecent) emit recentChanged();
+  // Flush outside the GUI thread in order. Apply only this window's edits to
+  // the shared history, so visiting another folder cannot undo a removal.
+  recentWriter_.start([updateRecent, visitId, removed] {
+    QSettings settings;
+    auto recent = settings.value("recent").toStringList();
+    updateRecent(recent);
+    settings.setValue("recent", recent);
+    settings.beginGroup("library/hiddenFolders");
+    for (const auto &id : removed) settings.setValue(id, true);
+    if (!visitId.isEmpty()) settings.remove(visitId);
+  });
 }
 
 void Desktop::reloadLibrary() {
@@ -696,7 +753,7 @@ void Desktop::applySourceFileChange(const QString &oldPath, const QString &newPa
   }
   if (!rescan.isEmpty()) {
     const auto requested = requested_;
-    scan(rescan, scanHistory);
+    scan(rescan, scanHistory, sameSourcePath(rescan, pendingFolderVisit_));
     if (targetPending || currentAsset || otherPending) requested_ = requested;
   } else if (refilter) filter(query_, type_, sort_);
   emit changed();
@@ -841,7 +898,7 @@ void Desktop::listFolders(const QString &input) {
           return formaview::TaskResult{};
         });
 }
-void Desktop::scan(const QString &path, int historyTarget) {
+void Desktop::scan(const QString &path, int historyTarget, bool recordVisit) {
   if (path.isEmpty())
     return;
   closeFolderMenu();
@@ -850,6 +907,7 @@ void Desktop::scan(const QString &path, int historyTarget) {
   filtering_ = false;
   error_.clear();
   requested_ = path;
+  pendingFolderVisit_ = recordVisit ? path : QString{};
   ++filterRevision_;
   const auto rev = ++directoryRevision_;
   emit changed();
@@ -923,7 +981,7 @@ void Desktop::parentDirectory() {
 }
 void Desktop::refresh() {
   if (!directory_.isEmpty())
-    scan(directory_, historyAt_);
+    scan(directory_, historyAt_, false);
 }
 void Desktop::filter(const QString &text, int type, int order) {
   if (text != query_ || type != type_)
@@ -1418,12 +1476,10 @@ void Desktop::publish(Job &job) {
     source_ = std::make_shared<const std::vector<FileEntry>>(
         std::move(job.result->entries));
     refreshVideoPlaylist();
-    recent_.removeAll(directory_);
-    recent_.prepend(directory_);
-    recent_ = recent_.mid(0, 20);
-    // QSettings destruction flushes to disk and can block for >100ms.
-    // Keep snapshot writes ordered, and drain them before Desktop is destroyed.
-    recentWriter_.start([recent=recent_] { QSettings{}.setValue("recent",recent); });
+    if (!pendingFolderVisit_.isEmpty()) {
+      updateFolderHistory(directory_, {});
+      pendingFolderVisit_.clear();
+    }
     if (!sameDirectory) {
       const auto view = views_.value(directory_);
       query_ = view.query;

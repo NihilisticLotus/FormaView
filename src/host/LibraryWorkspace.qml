@@ -13,7 +13,7 @@ Item {
     property bool selectedFolder: false
     property string selectedKind: ""
     property double selectedBytes: -1
-    readonly property string fileActionPath: selectedFolder ? "" : selectedPath
+    readonly property string fileActionPath: selectedFolder || fileGroups.folderListFocused ? "" : selectedPath
     signal trashFileRequested(string path)
     signal renameFileRequested(string path)
     function thumbnailUrl(path: string, stamp: string): string {
@@ -102,6 +102,7 @@ Item {
                 }
                 Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line; Layout.topMargin: 8; Layout.bottomMargin: 8 }
                 LibraryFileGroups {
+                    id: fileGroups
                     Layout.fillWidth: true; Layout.fillHeight: true
                     controller: root.controller; collection: root.collection; search: root.search; selectedPath: root.selectedPath
                     onNavigateFolder: path => { root.choose("directory"); root.controller.navigate(path) }
@@ -165,7 +166,7 @@ Item {
                         ToolTip.visible: hovered || visualFocus
                         ToolTip.delay: 600
                         ToolTip.text: card.path
-                        onClicked: { grid.currentIndex=index; root.selectCard(card) }
+                        onClicked: { grid.currentIndex=index; card.forceActiveFocus(Qt.MouseFocusReason); root.selectCard(card) }
                         onDoubleClicked: { root.selectCard(card); root.openSelection() }
                         Keys.onReturnPressed: { root.selectCard(card); root.openSelection() }
                         TapHandler {
@@ -173,6 +174,7 @@ Item {
                             acceptedButtons: Qt.RightButton
                             onTapped: eventPoint => {
                                 grid.currentIndex = card.index
+                                card.forceActiveFocus(Qt.MouseFocusReason)
                                 root.selectCard(card)
                                 context.present(card.path, card, eventPoint.position)
                             }
