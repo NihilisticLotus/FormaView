@@ -19,6 +19,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QScopedValueRollback>
 #include <QSettings>
 #include <QStandardPaths>
@@ -27,6 +28,7 @@
 #include <filesystem>
 #include <iterator>
 #ifdef Q_OS_WIN
+#include "windows_file_path.hpp"
 #include <shlobj.h>
 #include <exdisp.h>
 #include <shlguid.h>
@@ -81,6 +83,24 @@ QString localPath(const QString &input) {
                         ? url.toLocalFile()
                         : QDir::fromNativeSeparators(input.trimmed());
   return QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+}
+bool sameSourcePath(const QString &left, const QString &right) {
+#ifdef Q_OS_WIN
+  return left.compare(right, Qt::CaseInsensitive) == 0;
+#else
+  return left == right;
+#endif
+}
+QString sourceFilePath(const QString &input) {
+  const auto url = QUrl(input);
+  const auto path = url.isLocalFile() ? url.toLocalFile() : QDir::fromNativeSeparators(input);
+  if (path.startsWith(':') || !QDir::isAbsolutePath(path)) return {};
+  return QDir::cleanPath(path);
+}
+void replaceSelectedPath(QSet<QString> &selection, const QString &oldPath, const QString &newPath) {
+  if (selection.removeIf([&](const QString &item) { return sameSourcePath(item, oldPath); })
+      && !newPath.isEmpty())
+    selection.insert(newPath);
 }
 formaview::TaskResult failure(formaview::ErrorCode code, const QString &text) {
   auto result = formaview::TaskResult{};
@@ -202,9 +222,27 @@ void FileList::removeAt(int row) {
   entries_.erase(entries_.begin() + row);
   endRemoveRows();
 }
+void FileList::sourceChanged(const QString &oldPath, const QString &newPath) {
+  replaceSelectedPath(selected_, oldPath, newPath);
+  for (int row = 0; row < rowCount(); ++row) {
+    auto &entry = entries_[static_cast<size_t>(row)];
+    if (!sameSourcePath(entry.path, oldPath)) continue;
+    if (newPath.isEmpty()) {
+      removeAt(row);
+      if (anchor_ > row) --anchor_;
+      anchor_ = std::clamp(anchor_, 0, std::max(0, rowCount() - 1));
+    } else {
+      entry.path = newPath;
+      entry.name = QFileInfo(newPath).fileName();
+      entry.kind = kind(newPath);
+      emit dataChanged(index(row), index(row), {Path, Name, Kind, Selected});
+    }
+    break;
+  }
+}
 int FileList::indexOf(const QString &path) const {
   const auto it = std::find_if(entries_.begin(), entries_.end(),
-                               [&](const auto &e) { return e.path == path; });
+                               [&](const auto &e) { return sameSourcePath(e.path, path); });
   return it == entries_.end() ? -1 : static_cast<int>(it - entries_.begin());
 }
 void FileList::restoreSelection(const QSet<QString> &paths) {
@@ -490,6 +528,178 @@ void Desktop::removeLibraryFile(const QString &input) {
   if (!paths.removeIf([&](const QString &entry) { return !entry.compare(path, Qt::CaseInsensitive); })) return;
   QSettings{}.setValue("library/added", paths);
   reloadLibrary();
+}
+
+QString Desktop::fileActionText(const char *en, const char *simplified, const char *traditional) const {
+  return QString::fromUtf8(language_ == "en" ? en : language_ == "zh-TW" ? traditional : simplified);
+}
+
+bool Desktop::canManageSourceFile(const QString &input) const {
+  const auto path = sourceFilePath(input);
+  if (path.isEmpty()) return false;
+  const QFileInfo info(path);
+  const auto category = kind(info.fileName());
+  if (category != "image" && category != "video" && category != "model" &&
+      category != "animation" && category != "cache" && category != "convert")
+    return false;
+  return info.isFile() && !archives_.containsPreviewFile(info.absoluteFilePath());
+}
+
+QString Desktop::trashSourceFile(const QString &input) {
+  if (!canManageSourceFile(input))
+    return fileActionText("Select an existing source file.", "请选择现有的源文件。", "請選擇現有的來源檔案。");
+  return moveSourceFile(sourceFilePath(input), {});
+}
+
+QString Desktop::renameSourceFile(const QString &input, const QString &newName) {
+  if (!canManageSourceFile(input))
+    return fileActionText("Select an existing source file.", "请选择现有的源文件。", "請選擇現有的來源檔案。");
+  static const QRegularExpression invalidName(
+      QStringLiteral(R"rx([<>:"/\\|?*\x00-\x1f]|[. ]$|^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$))rx"),
+      QRegularExpression::CaseInsensitiveOption);
+  if (newName.isEmpty() || newName.size() > 255 || invalidName.match(newName).hasMatch())
+    return fileActionText("Enter a valid file name.", "请输入有效的文件名。", "請輸入有效的檔名。");
+  const auto path = sourceFilePath(input);
+  const auto target = QFileInfo(path).dir().filePath(newName);
+  if (target == path) return {};
+  if (!sameSourcePath(target, path) && QFileInfo::exists(target))
+    return fileActionText("A file or folder with that name already exists.", "已存在同名文件或文件夹。", "已存在同名檔案或資料夾。");
+  return moveSourceFile(path, target);
+}
+
+QString Desktop::moveSourceFile(const QString &path, const QString &target) {
+#ifdef FORMAVIEW_MODEL_UI
+  // Ogawa keeps an input lease while streaming samples from the archive.
+  const bool releaseCache = asset_.value("kind") == "cache" &&
+                            sameSourcePath(asset_.value("path").toString(), path);
+  auto *model = static_cast<ModelSession *>(model_.get());
+  if (releaseCache) model->clear();
+#endif
+  QString error;
+  if (target.isEmpty()) {
+    QFile source(path);
+    // The Qt Windows progress sink vetoes the delete if the Shell cannot recycle it.
+    if (!source.moveToTrash())
+      error = fileActionText("Could not move the file to the Recycle Bin. ", "无法将文件移至回收站。", "無法將檔案移至資源回收筒。") + source.errorString();
+  } else {
+#ifdef Q_OS_WIN
+    // A single, non-overwriting same-directory move, also used for case-only changes.
+    const auto from = extendedWindowsFilePath(path).toStdWString();
+    const auto to = extendedWindowsFilePath(target).toStdWString();
+    if (!MoveFileExW(from.c_str(), to.c_str(), 0)) {
+      const auto code = GetLastError();
+      if (code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION)
+        error = fileActionText("The file is in use. Close the operation using it and try again.", "文件正在使用中，请结束占用后重试。", "檔案使用中，請結束占用後再試。");
+      else
+        error = fileActionText("Rename failed (Windows error %1).", "重命名失败（Windows 错误 %1）。", "重新命名失敗（Windows 錯誤 %1）。").arg(code);
+    }
+#else
+    QFile source(path);
+    if (!source.rename(target)) error = source.errorString();
+#endif
+  }
+  if (!error.isEmpty()) {
+#ifdef FORMAVIEW_MODEL_UI
+    if (releaseCache) model->open(path);
+#endif
+    return error;
+  }
+  applySourceFileChange(path, target);
+  return {};
+}
+
+void Desktop::applySourceFileChange(const QString &oldPath, const QString &newPath) {
+  emit sourceFileChanged(oldPath, newPath);
+  QSettings settings;
+  for (const auto key : {"library/added", "library/favorites"}) {
+    const auto stored = settings.value(key).toStringList();
+    if (std::none_of(stored.cbegin(), stored.cend(),
+        [&](const QString &path) { return sameSourcePath(path, oldPath); })) continue;
+    QStringList updated;
+    bool destinationAdded = false;
+    for (const auto &item : stored) {
+      const auto path = sameSourcePath(item, oldPath) ? newPath : item;
+      if (path.isEmpty()) continue;
+      if (sameSourcePath(path, newPath)) {
+        if (destinationAdded) continue;
+        destinationAdded = true;
+      }
+      updated.append(path);
+    }
+    if (updated != stored) settings.setValue(key, updated);
+  }
+  reloadLibrary();
+
+  const auto directory = QFileInfo(oldPath).absolutePath();
+  for (auto &view : views_) {
+    if (sameSourcePath(view.current, oldPath)) view.current = newPath;
+    replaceSelectedPath(view.selection, oldPath, newPath);
+  }
+  const auto currentFile = files_.at(current_) ? files_.at(current_)->path : QString{};
+  files_.sourceChanged(oldPath, newPath);
+  current_ = files_.indexOf(sameSourcePath(currentFile, oldPath) ? newPath : currentFile);
+
+  const int playlistRow = videos_.indexOf(oldPath);
+  videos_.sourceChanged(oldPath, kind(newPath) == "video" ? newPath : QString{});
+  const bool currentAsset = sameSourcePath(asset_.value("path").toString(), oldPath);
+  bool targetPending = false, otherPending = false;
+  QString rescan;
+  int scanHistory = -1;
+  for (const auto &job : jobs_) {
+    if (job.consumed) continue;
+    if (job.operation == "inspect" && job.revision == assetRevision_) {
+      targetPending = sameSourcePath(job.path, oldPath);
+      otherPending = !targetPending;
+    } else if (job.operation == "scan" && job.revision == directoryRevision_ &&
+               sameSourcePath(job.path, directory)) {
+      rescan = job.path;
+      scanHistory = job.historyTarget;
+    }
+  }
+  bool refilter = false;
+  if (sameSourcePath(directory_, directory) && source_) {
+    auto updated = std::make_shared<std::vector<FileEntry>>(*source_);
+    const auto it = std::find_if(updated->begin(), updated->end(),
+        [&](const FileEntry &entry) { return sameSourcePath(entry.path, oldPath); });
+    if (it != updated->end()) {
+      if (newPath.isEmpty()) updated->erase(it);
+      else {
+        it->path = newPath;
+        it->name = QFileInfo(newPath).fileName();
+        it->kind = kind(newPath);
+      }
+      source_ = std::move(updated);
+      ++filterRevision_;
+      if (!manualVideoPlaylist_ && asset_.value("kind") == "video")
+        refreshVideoPlaylist();
+      refilter = rescan.isEmpty();
+    }
+  }
+  if (sameSourcePath(errorTarget_, oldPath)) {
+    errorTarget_.clear();
+    error_.clear();
+  }
+  if (currentAsset) clearDisplayedAsset();
+  if (targetPending || (currentAsset && !otherPending)) {
+    QString next = newPath;
+    if (next.isEmpty() && currentAsset && playlistRow >= 0 && videos_.rowCount())
+      next = videos_.at(std::min(playlistRow, videos_.rowCount() - 1))->path;
+    if (!next.isEmpty()) openPath(next);
+    else if (currentAsset) {
+      requested_.clear();
+      ++assetRevision_;
+      refreshVideoPlaylist();
+    } else {
+      ++assetRevision_;
+      requested_ = asset_.value("path").toString();
+    }
+  }
+  if (!rescan.isEmpty()) {
+    const auto requested = requested_;
+    scan(rescan, scanHistory);
+    if (targetPending || currentAsset || otherPending) requested_ = requested;
+  } else if (refilter) filter(query_, type_, sort_);
+  emit changed();
 }
 
 void Desktop::toggleFavorite(const QString &input) {
@@ -1038,21 +1248,24 @@ void Desktop::reveal(const QString &input) {
 }
 void Desktop::clearAsset() {
   archives_.dismiss();
+  ++assetRevision_;
+  for (auto &j : jobs_)
+    if ((j.operation == "inspect" || j.operation == "resource") && !j.consumed)
+      j.handle.cancel();
+  clearDisplayedAsset();
+  refreshVideoPlaylist();
+  emit changed();
+}
+void Desktop::clearDisplayedAsset() {
 #ifdef FORMAVIEW_MODEL_UI
   static_cast<ModelSession *>(model_.get())->clear();
 #endif
 #ifdef FORMAVIEW_IMAGE_UI
   static_cast<ImageSession *>(image_.get())->clear();
 #endif
-  ++assetRevision_;
-  for (auto &j : jobs_)
-    if ((j.operation == "inspect" || j.operation == "resource") && !j.consumed)
-      j.handle.cancel();
   asset_.clear();
-  refreshVideoPlaylist();
   resourceIssues_.clear();
   ++sessionRevision_;
-  emit changed();
 }
 void Desktop::dismissError() {
   error_.clear();

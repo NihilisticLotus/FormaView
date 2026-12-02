@@ -393,6 +393,17 @@ QString ArchiveBrowser::sourceFor(const QString &file) const {
   const auto it = cache_.constFind(file);
   return it == cache_.cend() ? QString{} : it->archive;
 }
+bool ArchiveBrowser::containsPreviewFile(const QString &file) const {
+  if (cache_.isEmpty()) return false;
+  const QString resolved = QFileInfo(file).canonicalFilePath();
+  for (const auto &cached : cache_) {
+    const QString relative = QDir(cached.directory->path()).relativeFilePath(resolved);
+    if (!relative.isEmpty() && !QDir::isAbsolutePath(relative) &&
+        relative != ".." && !relative.startsWith("../"))
+      return true;
+  }
+  return false;
+}
 void ArchiveBrowser::release(const QString &file) { cache_.remove(file); }
 QString ArchiveBrowser::resourceRoot(const QString &file) const {
   const auto it = cache_.constFind(file);

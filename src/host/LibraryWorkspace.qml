@@ -13,6 +13,9 @@ Item {
     property bool selectedFolder: false
     property string selectedKind: ""
     property double selectedBytes: -1
+    readonly property string fileActionPath: selectedFolder ? "" : selectedPath
+    signal trashFileRequested(string path)
+    signal renameFileRequested(string path)
     function thumbnailUrl(path: string, stamp: string): string {
         const encoded = String(Qt.btoa(Array.from(encodeURIComponent(path), c => c.charCodeAt(0))))
         return "image://thumb/" + encoded.replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,"") + "?" + stamp
@@ -23,9 +26,13 @@ Item {
         selectedKind = card.kind
         selectedBytes = directoryView ? card.model.fileBytes : -1
     }
-    onFilteredPathsChanged: {
-        if (!directoryView && selectedPath && !filteredPaths.includes(selectedPath)) selectedPath = ""
+    function syncSelection(): void {
+        if (!selectedPath) return
+        const index = directoryView ? controller.files.indexOf(selectedPath) : filteredPaths.indexOf(selectedPath)
+        if (index < 0) selectedPath = ""
+        else grid.currentIndex = index
     }
+    onFilteredPathsChanged: if (!directoryView) Qt.callLater(syncSelection)
     property string search: ""
     property bool listMode: false
     signal inspect(string path)
@@ -44,7 +51,25 @@ Item {
     }
     Connections {
         target: root.controller.files
-        function onModelReset() { if (root.directoryView) root.selectedPath = "" }
+        function onModelReset() { if (root.directoryView) Qt.callLater(root.syncSelection) }
+        function onRowsRemoved() { if (root.directoryView) Qt.callLater(root.syncSelection) }
+    }
+    Connections {
+        target: root.controller
+        function onSourceFileChanged(oldPath, newPath) {
+            if (root.selectedPath !== oldPath) return
+            root.selectedPath = newPath
+            root.selectedKind = newPath ? root.controller.fileKindForPath(newPath) : ""
+        }
+    }
+    SourceFileMenu {
+        id: context
+        objectName: "librarySourceMenu"
+        parent: root
+        controller: root.controller
+        onOpenRequested: path => root.inspect(path)
+        onRenameFileRequested: path => root.renameFileRequested(path)
+        onTrashFileRequested: path => root.trashFileRequested(path)
     }
     FrostFileDialog {
         parentWindow: root.Window.window
@@ -81,6 +106,13 @@ Item {
                     controller: root.controller; collection: root.collection; search: root.search; selectedPath: root.selectedPath
                     onNavigateFolder: path => { root.choose("directory"); root.controller.navigate(path) }
                     onInspect: path => root.inspect(path)
+                    onContextRequested: (path, anchor, position) => {
+                        root.selectedPath = path
+                        root.selectedKind = root.controller.fileKindForPath(path)
+                        root.selectedFolder = false
+                        root.selectedBytes = -1
+                        context.present(path, anchor, position)
+                    }
                 }
                 Tool { Layout.fillWidth: true; iconName: "folder"; text: Theme.t("打开目录…","Open folder…","開啟目錄…"); onClicked: root.chooseDirectory() }
                 Tool { objectName: "libraryAddFiles"; Layout.fillWidth: true; iconName: "file"; text: Theme.t("添加素材…","Add files…","加入素材…"); onClicked: addDialog.present() }
@@ -112,6 +144,11 @@ Item {
                     cellWidth: root.listMode ? width : width / Math.max(1,Math.floor(width / 162))
                     cellHeight: root.listMode ? 48 : 154
                     model: !root.visible ? null : root.directoryView ? root.controller.files : root.filteredPaths
+                    Keys.onPressed: event => {
+                        event.accepted = false
+                        if ([Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End].includes(event.key))
+                            Qt.callLater(() => { if (grid.activeFocus && grid.currentItem) root.selectCard(grid.currentItem) })
+                    }
                     delegate: ItemDelegate {
                         id: card
                         // Qt supplies named roles for FileList and modelData for path collections.
@@ -131,6 +168,15 @@ Item {
                         onClicked: { grid.currentIndex=index; root.selectCard(card) }
                         onDoubleClicked: { root.selectCard(card); root.openSelection() }
                         Keys.onReturnPressed: { root.selectCard(card); root.openSelection() }
+                        TapHandler {
+                            enabled: !card.folder
+                            acceptedButtons: Qt.RightButton
+                            onTapped: eventPoint => {
+                                grid.currentIndex = card.index
+                                root.selectCard(card)
+                                context.present(card.path, card, eventPoint.position)
+                            }
+                        }
                         background: Rectangle { radius: 11; color: card.path === root.selectedPath ? Theme.selection : card.hovered ? Theme.hover : "transparent"; border.color: card.visualFocus ? Theme.accent : "transparent" }
                         contentItem: ColumnLayout {
                             spacing: 6

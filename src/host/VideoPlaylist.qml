@@ -7,10 +7,12 @@ Rectangle {
     id: root
     required property var controller
     readonly property bool listFocused: items.activeFocus
+    readonly property string selectedFilePath: items.currentItem?.filePath ?? ""
     readonly property bool menuOpen: contextMenu.visible
     required property string currentPath
     required property string currentDuration
     signal openVideo(string path)
+    signal trashRequested(string path)
     signal collapse()
     objectName: "videoPlaylist"
     color: Theme.sidebar
@@ -38,6 +40,12 @@ Rectangle {
             objectName: "playlistRemoveFile"
             text: Theme.t("从播放列表移除", "Remove from playlist", "從播放清單移除") + "    Del"
             onTriggered: root.controller.removePlaylistVideo(contextMenu.targetPath)
+        }
+        AppMenuItem {
+            objectName: "playlistTrashFile"
+            text: Theme.t("移到回收站", "Move to Recycle Bin", "移至資源回收筒") + KeyBindings.hint("trashFile")
+            enabled: contextMenu.visible && root.controller.canManageSourceFile(contextMenu.targetPath)
+            onTriggered: root.trashRequested(contextMenu.targetPath)
         }
     }
 
@@ -97,6 +105,7 @@ Rectangle {
             activeFocusOnTab: true
             keyNavigationEnabled: true
             Keys.onDeletePressed: event => {
+                if (event.modifiers !== Qt.NoModifier) { event.accepted = false; return }
                 if (!event.isAutoRepeat && currentItem) root.controller.removePlaylistVideo(currentItem.filePath)
                 event.accepted = true
             }

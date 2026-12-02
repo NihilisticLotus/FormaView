@@ -1,4 +1,5 @@
 #include "video_index.hpp"
+#include "video_input.hpp"
 #include "flv_seek_index.hpp"
 #include <QCryptographicHash>
 #include <QFile>
@@ -128,9 +129,8 @@ int openStream(void *cookie, char *uri, mpv_stream_cb_info *info) {
   if (QByteArray(uri) != (stream->flv ? "fvmedia://source.flv" : "fvmedia://source.mp4"))
     return MPV_ERROR_LOADING_FAILED;
   auto r = std::make_unique<Reader>();
-  r->file.setFileName(stream->path);
   r->owner = stream;
-  if (!r->file.open(QIODevice::ReadOnly))
+  if (!openSharedVideoFile(r->file, stream->path))
     return MPV_ERROR_LOADING_FAILED;
   if (stream->flv) {
     r->metadata = stream->flvMetadata();
@@ -177,8 +177,10 @@ std::shared_ptr<VideoIndex> VideoIndex::open(const QString &path) {
     return {};
   auto index = std::make_shared<VideoIndex>();
   index->file = path;
-  if (avformat_open_input(&index->format_, path.toUtf8().constData(), nullptr,
-                          nullptr) < 0)
+  AVDictionary *options = nullptr;
+  const int opened = openVideoDemuxer(&index->format_, path, &options);
+  av_dict_free(&options);
+  if (opened < 0)
     return {};
   auto *f = index->format_;
   for (unsigned i = 0; i < f->nb_streams; ++i) {
@@ -267,8 +269,8 @@ VideoSeekPlan VideoIndex::plan(double seconds) {
 }
 void VideoStream::prepareFlvIndex() {
   flvIndex_ = std::async(std::launch::async, [this] {
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? flvSeekMetadata(file, cancelled) : QByteArray{};
+    QFile file;
+    return openSharedVideoFile(file, path) ? flvSeekMetadata(file, path, cancelled) : QByteArray{};
   }).share();
 }
 QByteArray VideoStream::flvMetadata() const {
@@ -323,8 +325,8 @@ std::optional<QString> VideoIndex::caption(int stream, double seconds) {
   const auto *entry = avformat_index_get_entry(s, i);
   if (!entry || entry->size < 2 || entry->size > 65536)
     return {};
-  QFile f(file);
-  if (!f.open(QIODevice::ReadOnly) || !f.seek(entry->pos))
+  QFile f;
+  if (!openSharedVideoFile(f, file) || !f.seek(entry->pos))
     return {};
   auto data = f.read(entry->size);
   if (data.size() != entry->size)

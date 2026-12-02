@@ -48,8 +48,8 @@ unsigned size24(const char *p) {
 }
 }
 
-QByteArray flvSeekMetadata(QFile &source, const std::atomic_bool &cancelled) {
-    const QFileInfo info(source);
+QByteArray flvSeekMetadata(QFile &source, const QString &sourcePath, const std::atomic_bool &cancelled) {
+    const QFileInfo info(sourcePath);
     const auto length = info.size();
     if (length < minIndexedFlvSize || !source.seek(0)) return {};
     const QByteArray head = source.read(13);
@@ -111,7 +111,7 @@ QByteArray flvSeekMetadata(QFile &source, const std::atomic_bool &cancelled) {
     if (pos != length || anchors.size() < 2 || !source.seek(length - 4)) return {};
     const auto tail = source.read(4);
     if (tail.size() != 4 || qFromBigEndian<quint32>(tail.constData()) != previousSize ||
-        source.size() != length || QFileInfo(source).lastModified() != info.lastModified() || cancelled.load())
+        source.size() != length || QFileInfo(sourcePath).lastModified() != info.lastModified() || cancelled.load())
         return {};
     const auto tag = scriptTag(anchors);
     if (cache.mkpath("flv-seek-v1")) {

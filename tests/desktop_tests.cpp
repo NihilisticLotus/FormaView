@@ -324,6 +324,20 @@ class DesktopTests final : public QObject {
       result.append(visualItems(child, name));
     return result;
   }
+  void clickVisibleMenuItem(const char *name) {
+    QTRY_VERIFY(item(name) && item(name)->isEnabled());
+    // Menu delegates get their final hit rectangles during the layout frame.
+    QSignalSpy frame(window_, &QQuickWindow::frameSwapped);
+    window_->update();
+    QTRY_VERIFY(!frame.isEmpty());
+    auto *action = item(name);
+    QVERIFY(action);
+    QSignalSpy triggered(action, SIGNAL(triggered()));
+    const auto center = action->mapToScene(action->boundingRect().center()).toPoint();
+    QVERIFY(window_->contentItem()->boundingRect().contains(center));
+    QTest::mouseClick(window_, Qt::LeftButton, {}, center);
+    QCOMPARE(triggered.count(), 1);
+  }
   QImage captureWindow(QQuickWindow *window) {
     const auto image=captureExposedWindow(window);
     if (image.isNull())
@@ -967,6 +981,164 @@ private slots:
     desktop_->clearAsset();
   }
 #endif
+  void sourceFileActionsOnOpenAlembic() {
+#if defined(FORMAVIEW_MODEL_UI) && defined(FORMAVIEW_TEST_ABC)
+    QTemporaryDir media;
+    QVERIFY(media.isValid());
+    const auto original = media.filePath("original.abc");
+    const auto occupied = media.filePath("occupied.abc");
+    const auto renamed = media.filePath("renamed.abc");
+    writeAbc(original, 1, false);
+    writeAbc(occupied, 2, true);
+    const auto contents = [](const QString &path) {
+      QFile file(path);
+      return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+    };
+    const auto before = contents(original);
+    const auto neighbor = contents(occupied);
+    QVERIFY(!before.isEmpty() && !neighbor.isEmpty() && before != neighbor);
+
+    Desktop browser;
+    auto *model = qobject_cast<ModelSession *>(browser.model());
+    QVERIFY(model);
+    browser.openPath(original);
+    QTRY_VERIFY_WITH_TIMEOUT(model->geometryCache() && !model->busy(), 15000);
+    QSignalSpy changes(&browser, &Desktop::sourceFileChanged);
+    QVERIFY(!browser.renameSourceFile(original, "occupied.abc").isEmpty());
+    QCOMPARE(contents(original), before);
+    QCOMPARE(contents(occupied), neighbor);
+    QCOMPARE(changes.size(), 0);
+    QVERIFY(model->geometryCache());
+
+    const auto renameError = browser.renameSourceFile(original, "renamed.abc");
+    QVERIFY2(renameError.isEmpty(), qPrintable(renameError));
+    QVERIFY(!QFileInfo::exists(original));
+    QCOMPARE(contents(renamed), before);
+    QTRY_VERIFY_WITH_TIMEOUT(browser.asset().value("path").toString() == renamed &&
+                             model->geometryCache() && !model->busy(), 15000);
+    const auto trashError = browser.trashSourceFile(renamed);
+    QVERIFY2(trashError.isEmpty(), qPrintable(trashError));
+    QVERIFY(!QFileInfo::exists(renamed));
+    QCOMPARE(contents(occupied), neighbor);
+    QVERIFY(browser.asset().isEmpty());
+    QCOMPARE(changes.size(), 2);
+#else
+    QSKIP("Alembic preview is unavailable in this build");
+#endif
+  }
+
+  void sourceFileActionsInLibrary() {
+    QTemporaryDir media(root_ + "/source-files-XXXXXX");
+    QVERIFY(media.isValid());
+    const auto png = media.filePath("原始.png");
+    const auto renamed = media.filePath("新名字.png");
+    const auto occupied = media.filePath("已存在.png");
+    const auto model = media.filePath("立方体.obj");
+    const auto video = media.filePath("clip.mp4");
+    QVERIFY(QFile::copy(QFINDTESTDATA("fixtures/seek-clock.mp4"), video));
+    QVERIFY(QFile::copy(small_ + "/唯一图片.png", png));
+    QVERIFY(QFile::copy(png, occupied));
+    QFile obj(model);
+    QVERIFY(obj.open(QIODevice::WriteOnly));
+    obj.write("o triangle\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    obj.close();
+    desktop_->addLibraryFiles({QUrl::fromLocalFile(png)});
+    desktop_->toggleFavorite(png);
+    desktop_->openPath(png);
+    QTRY_COMPARE(desktop_->asset().value("path").toString(), png);
+    auto *work = item("workspace");
+    QVERIFY(work);
+    QVERIFY(QMetaObject::invokeMethod(work, "navigate", Q_ARG(QVariant, "browse")));
+    auto *library = item("libraryWorkspace");
+    QVERIFY(library);
+    QVERIFY(QMetaObject::invokeMethod(library, "choose", Q_ARG(QString, "directory")));
+    QTRY_VERIFY(idle());
+    auto *dialog = window_->findChild<QObject *>("sourceFileDialog");
+    QVERIFY(dialog);
+    const auto card = [&](const QString &path) -> QQuickItem * {
+      for (auto *entry : visualItems(library, "libraryCard"))
+        if (entry->property("path").toString() == path) return entry;
+      return nullptr;
+    };
+    const auto click = [&](QQuickItem *control, Qt::MouseButton button = Qt::LeftButton) {
+      QVERIFY(control && control->isEnabled());
+      QTest::mouseClick(window_, button, Qt::NoModifier,
+                        control->mapToScene(control->boundingRect().center()).toPoint());
+    };
+    QTRY_VERIFY(card(png));
+    click(card(png));
+    QTest::keyClick(window_, Qt::Key_F2);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("sourcePath").toString(), png);
+    auto *field = item("sourceFileName");
+    QVERIFY(field);
+    QTRY_COMPARE(field->property("selectedText").toString(), QString("原始"));
+    field->setProperty("text", QFileInfo(occupied).fileName());
+    QTest::keyClick(window_, Qt::Key_Return);
+    QTRY_VERIFY(item("sourceFileProblem"));
+    QVERIFY(QFileInfo::exists(png));
+    QVERIFY(!desktop_->renameSourceFile(png, "../escape.png").isEmpty());
+    QVERIFY(!desktop_->canManageSourceFile(media.path()));
+    field->setProperty("text", QFileInfo(renamed).fileName());
+    QTest::keyClick(window_, Qt::Key_Return);
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QTRY_COMPARE(desktop_->asset().value("path").toString(), renamed);
+    QCOMPARE(work->property("currentPage").toString(), QString("browse"));
+    QVERIFY(!QFileInfo::exists(png) && QFileInfo::exists(renamed));
+    QVERIFY(desktop_->favoriteAssets().contains(renamed) && !desktop_->favoriteAssets().contains(png));
+    QVERIFY(desktop_->addedAssets().contains(renamed) && !desktop_->addedAssets().contains(png));
+
+    QTRY_VERIFY(card(renamed) && card(model));
+    click(card(renamed));
+    click(card(model), Qt::RightButton);
+    clickVisibleMenuItem("sourceMenuTrash");
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("sourcePath").toString(), model);
+    click(item("sourceFileCancel"));
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QVERIFY(QFileInfo::exists(model));
+    click(card(model));
+    QTest::keyClick(window_, Qt::Key_Delete, Qt::AltModifier);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("sourcePath").toString(), model);
+    click(item("sourceFileApply"));
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QTRY_VERIFY(!card(model));
+    QVERIFY(!QFileInfo::exists(model));
+    QVERIFY(QFileInfo::exists(renamed) && QFileInfo::exists(occupied));
+
+    click(card(renamed));
+    QTest::keyClick(window_, Qt::Key_Delete, Qt::AltModifier);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    click(item("sourceFileApply"));
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QVERIFY(!QFileInfo::exists(renamed));
+    QVERIFY(!desktop_->favoriteAssets().contains(renamed) && !desktop_->addedAssets().contains(renamed));
+    QVERIFY(QFileInfo::exists(occupied));
+    QTRY_VERIFY(card(video));
+    click(card(video));
+    QTest::keyClick(window_, Qt::Key_F2);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("sourcePath").toString(), video);
+    QVERIFY(item("sourceFileName"));
+    item("sourceFileName")->setProperty("text", "renamed.mp4");
+    QTest::keyClick(window_, Qt::Key_Return);
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QVERIFY(!QFileInfo::exists(video));
+    QVERIFY(QFileInfo::exists(media.filePath("renamed.mp4")));
+#ifdef Q_OS_WIN
+    const QString component(85, 'x');
+    const auto deep = media.filePath(QStringList{component, component, component}.join('/'));
+    QVERIFY(QDir().mkpath(deep));
+    const auto original = QDir(deep).filePath("original.png");
+    const auto moved = QDir(deep).filePath("renamed.png");
+    QVERIFY(original.size() > 260 && moved.size() > 260);
+    QVERIFY(QFile::copy(occupied, original));
+    const auto error = desktop_->renameSourceFile(original, "renamed.png");
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(!QFileInfo::exists(original) && QFileInfo::exists(moved));
+#endif
+  }
   void archivePreview_data() {
     QTest::addColumn<QString>("format");
     QTest::addColumn<QString>("suffix");
@@ -1098,6 +1270,7 @@ private slots:
       QTRY_COMPARE(desktop_->asset().value("archive").toString(), path);
       QTRY_VERIFY(
           desktop_->asset().value("path").toString().endsWith("/" + name));
+      QVERIFY(!desktop_->canManageSourceFile(desktop_->asset().value("path").toString()));
     };
     auto reopen = [&] {
       QTRY_VERIFY(item("returnToArchive"));
@@ -1832,6 +2005,71 @@ private slots:
     QTRY_VERIFY(desktop_->asset().isEmpty());
     QCOMPARE(list->rowCount(), 0);
     for (const auto &file : {first, second, third}) QVERIFY(QFileInfo::exists(file));
+  }
+  void videoPlaylistTrashSelectedFile() {
+    QTemporaryDir dir(root_ + "/playlist-trash-XXXXXX");
+    QVERIFY(dir.isValid());
+    const auto playing = dir.filePath("playing.mp4"), selected = dir.filePath("selected.mp4");
+    const auto clip = QFINDTESTDATA("fixtures/seek-clock.mp4");
+    const auto indexed = qEnvironmentVariable("FORMAVIEW_TRASH_INDEXED_VIDEO");
+    QVERIFY(QFile::copy(indexed.isEmpty() ? clip : indexed, playing));
+    QVERIFY(QFile::copy(clip, selected));
+    const auto original = window_->size();
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); window_->resize(original); });
+    window_->resize(1280, 800);
+    desktop_->openPath(playing);
+    QTRY_COMPARE(desktop_->asset().value("path").toString(), playing);
+    QTRY_VERIFY(item("videoSession"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    QVERIFY(session);
+    QTRY_VERIFY(session->status().value("duration").toDouble() > 0);
+    if (!indexed.isEmpty()) QVERIFY(session->status().value("indexed-review").toBool());
+    session->setOption("pause", "yes");
+    QTRY_VERIFY(session->status().value("pause").toBool());
+    QTRY_VERIFY(item("videoPlaylistItems"));
+    QTRY_COMPARE(visualItems(item("videoPlaylistItems"), "videoPlaylistEntry").size(), 2);
+    const auto entryFor = [&](const QString &path) -> QQuickItem * {
+      for (auto *entry : visualItems(item("videoPlaylistItems"), "videoPlaylistEntry"))
+        if (entry->property("filePath").toString() == path) return entry;
+      return nullptr;
+    };
+    const auto click = [&](QQuickItem *target, Qt::MouseButton button = Qt::LeftButton) {
+      QVERIFY(target && target->isEnabled());
+      QTest::mouseClick(window_, button, {}, target->mapToScene(target->boundingRect().center()).toPoint());
+    };
+    click(entryFor(selected));
+    QTRY_VERIFY(item("videoPlaylistItems")->hasActiveFocus());
+    QTest::keyClick(window_, Qt::Key_F2);
+    QVERIFY(!item("sourceFileApply"));
+    QTest::keyClick(window_, Qt::Key_Delete, Qt::AltModifier);
+    QTRY_VERIFY(item("sourceFileCancel"));
+    auto *dialog = window_->findChild<QObject *>("sourceFileDialog");
+    QVERIFY(dialog);
+    QCOMPARE(dialog->property("sourcePath").toString(), selected);
+    click(item("sourceFileCancel"));
+    QTRY_VERIFY(!item("sourceFileApply"));
+    QCOMPARE(desktop_->videos()->rowCount(), 2);
+    QVERIFY(QFileInfo::exists(selected));
+
+    click(session, Qt::RightButton);
+    clickVisibleMenuItem("videoTrashFile");
+    QTRY_VERIFY(item("sourceFileCancel"));
+    QCOMPARE(dialog->property("sourcePath").toString(), playing);
+    click(item("sourceFileCancel"));
+    QTRY_VERIFY(!item("sourceFileApply"));
+    QVERIFY(session->status().value("pause").toBool());
+
+    click(entryFor(playing), Qt::RightButton);
+    clickVisibleMenuItem("playlistTrashFile");
+    QTRY_VERIFY(item("sourceFileApply"));
+    QCOMPARE(dialog->property("sourcePath").toString(), playing);
+    click(item("sourceFileApply"));
+    QTRY_VERIFY(!QFileInfo::exists(playing));
+    QVERIFY(QFileInfo::exists(selected));
+    QTRY_VERIFY(desktop_->asset().value("path").toString() != playing);
+    auto *list = desktop_->videos();
+    for (int row = 0; row < list->rowCount(); ++row)
+      QVERIFY(list->data(list->index(row, 0), FileList::Path).toString() != playing);
   }
   void videoAudioTracksAndSimpleControls() {
     if (!QFileInfo::exists(QCoreApplication::applicationDirPath() + "/libmpv-2.dll"))

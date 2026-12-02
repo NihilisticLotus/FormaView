@@ -40,6 +40,7 @@ public:
   Q_INVOKABLE void cancel();
   void dismiss();
   Q_INVOKABLE QString sourceFor(const QString &localFile) const;
+  bool containsPreviewFile(const QString &localFile) const;
   QString resourceRoot(const QString &localFile) const;
   Q_INVOKABLE void release(const QString &localFile);
 signals:

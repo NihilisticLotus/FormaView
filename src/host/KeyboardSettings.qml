@@ -26,6 +26,10 @@ ColumnLayout {
             feedback = Theme.t("请选择其他按键", "Choose another key", "請選擇其他按鍵")
             return
         }
+        if (key === "Del" && ["workspace", "video"].includes(row.scope)) {
+            feedback = Theme.t("Del 用于从播放列表移除视频", "Del removes the selected video from the playlist", "Del 用於從播放清單移除影片")
+            return
+        }
         const other = key && KeyBindings.actions.find(action => action.id !== row.id
             && KeyBindings.overlap(action, row)
             && KeyBindings.binding(action.id, custom) === key)

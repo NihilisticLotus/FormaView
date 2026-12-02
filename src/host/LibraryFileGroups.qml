@@ -11,6 +11,7 @@ ColumnLayout {
     required property string selectedPath
     signal navigateFolder(string path)
     signal inspect(string path)
+    signal contextRequested(string path, Item anchor, point position)
     property var groups: ({})
     readonly property var folders: [...new Set([...(groups.folder || []), ...controller.recent])]
     function refresh(): void {
@@ -50,6 +51,11 @@ ColumnLayout {
             background: Rectangle { radius: Theme.radius; color: row.visualFocus || row.hovered ? Theme.hover : root.selectedPath === row.modelData ? Theme.selection : "transparent" }
             ToolTip.visible: hovered; ToolTip.text: modelData
             onClicked: if (paths.directories) root.navigateFolder(modelData); else root.inspect(modelData)
+            TapHandler {
+                enabled: !paths.directories
+                acceptedButtons: Qt.RightButton
+                onTapped: eventPoint => root.contextRequested(row.modelData, row, eventPoint.position)
+            }
         }
     }
     SectionHeader {

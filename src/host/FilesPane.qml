@@ -19,6 +19,9 @@ GlassPanel {
     }
     signal browseCollection(string key)
     signal collapse()
+    signal trashFileRequested(string path)
+    signal renameFileRequested(string path)
+    readonly property string fileActionPath: controller.selectedSourcePath
     objectName: "filesPane"
     radius: Theme.groupRadius
     signal editAddress()
@@ -194,7 +197,14 @@ GlassPanel {
                     background: Rectangle { radius: Theme.radius; color: entry.selected ? Theme.selection : entry.hovered ? Theme.raised : "transparent"; border.color: entry.activeFocus ? Theme.accent : "transparent" }
                     MouseArea {
                         anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        onClicked: mouse => { if(mouse.button === Qt.RightButton) { context.targetPath = entry.filePath; context.popup() } else { root.controller.select(entry.index, mouse.modifiers); root.activeView.forceActiveFocus() } }
+                        onClicked: mouse => {
+                            if (mouse.button === Qt.RightButton)
+                                context.present(entry.filePath, entry, Qt.point(mouse.x, mouse.y))
+                            else {
+                                root.controller.select(entry.index, mouse.modifiers)
+                                root.activeView.forceActiveFocus()
+                            }
+                        }
                         onDoubleClicked: mouse => { if(mouse.button === Qt.LeftButton) root.controller.activate(entry.index) }
                     }
                 }
@@ -232,12 +242,14 @@ GlassPanel {
         }
         Label { Layout.margins: 10; color: Theme.muted; font.pixelSize: 12; text: root.controller.count + Theme.t(" 项 · 已选 ", " items · Selected ", " 項 · 已選 ") + root.controller.selectedCount }
     }
-    AppPopupMenu {
+    SourceFileMenu {
         id: context
-        property string targetPath: ""
-        AppMenuItem { text: Theme.t("打开", "Open", "開啟"); onTriggered: root.controller.openPath(context.targetPath) }
-        AppMenuItem { text: Theme.t("复制路径", "Copy path", "複製路徑"); onTriggered: root.controller.copy(context.targetPath) }
-        AppMenuItem { text: Theme.t("打开所在位置", "Show location", "開啟所在位置"); onTriggered: root.controller.reveal(context.targetPath) }
+        objectName: "filesSourceMenu"
+        parent: root
+        controller: root.controller
+        onOpenRequested: path => root.controller.openPath(path)
+        onRenameFileRequested: path => root.renameFileRequested(path)
+        onTrashFileRequested: path => root.trashFileRequested(path)
     }
     function handleKey(event) {
         if (event.modifiers & Qt.AltModifier) return

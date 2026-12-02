@@ -12,6 +12,7 @@ FocusScope {
     property string source
     property var playlistController
     signal openVideo(string path)
+    signal trashFileRequested(string path)
     signal openAdjacent(int direction)
     signal closeVideo()
     readonly property alias player: video
@@ -421,6 +422,7 @@ FocusScope {
         controller: root.playlistController
         currentPath: root.source
         currentDuration: root.duration > 0 ? root.format(root.duration).slice(0, -4) : ""
+        onTrashRequested: path => root.trashFileRequested(path)
         onOpenVideo: path => {
             if (path !== root.source)
                 root.openVideo(path)
@@ -549,20 +551,43 @@ FocusScope {
             }
         }
         MouseArea {
+            id: videoClicks
             anchors.fill: video
+            acceptedButtons: root.canSwitchControls ? Qt.LeftButton | Qt.RightButton : Qt.LeftButton
             property bool pausedBeforeClick: false
             property string clickedSource
-            onClicked: {
+            onClicked: mouse => {
+                if (mouse.button === Qt.RightButton) {
+                    videoFileMenu.targetPath = root.source
+                    videoFileMenu.popup(videoClicks, mouse.x, mouse.y)
+                    return
+                }
                 pausedBeforeClick = root.paused
                 clickedSource = root.source
                 root.focusPlayback()
                 video.togglePause()
             }
-            onDoubleClicked: {
+            onDoubleClicked: mouse => {
+                if (mouse.button !== Qt.LeftButton) return
                 // The first release has already toggled playback.
                 if (clickedSource === root.source)
                     video.setOption("pause", pausedBeforeClick ? "yes" : "no")
                 root.changeMode("full")
+            }
+        }
+        AppPopupMenu {
+            id: videoFileMenu
+            objectName: "videoFileMenu"
+            property string targetPath
+            AppMenuItem {
+                text: Theme.t("打开所在位置", "Show location", "開啟所在位置")
+                onTriggered: root.playlistController.reveal(videoFileMenu.targetPath)
+            }
+            AppMenuItem {
+                objectName: "videoTrashFile"
+                text: Theme.t("移到回收站", "Move to Recycle Bin", "移至資源回收筒") + KeyBindings.hint("trashFile")
+                enabled: videoFileMenu.visible && root.playlistController.canManageSourceFile(videoFileMenu.targetPath)
+                onTriggered: root.trashFileRequested(videoFileMenu.targetPath)
             }
         }
         Label {

@@ -13,6 +13,7 @@ FocusScope {
     property var initialCamera: ({})
     property bool ready: false
     signal cameraSaved(var state)
+    signal contextRequested(Item anchor, point position)
     function frameSourceCamera(): void { viewport.frameSourceCamera() }
     function fit(selected: bool): void { viewport.fit(selected) }
     Component.onCompleted: { viewport.restoreCamera(root.initialCamera); root.ready=true }
@@ -62,6 +63,8 @@ FocusScope {
             onReleased: mouse => {
                 if (mouse.button === Qt.LeftButton && !dragging && !(mouse.modifiers & Qt.AltModifier))
                     viewport.pickAt(mouse.x,mouse.y)
+                else if (mouse.button === Qt.RightButton && !dragging)
+                    root.contextRequested(viewport, Qt.point(mouse.x, mouse.y))
             }
             onDoubleClicked: viewport.fit(true)
             onWheel: wheel => { viewport.zoomBy(Math.pow(1.0015,wheel.angleDelta.y)); wheel.accepted=true }

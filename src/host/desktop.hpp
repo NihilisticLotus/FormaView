@@ -37,10 +37,11 @@ public:
   void replace(std::vector<FileEntry> entries);
   void append(std::vector<FileEntry> entries);
   void removeAt(int row);
+  void sourceChanged(const QString &oldPath, const QString &newPath);
   void select(int row, int modifiers);
   void restoreSelection(const QSet<QString> &paths);
   const FileEntry *at(int row) const;
-  int indexOf(const QString &path) const;
+  Q_INVOKABLE int indexOf(const QString &path) const;
   const QSet<QString> &selection() const { return selected_; }
 
 private:
@@ -64,6 +65,7 @@ class Desktop final : public QObject {
   Q_PROPERTY(int currentIndex READ currentIndex NOTIFY changed)
   Q_PROPERTY(int count READ count NOTIFY changed)
   Q_PROPERTY(int selectedCount READ selectedCount NOTIFY changed)
+  Q_PROPERTY(QString selectedSourcePath READ selectedSourcePath NOTIFY changed)
   Q_PROPERTY(bool busy READ busy NOTIFY changed)
   Q_PROPERTY(bool canBack READ canBack NOTIFY changed)
   Q_PROPERTY(bool canForward READ canForward NOTIFY changed)
@@ -108,6 +110,9 @@ public:
   int selectedCount() const {
     return static_cast<int>(files_.selection().size());
   }
+  QString selectedSourcePath() const {
+    return selectedCount() == 1 ? *files_.selection().cbegin() : QString{};
+  }
   bool busy() const { return scanning_ || filtering_; }
   bool canBack() const { return historyAt_ > 0; }
   bool canForward() const { return historyAt_ + 1 < history_.size(); }
@@ -129,6 +134,9 @@ public:
   QStringList favoriteAssets() const { return favoriteAssets_; }
   Q_INVOKABLE void addLibraryFiles(const QList<QUrl> &urls);
   Q_INVOKABLE void removeLibraryFile(const QString &path);
+  Q_INVOKABLE bool canManageSourceFile(const QString &path) const;
+  Q_INVOKABLE QString trashSourceFile(const QString &path);
+  Q_INVOKABLE QString renameSourceFile(const QString &path, const QString &newName);
   Q_INVOKABLE void toggleFavorite(const QString &path);
   Q_INVOKABLE void reloadLibrary();
   Q_INVOKABLE QVariantMap libraryFileGroups(const QString &collection, const QString &search) const;
@@ -178,6 +186,7 @@ signals:
   void tasksChanged();
   void languageChanged();
   void libraryChanged();
+  void sourceFileChanged(const QString &oldPath, const QString &newPath);
   void preferencesChanged();
   void viewRestored();
   void folderMenuChanged();
@@ -215,6 +224,10 @@ private:
   void saveDirectory();
   void publish(Job &);
   void refreshVideoPlaylist(bool assetOpened = false);
+  void applySourceFileChange(const QString &oldPath, const QString &newPath);
+  void clearDisplayedAsset();
+  QString moveSourceFile(const QString &path, const QString &target);
+  QString fileActionText(const char *en, const char *simplified, const char *traditional) const;
   FileList files_;
   ArchiveBrowser archives_;
   FileList videos_;

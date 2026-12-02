@@ -6,13 +6,17 @@ Item {
     id: root
     objectName: "workspace"
     ArchiveContents { controller: root.controller; onPreviewSelected: root.navigate("assets") }
+    SourceFileDialog { id: fileActionDialog; controller: root.controller }
     required property var controller
     property bool browsing: true
     readonly property string openedPath: controller.asset.path || ""
     ListModel { id: openedAssets }
     function tabIndex(path: string): int {
-        for (let i = 0; i < openedAssets.count; ++i)
-            if (openedAssets.get(i).filePath === path) return i
+        for (let i = 0; i < openedAssets.count; ++i) {
+            const candidate = openedAssets.get(i).filePath
+            if (candidate === path || (Qt.platform.os === "windows" && candidate.toLowerCase() === path.toLowerCase()))
+                return i
+        }
         return -1
     }
     function revealCurrentTab(): void {
@@ -21,7 +25,8 @@ Item {
     }
     onOpenedPathChanged: {
         if (!openedPath) return
-        browsing = false
+        if (openedPath !== renamedBrowsePath) browsing = false
+        renamedBrowsePath = ""
         if (tabIndex(openedPath) < 0) openedAssets.append({filePath: openedPath})
         Qt.callLater(revealCurrentTab)
     }
@@ -134,6 +139,29 @@ Item {
     function editing(): bool { const item = root.Window.window.activeFocusItem; return !!item && (item.hasOwnProperty("inputMethodComposing") || item.hasOwnProperty("selectByMouse")) }
     readonly property bool tabShortcutsEnabled: currentPage === "assets" && !!openedPath && !editing()
         && !root.settingsVisible && !drawer.visible && !compactInspector.visible && !(root.Window.window?.frostDepth > 0)
+    property string renamedBrowsePath: ""
+    readonly property bool drawerFileFocused: drawer.visible && hasFocusWithin(drawerFiles)
+    readonly property bool fileShortcutsEnabled: (currentPage === "assets" || currentPage === "browse")
+        && !editing() && !fileActionDialog.visible && !(root.Window.window?.frostDepth > 0)
+        && (!hasFocusWithin(Overlay.overlay) || drawerFileFocused)
+        && (!drawer.visible || drawerFileFocused)
+    function fileShortcutPath(): string {
+        if (drawerFileFocused) return drawerFiles.fileActionPath
+        if (currentPage === "browse") return library.fileActionPath
+        if (videoWorkspace && preview.playlistPanel?.listFocused) return preview.playlistPanel.selectedFilePath
+        if (files.visible && hasFocusWithin(files)) return files.fileActionPath
+        return openedPath
+    }
+    Shortcut {
+        sequence: KeyBindings.binding("trashFile"); autoRepeat: false
+        enabled: root.fileShortcutsEnabled
+        onActivated: fileActionDialog.present(root.fileShortcutPath(), false)
+    }
+    Shortcut {
+        sequence: KeyBindings.binding("renameFile"); autoRepeat: false
+        enabled: root.fileShortcutsEnabled && (!root.videoWorkspace || root.drawerFileFocused)
+        onActivated: fileActionDialog.present(root.fileShortcutPath(), true)
+    }
     Shortcut { sequence: KeyBindings.binding("close"); enabled: root.tabShortcutsEnabled; autoRepeat: false; onActivated: root.closeAssetTab(root.openedPath) }
     Shortcut { sequence: KeyBindings.binding("nextTab"); enabled: root.tabShortcutsEnabled && openedAssets.count > 1; onActivated: root.cycleAssetTab(1) }
     Shortcut { sequence: KeyBindings.binding("prevTab"); enabled: root.tabShortcutsEnabled && openedAssets.count > 1; onActivated: root.cycleAssetTab(-1) }
@@ -145,6 +173,21 @@ Item {
     Connections {
         target: root.controller
         function onExplorerFileOpened() { root.navigate("assets") }
+        function onSourceFileChanged(oldPath, newPath) {
+            const index = root.tabIndex(oldPath)
+            if (index < 0) return
+            const wasCurrent = index === root.tabIndex(root.openedPath)
+            const destination = root.tabIndex(newPath)
+            if (newPath && (destination < 0 || destination === index)) openedAssets.setProperty(index, "filePath", newPath)
+            else openedAssets.remove(index)
+            if (newPath && root.browsing && wasCurrent)
+                root.renamedBrowsePath = newPath
+            if (!newPath && wasCurrent) Qt.callLater(() => {
+                if (root.openedPath || root.controller.requested || root.currentPage !== "assets") return
+                if (openedAssets.count) root.controller.openPath(openedAssets.get(Math.min(index, openedAssets.count - 1)).filePath)
+                else { root.setFocusMode(false); root.navigate("browse") }
+            })
+        }
     }
     function navigate(destination): void {
         if (["general", "preview", "cache", "permissions", "about"].includes(destination)) { settingsDialog.section = destination; return }
@@ -369,7 +412,10 @@ Item {
             LibraryWorkspace {
                 id: library; objectName: "libraryWorkspace"; anchors.fill: parent; visible: root.workspacePage === "browse"; controller: root.controller
                 onChooseDirectory: folderDialog.present()
+                onTrashFileRequested: path => fileActionDialog.present(path, false)
+                onRenameFileRequested: path => fileActionDialog.present(path, true)
                 onInspect: path => {
+                    root.renamedBrowsePath = ""
                     if (root.openedPath === path) root.navigate("assets")
                     else root.controller.openPath(path)
                 }
@@ -403,6 +449,8 @@ Item {
                 }
                 FilesPane {
                     id: files
+                    onTrashFileRequested: path => fileActionDialog.present(path, false)
+                    onRenameFileRequested: path => fileActionDialog.present(path, true)
                     onBrowseCollection: key => { root.navigate("browse"); library.choose(key) }
                     Layout.fillHeight: true; Layout.preferredWidth: splitterMouse.pressed ? splitterMouse.dragWidth : Math.max(220,Math.min(400, root.controller.preferences.fileWidth || Theme.filesWidth))
                     visible: !root.videoWorkspace && !root.narrow && !root.focusMode && root.filesVisible
@@ -425,6 +473,8 @@ Item {
                 }
                 PreviewPane {
                     id: preview; Layout.fillWidth: true; Layout.fillHeight: true; controller: root.controller; focused: root.focusMode
+                    onTrashFileRequested: path => fileActionDialog.present(path, false)
+                    onRenameFileRequested: path => fileActionDialog.present(path, true)
                     onCloseCurrentFile: root.closeAssetTab(root.openedPath)
                     onOpenFile: fileDialog.present(); onLocate: locateDialog.present()
                     onToggleFocus: { root.conversionVisible = false; root.setFocusMode(!root.focusMode) }
@@ -516,7 +566,13 @@ Item {
             ColumnLayout {
                 anchors.fill: parent; spacing: 8
                 FolderNavigation { id: drawerNavigation; controller: root.controller; Layout.fillWidth: true; onBeforeNavigate: drawerFiles.remember() }
-                FilesPane { id: drawerFiles; Layout.fillWidth: true; Layout.fillHeight: true; controller: root.controller; onBrowseCollection: key => { drawer.close(); root.navigate("browse"); library.choose(key) }; onCollapse: drawer.close(); onEditAddress: drawerNavigation.addressFocus() }
+                FilesPane {
+                    id: drawerFiles; Layout.fillWidth: true; Layout.fillHeight: true; controller: root.controller
+                    onTrashFileRequested: path => fileActionDialog.present(path, false)
+                    onRenameFileRequested: path => fileActionDialog.present(path, true)
+                    onBrowseCollection: key => { drawer.close(); root.navigate("browse"); library.choose(key) }
+                    onCollapse: drawer.close(); onEditAddress: drawerNavigation.addressFocus()
+                }
             }
         }
         onAboutToHide: drawerFiles.remember()

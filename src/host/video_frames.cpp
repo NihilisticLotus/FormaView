@@ -1,4 +1,5 @@
 #include "video_frames.hpp"
+#include "video_input.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -47,12 +48,11 @@ struct Decoder {
       media->interrupt_callback = {ThumbnailBudget::interrupt, budget};
       media->probesize = 512 * 1024;
       media->max_analyze_duration = AV_TIME_BASE / 2;
-      av_dict_set(&options, "protocol_whitelist", "file", 0);
+      av_dict_set(&options, "protocol_whitelist", "fd", 0);
       av_dict_set(&options, "format_whitelist",
                   "mov,matroska,avi,mpegts,mpeg,mpegvideo,flv", 0);
     }
-    const int opened = avformat_open_input(&media, file.toUtf8().constData(),
-                                           nullptr, &options);
+    const int opened = openVideoDemuxer(&media, file, &options);
     av_dict_free(&options);
     if (opened < 0)
       return -1;

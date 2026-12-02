@@ -13,6 +13,7 @@ Rectangle {
     readonly property int toolsWidth: modeTools.implicitWidth
     readonly property bool inlineHeader: !!headerSlot && width >= toolsWidth + 230
     signal inspectSection(string section)
+    signal contextRequested(Item anchor, point position)
     property string section: "model"
     function selectSection(key, mode) {
         if (key !== "model") session.cameraView = false
@@ -180,6 +181,7 @@ Rectangle {
                     id: modelViewport
                     Layout.fillWidth: true; Layout.fillHeight: true
                     session: root.session
+                    onContextRequested: (anchor, position) => root.contextRequested(anchor, position)
                     showGrid: root.showGrid; showAxes: root.showAxes
                     wireframe: root.wireframe
                     shadingMode: root.previewMode === 4 ? 3 : root.wireframe ? 0 : root.previewMode
@@ -194,6 +196,7 @@ Rectangle {
                     sourceComponent: Component {
                         ModelViewport {
                             uv: true; session: root.session; initialCamera: root.uvCamera
+                            onContextRequested: (anchor, position) => root.contextRequested(anchor, position)
                             onCameraSaved: state => root.uvCamera=state
                             Label { anchors.centerIn: parent; visible: !root.session.busy&&!root.session.preparing&&root.session.uvSets.length===0; text: Theme.t("当前网格没有 UV", "This mesh has no UV set", "目前網格沒有 UV"); color: Theme.muted }
                         }

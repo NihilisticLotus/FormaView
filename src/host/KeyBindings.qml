@@ -8,6 +8,8 @@ QtObject {
     function sync(): void { storage.sync() }
     readonly property var actions: [
         { id: "open", scope: "workspace", label: Theme.t("打开文件", "Open file", "開啟檔案"), key: "Ctrl+O" },
+        { id: "trashFile", scope: "workspace", label: Theme.t("将文件移到回收站", "Move file to Recycle Bin", "將檔案移至資源回收筒"), key: "Alt+Del" },
+        { id: "renameFile", scope: "workspace", label: Theme.t("重命名文件", "Rename file", "重新命名檔案"), key: "F2" },
         { id: "address", scope: "workspace", label: Theme.t("编辑目录地址", "Edit folder address", "編輯目錄位址"), key: "Ctrl+L" },
         { id: "back", scope: "workspace", label: Theme.t("后退", "Back", "後退"), key: "Alt+Left" },
         { id: "forward", scope: "workspace", label: Theme.t("前进", "Forward", "前進"), key: "Alt+Right" },
@@ -77,7 +79,7 @@ QtObject {
         return result
     }
     function sequence(key, mods): string {
-        const names = { [Qt.Key_Space]: "Space", [Qt.Key_Tab]: "Tab", [Qt.Key_Backtab]: "Tab",
+        const names = { [Qt.Key_Space]: "Space", [Qt.Key_Tab]: "Tab", [Qt.Key_Backtab]: "Tab", [Qt.Key_Delete]: "Del",
             [Qt.Key_Left]: "Left", [Qt.Key_Right]: "Right", [Qt.Key_Up]: "Up", [Qt.Key_Down]: "Down",
             [Qt.Key_Home]: "Home", [Qt.Key_End]: "End", [Qt.Key_PageUp]: "PgUp", [Qt.Key_PageDown]: "PgDown" }
         let name = names[key]

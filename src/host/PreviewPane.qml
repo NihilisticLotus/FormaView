@@ -4,6 +4,8 @@ import QtQuick.Layouts
 Rectangle {
     id: root
     signal closeCurrentFile()
+    signal trashFileRequested(string path)
+    signal renameFileRequested(string path)
     required property var controller
     signal openFile()
     signal locate()
@@ -12,6 +14,7 @@ Rectangle {
     Connections {
         target: root.modelPane
         function onInspectSection(section) { root.inspectModelSection(section) }
+        function onContextRequested(anchor, position) { actions.present(anchor, position) }
     }
     signal unavailable()
     signal convert()
@@ -37,6 +40,11 @@ Rectangle {
     readonly property var modelPane: modelLoader.item
     objectName: "previewPane"
     color: Theme.glass; radius: Theme.groupRadius; border.color: Theme.glassEdge
+    TapHandler {
+        acceptedButtons: Qt.RightButton
+        enabled: !videoLoader.active && !root.modelActive && !!root.controller.asset.path
+        onTapped: eventPoint => actions.present(root, eventPoint.position)
+    }
     ColumnLayout {
         anchors.fill: parent; spacing: 0
         Rectangle {
@@ -54,12 +62,22 @@ Rectangle {
                 }
                 Label { objectName: "readOnlyPreviewLabel"; visible: !root.controller.asset.path; text: Theme.t("只读预览", "Read-only preview", "唯讀預覽"); color: Theme.muted; font.pixelSize: Theme.noteText; Accessible.description: Theme.t("预览调整仅影响显示，不修改原文件。", "Preview adjustments only affect the display; source files remain unchanged.", "預覽調整僅影響顯示，不修改原始檔案。") }
                 Tool { id: imageFocus; quiet: true; iconName: "fullscreen"; hint: root.focused ? Theme.t("恢复布局", "Restore layout", "還原配置") : Theme.t("专注预览", "Focus view", "專注預覽"); onClicked: root.toggleFocus() }
-                Tool { iconName: "more"; quiet: true; hint: Theme.t("更多", "More", "更多"); onClicked: actions.open(); AppPopupMenu { id: actions; objectName: "previewActionsMenu"; y: parent.height
+                Tool { id: moreButton; iconName: "more"; quiet: true; hint: Theme.t("更多", "More", "更多"); onClicked: actions.present(moreButton, Qt.point(0, moreButton.height)); AppPopupMenu { id: actions; objectName: "previewActionsMenu"
+                    parent: root
+                    property string targetPath: ""
+                    readonly property bool manageable: visible && root.controller.canManageSourceFile(targetPath)
+                    function present(anchor: Item, position: point): void {
+                        targetPath = root.controller.asset.path || ""
+                        const mapped = anchor.mapToItem(root, position.x, position.y)
+                        popup(root, mapped.x, mapped.y)
+                    }
                     AppMenuItem { text: Theme.t("打开所在位置", "Show location", "開啟所在位置"); enabled: !!root.controller.asset.path; onTriggered: root.controller.reveal(root.controller.asset.path) }
                     AppMenuItem { objectName: "quickTextureExport"; visible: root.controller.asset.kind === "image"; text: Theme.t("导出贴图…", "Export texture…", "匯出貼圖…"); onTriggered: root.exportShortcut("texture") }
                     AppMenuItem { objectName: "quickModelExport"; visible: ["model", "convert"].includes(root.controller.asset.kind); text: Theme.t("导出模型…", "Export model…", "匯出模型…"); onTriggered: root.exportShortcut("model") }
                     AppMenuItem { objectName: "quickAbcFrameExport"; visible: root.controller.asset.kind === "cache" && !!root.controller.model && root.controller.model.geometryCache; enabled: !!root.controller.model && root.controller.model.cacheInfo.framed === true && !root.controller.model.cacheInfo.loading; text: Theme.t("导出当前帧为 FBX…", "Export current frame as FBX…", "匯出目前影格為 FBX…"); onTriggered: root.exportShortcut("abcFrame") }
                     AppMenuItem { objectName: "quickAnimationExport"; visible: ["model", "animation", "convert"].includes(root.controller.asset.kind); text: Theme.t("导出动画…", "Export animation…", "匯出動畫…"); onTriggered: root.exportShortcut("animation") }
+                    AppMenuItem { objectName: "previewRenameFile"; text: Theme.t("重命名…", "Rename…", "重新命名…") + KeyBindings.hint("renameFile"); enabled: actions.manageable; onTriggered: root.renameFileRequested(actions.targetPath) }
+                    AppMenuItem { objectName: "previewTrashFile"; text: Theme.t("移到回收站", "Move to Recycle Bin", "移至資源回收筒") + KeyBindings.hint("trashFile"); enabled: actions.manageable; onTriggered: root.trashFileRequested(actions.targetPath) }
                     AppMenuItem { text: Theme.t("关闭当前文件", "Close current file", "關閉目前檔案"); enabled: !!root.controller.asset.path; onTriggered: root.closeCurrentFile() }
                 } }
             }
@@ -104,6 +122,7 @@ Rectangle {
                 item.openVideo.connect(path => root.controller.openPath(path))
                 item.openAdjacent.connect(direction => root.controller.adjacentVideo(direction))
                 item.closeVideo.connect(() => root.closeCurrentFile())
+                item.trashFileRequested.connect(path => root.trashFileRequested(path))
             }
         }
         Loader {
