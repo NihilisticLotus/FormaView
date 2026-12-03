@@ -4,7 +4,7 @@ import QtQuick.Layouts
 Rectangle {
     id: root
     signal closeCurrentFile()
-    signal trashFileRequested(string path)
+    signal trashFileRequested(var paths)
     signal renameFileRequested(string path)
     required property var controller
     signal openFile()

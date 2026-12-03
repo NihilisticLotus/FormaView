@@ -34,6 +34,9 @@ public:
   }
   explicit ModelView(QQuickItem *parent = nullptr);
   ModelSession *session() const { return session_; }
+  bool isPresented(const std::shared_ptr<const formaview::render::Frame> &pose) const {
+    return pose && presented_->load() == pose;
+  }
   int representation() const { return representation_; }
   bool gridVisible() const { return showGrid; }
   bool axesVisible() const { return showAxes; }

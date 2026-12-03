@@ -19,7 +19,7 @@ GlassPanel {
     }
     signal browseCollection(string key)
     signal collapse()
-    signal trashFileRequested(string path)
+    signal trashFileRequested(var paths)
     signal renameFileRequested(string path)
     readonly property string fileActionPath: controller.selectedSourcePath
     objectName: "filesPane"
@@ -198,9 +198,10 @@ GlassPanel {
                     MouseArea {
                         anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton
                         onClicked: mouse => {
-                            if (mouse.button === Qt.RightButton)
-                                context.present(entry.filePath, entry, Qt.point(mouse.x, mouse.y))
-                            else {
+                            if (mouse.button === Qt.RightButton) {
+                                if (!entry.selected) root.controller.select(entry.index, Qt.NoModifier, false)
+                                context.present(entry.filePath, entry, Qt.point(mouse.x, mouse.y), root.controller.files.visibleSelection())
+                            } else {
                                 root.controller.select(entry.index, mouse.modifiers)
                                 root.activeView.forceActiveFocus()
                             }

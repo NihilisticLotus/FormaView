@@ -12,7 +12,26 @@ Rectangle {
     required property string currentPath
     required property string currentDuration
     signal openVideo(string path)
-    signal trashRequested(string path)
+    signal trashRequested(var paths)
+    property bool explicitSelection: false
+    function actionPaths() {
+        return explicitSelection ? controller.videos.visibleSelection() : selectedFilePath ? [selectedFilePath] : []
+    }
+    function selectRow(row: int, modifiers: int): void {
+        items.currentIndex = row
+        controller.videos.select(row, modifiers)
+        explicitSelection = true
+        items.forceActiveFocus()
+    }
+    function removeSelected(): void {
+        for (const path of actionPaths()) controller.removePlaylistVideo(path)
+    }
+    Connections {
+        target: root.controller?.videos ?? null
+        function onModelReset() {
+            if (!root.controller.videos.visibleSelection().length) root.explicitSelection = false
+        }
+    }
     signal collapse()
     objectName: "videoPlaylist"
     color: Theme.sidebar
@@ -39,13 +58,13 @@ Rectangle {
         AppMenuItem {
             objectName: "playlistRemoveFile"
             text: Theme.t("从播放列表移除", "Remove from playlist", "從播放清單移除") + "    Del"
-            onTriggered: root.controller.removePlaylistVideo(contextMenu.targetPath)
+            onTriggered: root.removeSelected()
         }
         AppMenuItem {
             objectName: "playlistTrashFile"
             text: Theme.t("移到回收站", "Move to Recycle Bin", "移至資源回收筒") + KeyBindings.hint("trashFile")
             enabled: contextMenu.visible && root.controller.canManageSourceFile(contextMenu.targetPath)
-            onTriggered: root.trashRequested(contextMenu.targetPath)
+            onTriggered: root.trashRequested(root.actionPaths())
         }
     }
 
@@ -104,9 +123,29 @@ Rectangle {
             model: root.controller?.videos ?? null
             activeFocusOnTab: true
             keyNavigationEnabled: true
+            Keys.onPressed: event => {
+                if (event.matches(StandardKey.SelectAll)) {
+                    root.controller.videos.selectAll()
+                    root.explicitSelection = true
+                    event.accepted = true
+                    return
+                }
+                event.accepted = false
+                if (!count || (event.modifiers & ~(Qt.ControlModifier | Qt.ShiftModifier))) return
+                let row = currentIndex
+                switch (event.key) {
+                case Qt.Key_Up: row = Math.max(0, row - 1); break
+                case Qt.Key_Down: row = Math.min(count - 1, row + 1); break
+                case Qt.Key_Home: row = 0; break
+                case Qt.Key_End: row = count - 1; break
+                default: return
+                }
+                root.selectRow(row, event.modifiers)
+                event.accepted = true
+            }
             Keys.onDeletePressed: event => {
                 if (event.modifiers !== Qt.NoModifier) { event.accepted = false; return }
-                if (!event.isAutoRepeat && currentItem) root.controller.removePlaylistVideo(currentItem.filePath)
+                if (!event.isAutoRepeat) root.removeSelected()
                 event.accepted = true
             }
             Keys.onReturnPressed: if (currentItem) root.openVideo(currentItem.filePath)
@@ -118,6 +157,7 @@ Rectangle {
                 id: entry
                 objectName: "videoPlaylistEntry"
                 required property string fileName
+                required property bool selected
                 required property int index
                 required property string filePath
                 required property real fileModified
@@ -127,22 +167,27 @@ Rectangle {
                 horizontalPadding: 8
                 verticalPadding: 2
                 readonly property bool playing: filePath === root.currentPath
-                highlighted: items.activeFocus || contextMenu.visible ? ListView.isCurrentItem : playing
+                highlighted: root.explicitSelection ? selected : (items.activeFocus || contextMenu.visible ? ListView.isCurrentItem : playing)
                 Accessible.name: fileName
                 Accessible.selectable: true
                 Accessible.selected: highlighted
                 ToolTip.visible: hovered && title.truncated
                 ToolTip.text: fileName
                 ToolTip.delay: 600
-                onClicked: {
-                    items.currentIndex = index
-                    items.forceActiveFocus()
+                onClicked: root.selectRow(index, Qt.NoModifier)
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton
+                    onClicked: mouse => root.selectRow(entry.index, mouse.modifiers)
+                    onDoubleClicked: mouse => {
+                        if (!(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))) root.openVideo(entry.filePath)
+                    }
                 }
-                onDoubleClicked: root.openVideo(filePath)
                 TapHandler {
                     acceptedButtons: Qt.RightButton
                     onTapped: point => {
-                        items.currentIndex = entry.index
+                        if (!entry.selected) root.selectRow(entry.index, Qt.NoModifier)
+                        else items.currentIndex = entry.index
                         items.forceActiveFocus()
                         contextMenu.targetPath = entry.filePath
                         contextMenu.popup(entry, point.position.x, point.position.y)

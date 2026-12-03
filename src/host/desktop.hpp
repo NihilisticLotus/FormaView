@@ -38,10 +38,13 @@ public:
   void append(std::vector<FileEntry> entries);
   void removeAt(int row);
   void sourceChanged(const QString &oldPath, const QString &newPath);
-  void select(int row, int modifiers);
+  Q_INVOKABLE void select(int row, int modifiers);
+  Q_INVOKABLE void selectAll();
+  Q_INVOKABLE QStringList visibleSelection() const;
   void restoreSelection(const QSet<QString> &paths);
   const FileEntry *at(int row) const;
   Q_INVOKABLE int indexOf(const QString &path) const;
+  Q_INVOKABLE QVariantMap details(const QString &path) const;
   const QSet<QString> &selection() const { return selected_; }
 
 private:
@@ -162,7 +165,7 @@ public:
   Q_INVOKABLE void parentDirectory();
   Q_INVOKABLE void refresh();
   Q_INVOKABLE void filter(const QString &text, int type, int order);
-  Q_INVOKABLE void select(int row, int modifiers = 0);
+  Q_INVOKABLE void select(int row, int modifiers = 0, bool preview = true);
   Q_INVOKABLE void selectAll();
   Q_INVOKABLE void activate(int row);
   Q_INVOKABLE void openPath(const QString &path);

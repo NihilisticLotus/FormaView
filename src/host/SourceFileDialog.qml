@@ -6,7 +6,8 @@ FrostDialog {
     id: root
     objectName: "sourceFileDialog"
     required property var controller
-    property string sourcePath
+    property var targets: []
+    readonly property string sourcePath: targets[0] || ""
     property bool renaming
     property string problem
     parent: Overlay.overlay
@@ -17,20 +18,43 @@ FrostDialog {
     padding: 16
     closePolicy: Popup.CloseOnEscape
     title: renaming ? Theme.t("重命名文件", "Rename file", "重新命名檔案")
+                    : targets.length > 1 ? Theme.t("将 %1 个文件移到回收站？", "Move %1 files to the Recycle Bin?", "將 %1 個檔案移至資源回收筒？").arg(targets.length)
                     : Theme.t("将文件移到回收站？", "Move file to Recycle Bin?", "將檔案移至資源回收筒？")
 
-    function present(path: string, rename: bool): void {
-        if (visible || !controller.canManageSourceFile(path)) return
-        sourcePath = path
+    function present(input: var, rename: bool): void {
+        if (visible) return
+        const paths = (typeof input === "string" ? [input] : Array.from(input || [])).filter(path => controller.canManageSourceFile(path))
+        if (!paths.length || (rename && paths.length !== 1)) return
+        targets = paths
         renaming = rename
         problem = ""
-        nameField.text = path.split("/").pop()
+        nameField.text = sourcePath.split("/").pop()
         open()
     }
     function applyChange(): void {
-        problem = renaming ? controller.renameSourceFile(sourcePath, nameField.text)
-                           : controller.trashSourceFile(sourcePath)
+        if (!visible) return
+        if (renaming) {
+            problem = controller.renameSourceFile(sourcePath, nameField.text)
+        } else {
+            const remaining = []
+            let firstError = ""
+            for (const path of targets) {
+                const error = controller.trashSourceFile(path)
+                if (error) {
+                    remaining.push(path)
+                    if (!firstError) firstError = error
+                }
+            }
+            targets = remaining
+            problem = firstError
+        }
         if (!problem) accept()
+    }
+    Shortcut {
+        sequences: ["Return", "Enter"]
+        autoRepeat: false
+        enabled: root.visible && !root.renaming && !cancelButton.activeFocus
+        onActivated: root.applyChange()
     }
     onOpened: {
         if (renaming) {
@@ -38,7 +62,7 @@ FrostDialog {
             const dot = nameField.text.lastIndexOf(".")
             nameField.select(0, dot > 0 ? dot : nameField.text.length)
         } else {
-            cancelButton.forceActiveFocus()
+            applyButton.forceActiveFocus()
         }
     }
     header: Label {
@@ -51,7 +75,7 @@ FrostDialog {
         spacing: 12
         Label {
             Layout.fillWidth: true
-            text: root.sourcePath; textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere
+            text: root.targets.slice(0, 4).join("\n") + (root.targets.length > 4 ? "\n…" : ""); textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere
             color: Theme.muted
         }
         Field {
@@ -72,6 +96,8 @@ FrostDialog {
             Tool {
                 id: cancelButton
                 objectName: "sourceFileCancel"; form: true
+                Keys.onReturnPressed: root.reject()
+                Keys.onEnterPressed: root.reject()
                 text: Theme.t("取消", "Cancel", "取消"); onClicked: root.reject()
             }
             Tool {

@@ -49,6 +49,7 @@
 #include <QQmlComponent>
 #include <QQmlIncubationController>
 #include <QQuickItem>
+#include <QQuickItemGrabResult>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSaveFile>
@@ -1027,6 +1028,92 @@ private slots:
 #endif
   }
 
+  void libraryMultiSelectAndTrash_data() {
+    QTest::addColumn<bool>("list");
+    QTest::addColumn<QString>("collection");
+    QTest::newRow("directory-grid") << false << QString("directory");
+    QTest::newRow("directory-list") << true << QString("directory");
+    QTest::newRow("added-list") << true << QString("added");
+    QTest::newRow("favorites-grid") << false << QString("favorites");
+  }
+  void libraryMultiSelectAndTrash() {
+    QFETCH(bool, list);
+    QFETCH(QString, collection);
+    QTemporaryDir media(root_ + "/multi-trash-XXXXXX");
+    QVERIFY(media.isValid());
+    QStringList paths;
+    QList<QUrl> urls;
+    for (auto name : {"alpha.png", "bravo.png", "charlie.png", "delta.png"}) {
+      const auto path = media.filePath(name);
+      QVERIFY(QFile::copy(small_ + "/唯一图片.png", path));
+      paths.append(path);
+      urls.append(QUrl::fromLocalFile(path));
+      if (collection == "favorites") desktop_->toggleFavorite(path);
+    }
+    if (collection == "added") desktop_->addLibraryFiles(urls);
+    const auto cleanup = qScopeGuard([&] {
+      for (const auto &path : paths) {
+        if (desktop_->favoriteAssets().contains(path)) desktop_->toggleFavorite(path);
+        if (desktop_->addedAssets().contains(path)) desktop_->removeLibraryFile(path);
+      }
+    });
+    desktop_->navigate(media.path());
+    QTRY_VERIFY(idle() && desktop_->directory() == media.path());
+    auto *work = item("workspace");
+    QVERIFY(work && QMetaObject::invokeMethod(work, "navigate", Q_ARG(QVariant, "browse")));
+    auto *library = item("libraryWorkspace");
+    QVERIFY(library && QMetaObject::invokeMethod(library, "choose", Q_ARG(QString, collection)));
+    library->setProperty("listMode", list);
+    QSignalSpy frame(window_, &QQuickWindow::frameSwapped);
+    window_->update();
+    QTRY_VERIFY(!frame.isEmpty());
+    const auto card = [&](const QString &path) -> QQuickItem * {
+      for (auto *entry : visualItems(library, "libraryCard"))
+        if (entry->property("path").toString() == path) return entry;
+      return nullptr;
+    };
+    const auto click = [&](const QString &path, Qt::KeyboardModifiers modifiers = {},
+                           Qt::MouseButton button = Qt::LeftButton) {
+      auto *entry = card(path);
+      QVERIFY(entry);
+      QTest::mouseClick(window_, button, modifiers, entry->mapToScene(entry->boundingRect().center()).toPoint());
+    };
+    QTRY_VERIFY(card(paths.first()) && card(paths.last()));
+    const auto selected = [&] {
+      const auto value = library->property("selectedPaths");
+      return value.metaType() == QMetaType::fromType<QJSValue>() ? value.value<QJSValue>().toVariant().toStringList() : value.toStringList();
+    };
+    click(paths[0]);
+    click(paths[2], Qt::ControlModifier);
+    QTRY_COMPARE(selected().size(), 2);
+    QVERIFY(selected().contains(paths[0]) && selected().contains(paths[2]));
+    click(paths[2], Qt::ControlModifier);
+    QCOMPARE(selected(), QStringList{paths[0]});
+    if (collection == "directory") {
+      click(paths[0]);
+      click(paths[2], Qt::ShiftModifier);
+      QCOMPARE(selected(), paths.mid(0, 3));
+      QTest::keyClick(window_, Qt::Key_A, Qt::ControlModifier);
+      QCOMPARE(selected(), paths);
+    }
+    click(paths[1]);
+    click(paths[3], Qt::ControlModifier);
+    click(paths[1], {}, Qt::RightButton);
+    clickVisibleMenuItem("sourceMenuTrash");
+    auto *dialog = window_->findChild<QObject *>("sourceFileDialog");
+    QVERIFY(dialog);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("targets").value<QJSValue>().toVariant().toStringList().size(), 2);
+    QTest::keyClick(window_, Qt::Key_Escape);
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+    for (const auto &path : paths) QVERIFY(QFileInfo::exists(path));
+    QTest::keyClick(window_, Qt::Key_Delete, Qt::AltModifier);
+    QTest::keyClick(window_, list ? Qt::Key_Enter : Qt::Key_Return, list ? Qt::KeypadModifier : Qt::NoModifier);
+    QTRY_VERIFY(!QFileInfo::exists(paths[1]) && !QFileInfo::exists(paths[3]));
+    QVERIFY(QFileInfo::exists(paths[0]) && QFileInfo::exists(paths[2]));
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+  }
+
   void sourceFileActionsInLibrary() {
     QTemporaryDir media(root_ + "/source-files-XXXXXX");
     QVERIFY(media.isValid());
@@ -1982,6 +2069,8 @@ private slots:
       return QPoint(-1,-1);
     };
     const auto revision = desktop_->sessionRevision();
+    QTest::mouseClick(window_, Qt::LeftButton, {}, point(second));
+    QTest::mouseClick(window_, Qt::LeftButton, Qt::ControlModifier, point(third));
     QTest::mouseClick(window_, Qt::RightButton, Qt::NoModifier, point(second));
     auto *menu = window_->findChild<QObject *>("playlistContextMenu");
     QTRY_VERIFY(menu && menu->property("visible").toBool());
@@ -1991,8 +2080,10 @@ private slots:
     QVERIFY(remove);
     QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
                       remove->mapToScene(remove->boundingRect().center()).toPoint());
-    QTRY_COMPARE(list->rowCount(), 2);
+    QTRY_COMPARE(list->rowCount(), 1);
     QCOMPARE(desktop_->sessionRevision(), revision);
+    QVERIFY(QFileInfo::exists(second) && QFileInfo::exists(third));
+    QVERIFY(desktop_->appendVideoUrls({QUrl::fromLocalFile(third)}));
     desktop_->refresh();
     QTRY_VERIFY(!desktop_->busy());
     QCOMPARE(list->rowCount(), 2);
@@ -2063,7 +2154,7 @@ private slots:
     clickVisibleMenuItem("playlistTrashFile");
     QTRY_VERIFY(item("sourceFileApply"));
     QCOMPARE(dialog->property("sourcePath").toString(), playing);
-    click(item("sourceFileApply"));
+    QTest::keyClick(window_, Qt::Key_Enter, Qt::KeypadModifier);
     QTRY_VERIFY(!QFileInfo::exists(playing));
     QVERIFY(QFileInfo::exists(selected));
     QTRY_VERIFY(desktop_->asset().value("path").toString() != playing);
@@ -12848,16 +12939,29 @@ private slots:
     const auto clip = session->clipInfo();
     QVERIFY(clip.value("end").toDouble() > clip.value("start").toDouble());
     QVERIFY(clip.value("fps").toDouble() > 0);
+    const auto hasMesh = [&] {
+      const auto pose = session->frame();
+      const auto mesh = pose && pose->geometry ? pose->geometry : pose;
+      return mesh && !mesh->vertices.empty();
+    };
     QTRY_VERIFY_WITH_TIMEOUT(
-        session->frame() && !session->frame()->vertices.empty() &&
+        hasMesh() &&
             session->frameError().isEmpty(),
         30000);
 
     // Animated geometry, not just state: the mid-clip pose must differ from
     // the first-frame pose on real motion clips.
-    const auto maxVertexDelta =
+    const auto poseDelta =
         [](const std::shared_ptr<const formaview::render::Frame> &a,
            const std::shared_ptr<const formaview::render::Frame> &b) {
+          if (a && b && (a->geometry || b->geometry)) {
+            if (a->geometry != b->geometry || a->palette.empty() || a->palette.size() != b->palette.size())
+              return -1.0;
+            double delta = 0;
+            for (size_t i = 0; i < a->palette.size(); ++i)
+              delta = std::max(delta, std::abs(double(a->palette[i]) - b->palette[i]));
+            return delta;
+          }
           if (!a || !b || a->vertices.size() != b->vertices.size() ||
               a->vertices.empty())
             return -1.0;
@@ -12871,7 +12975,20 @@ private slots:
           }
           return delta;
         };
+    auto *view = qobject_cast<ModelView *>(item("modelViewport"));
+    QVERIFY(view && view->isVisible());
+    // Read only the viewport, so advancing timeline labels cannot pass this test.
+    const auto capture = [&]() -> QImage {
+      auto shot = view->grabToImage(QSize(400, 300));
+      if (!shot) return {};
+      QSignalSpy ready(shot.data(), &QQuickItemGrabResult::ready);
+      if (shot->image().isNull() && !ready.wait(10000)) return {};
+      return shot->image().convertToFormat(QImage::Format_RGB32);
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(view->isPresented(session->frame()), 30000);
     const auto firstFrame = session->frame();
+    const auto firstImage = capture();
+    QVERIFY(!firstImage.isNull());
     session->seek(clip.value("start").toDouble() +
                   (clip.value("end").toDouble() - clip.value("start").toDouble()) *
                       0.5);
@@ -12879,11 +12996,25 @@ private slots:
                              30000);
     QVERIFY2(session->frameError().isEmpty(),
              qPrintable(session->frameError()));
+    QTRY_VERIFY_WITH_TIMEOUT(view->isPresented(session->frame()), 30000);
     const auto midFrame = session->frame();
-    QVERIFY2(maxVertexDelta(firstFrame, midFrame) > 0.005,
+    QVERIFY2(poseDelta(firstFrame, midFrame) > 0.005,
              qPrintable(QString("Mid-clip pose matches the first frame: %1")
-                            .arg(maxVertexDelta(firstFrame, midFrame))));
+                            .arg(poseDelta(firstFrame, midFrame))));
 
+    const auto midImage = capture();
+    QVERIFY(!midImage.isNull() && midImage.size() == firstImage.size());
+    int changedPixels = 0;
+    for (int y = 0; y < firstImage.height(); ++y) {
+      for (int x = 0; x < firstImage.width(); ++x) {
+        const auto a = firstImage.pixel(x, y), b = midImage.pixel(x, y);
+        if (std::max({std::abs(qRed(a)-qRed(b)), std::abs(qGreen(a)-qGreen(b)),
+                      std::abs(qBlue(a)-qBlue(b))}) > 4) ++changedPixels;
+      }
+    }
+    qInfo() << "glTF pose viewport pixels changed" << changedPixels << "of" << midImage.width()*midImage.height()
+            << "GPU palette floats" << midFrame->palette.size();
+    QVERIFY(changedPixels > 16);
     // Root lock on the native node domain: status, rebuilt frame and exact
     // restore at the same time. Root-motion-free models lock without moving
     // vertices; the restore comparison stays exact either way.
@@ -12897,12 +13028,12 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(session->frame()->revision > midFrame->revision,
                              30000);
     const auto lockedFrame = session->frame();
-    const auto lockDelta = maxVertexDelta(midFrame, lockedFrame);
+    const auto lockDelta = poseDelta(midFrame, lockedFrame);
     session->setRootLock(false);
     QTRY_VERIFY_WITH_TIMEOUT(session->frame()->revision > lockedFrame->revision,
                              30000);
-    QCOMPARE(maxVertexDelta(midFrame, session->frame()), 0.0);
-    qInfo() << "gltf root lock vertex delta" << lockDelta
+    QCOMPARE(poseDelta(midFrame, session->frame()), 0.0);
+    qInfo() << "gltf root lock pose delta" << lockDelta
             << "root" << session->rootLockInfo().value("rootName").toString();
 
     // Playback publishes advancing frames on the async skinning path.
@@ -12922,14 +13053,12 @@ private slots:
 
     // The UV inspection page keeps source UVs while the 3D pose animates.
     session->setMode(1);
-    QTRY_VERIFY_WITH_TIMEOUT(session->frame() &&
-                                 !session->frame()->vertices.empty(),
+    QTRY_VERIFY_WITH_TIMEOUT(hasMesh(),
                              30000);
     QVERIFY2(session->frameError().isEmpty(),
              qPrintable(session->frameError()));
     session->setMode(0);
-    QTRY_VERIFY_WITH_TIMEOUT(session->frame() &&
-                                 !session->frame()->vertices.empty(),
+    QTRY_VERIFY_WITH_TIMEOUT(hasMesh(),
                              30000);
     } catch (const MissingFixture &error) {
       QSKIP(error.what());

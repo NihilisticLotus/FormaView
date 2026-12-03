@@ -10,27 +10,68 @@ Item {
     property bool sidebarVisible: true
     property string collection: "directory"
     property string selectedPath: ""
+    property var selectedPaths: []
+    readonly property var selectedSet: new Set(selectedPaths)
+    property string anchorPath: ""
     property bool selectedFolder: false
     property string selectedKind: ""
     property double selectedBytes: -1
-    readonly property string fileActionPath: selectedFolder || fileGroups.folderListFocused ? "" : selectedPath
-    signal trashFileRequested(string path)
+    readonly property bool fileActionsBlocked: fileGroups.folderListFocused
+    readonly property string fileActionPath: selectedPaths.length !== 1 || selectedFolder || fileGroups.folderListFocused ? "" : selectedPath
+    signal trashFileRequested(var paths)
     signal renameFileRequested(string path)
     function thumbnailUrl(path: string, stamp: string): string {
         const encoded = String(Qt.btoa(Array.from(encodeURIComponent(path), c => c.charCodeAt(0))))
         return "image://thumb/" + encoded.replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,"") + "?" + stamp
     }
-    function selectCard(card): void {
-        selectedPath = card.path
-        selectedFolder = card.folder
-        selectedKind = card.kind
-        selectedBytes = directoryView ? card.model.fileBytes : -1
+    function markCurrent(path: string, card): void {
+        selectedPath = path
+        if (card && card.path === path) {
+            selectedFolder = card.folder
+            selectedKind = card.kind
+            selectedBytes = directoryView ? card.model.fileBytes : -1
+        } else {
+            const info = directoryView && path ? controller.files.details(path) : {}
+            selectedFolder = !!info.folder
+            selectedKind = info.kind || (path ? controller.fileKindForPath(path) : "")
+            selectedBytes = info.bytes ?? -1
+        }
+    }
+    function selectCard(card, modifiers = Qt.NoModifier): void {
+        const path = card.path
+        if (directoryView) {
+            controller.select(card.index, modifiers, false)
+            selectedPaths = (modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) ? controller.files.visibleSelection() : [path]
+        } else {
+            const add = !!(modifiers & Qt.ControlModifier)
+            const anchor = filteredPaths.indexOf(anchorPath)
+            if ((modifiers & Qt.ShiftModifier) && anchor >= 0) {
+                const range = filteredPaths.slice(Math.min(anchor, card.index), Math.max(anchor, card.index) + 1)
+                selectedPaths = add ? [...new Set([...selectedPaths, ...range])] : range
+            } else {
+                selectedPaths = add ? (selectedSet.has(path) ? selectedPaths.filter(p => p !== path) : [...selectedPaths, path]) : [path]
+                anchorPath = path
+            }
+        }
+        markCurrent(selectedSet.has(path) ? path : selectedPaths[selectedPaths.length - 1] || "", card)
+    }
+    function selectAllCards(): void {
+        if (directoryView) controller.selectAll()
+        selectedPaths = directoryView ? controller.files.visibleSelection() : filteredPaths.slice()
+        const path = selectedSet.has(selectedPath) ? selectedPath : selectedPaths[0] || ""
+        if (!anchorPath) anchorPath = path
+        markCurrent(path, grid.currentItem)
     }
     function syncSelection(): void {
-        if (!selectedPath) return
-        const index = directoryView ? controller.files.indexOf(selectedPath) : filteredPaths.indexOf(selectedPath)
-        if (index < 0) selectedPath = ""
-        else grid.currentIndex = index
+        if (directoryView) {
+            selectedPaths = Array.from(controller.files.visibleSelection())
+        } else {
+            const available = new Set(filteredPaths)
+            selectedPaths = selectedPaths.filter(path => available.has(path))
+        }
+        const path = selectedSet.has(selectedPath) ? selectedPath : selectedPaths[0] || ""
+        markCurrent(path, grid.currentItem)
+        if (path) grid.currentIndex = directoryView ? controller.files.indexOf(path) : filteredPaths.indexOf(path)
     }
     onFilteredPathsChanged: if (!directoryView) Qt.callLater(syncSelection)
     property string search: ""
@@ -42,7 +83,14 @@ Item {
     readonly property var paths: collection === "added" ? controller.addedAssets : controller.favoriteAssets
     readonly property var filteredPaths: paths.filter(path => root.basename(path).toLowerCase().includes(root.search.toLowerCase()))
     function basename(path: string): string { return path.replace(/\\/g, "/").split("/").pop() || path }
-    function choose(key: string): void { collection = key; selectedPath = ""; selectedFolder = false }
+    function choose(key: string): void {
+        collection = key
+        selectedPaths = []
+        anchorPath = ""
+        markCurrent("", null)
+        if (directoryView) syncSelection()
+    }
+    onVisibleChanged: if (visible && directoryView) Qt.callLater(syncSelection)
     function addressFocus(): void { choose("directory"); Qt.callLater(() => location.addressFocus()) }
     function openSelection(): void {
         if (!selectedPath) return
@@ -57,9 +105,10 @@ Item {
     Connections {
         target: root.controller
         function onSourceFileChanged(oldPath, newPath) {
-            if (root.selectedPath !== oldPath) return
-            root.selectedPath = newPath
-            root.selectedKind = newPath ? root.controller.fileKindForPath(newPath) : ""
+            if (!root.selectedSet.has(oldPath)) return
+            root.selectedPaths = root.selectedPaths.map(path => path === oldPath ? newPath : path).filter(path => !!path)
+            if (root.anchorPath === oldPath) root.anchorPath = newPath
+            if (root.selectedPath === oldPath) root.markCurrent(newPath || root.selectedPaths[0] || "", null)
         }
     }
     SourceFileMenu {
@@ -108,11 +157,14 @@ Item {
                     onNavigateFolder: path => { root.choose("directory"); root.controller.navigate(path) }
                     onInspect: path => root.inspect(path)
                     onContextRequested: (path, anchor, position) => {
-                        root.selectedPath = path
-                        root.selectedKind = root.controller.fileKindForPath(path)
-                        root.selectedFolder = false
-                        root.selectedBytes = -1
-                        context.present(path, anchor, position)
+                        if (!root.selectedSet.has(path)) {
+                            const index = root.directoryView ? root.controller.files.indexOf(path) : -1
+                            if (index >= 0) root.controller.select(index, Qt.NoModifier, false)
+                            root.selectedPaths = [path]
+                            root.anchorPath = path
+                        }
+                        root.markCurrent(path, null)
+                        context.present(path, anchor, position, root.selectedPaths)
                     }
                 }
                 Tool { Layout.fillWidth: true; iconName: "folder"; text: Theme.t("打开目录…","Open folder…","開啟目錄…"); onClicked: root.chooseDirectory() }
@@ -146,9 +198,15 @@ Item {
                     cellHeight: root.listMode ? 48 : 154
                     model: !root.visible ? null : root.directoryView ? root.controller.files : root.filteredPaths
                     Keys.onPressed: event => {
+                        if (event.matches(StandardKey.SelectAll)) {
+                            root.selectAllCards()
+                            event.accepted = true
+                            return
+                        }
                         event.accepted = false
+                        const modifiers = event.modifiers
                         if ([Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End].includes(event.key))
-                            Qt.callLater(() => { if (grid.activeFocus && grid.currentItem) root.selectCard(grid.currentItem) })
+                            Qt.callLater(() => { if (grid.activeFocus && grid.currentItem) root.selectCard(grid.currentItem, modifiers) })
                     }
                     delegate: ItemDelegate {
                         id: card
@@ -166,8 +224,24 @@ Item {
                         ToolTip.visible: hovered || visualFocus
                         ToolTip.delay: 600
                         ToolTip.text: card.path
-                        onClicked: { grid.currentIndex=index; card.forceActiveFocus(Qt.MouseFocusReason); root.selectCard(card) }
-                        onDoubleClicked: { root.selectCard(card); root.openSelection() }
+                        Accessible.selectable: true
+                        Accessible.selected: root.selectedSet.has(path)
+                        onClicked: { grid.currentIndex = index; root.selectCard(card) }
+                        MouseArea {
+                            anchors.fill: parent
+                            acceptedButtons: Qt.LeftButton
+                            onClicked: mouse => {
+                                grid.currentIndex = card.index
+                                card.forceActiveFocus(Qt.MouseFocusReason)
+                                root.selectCard(card, mouse.modifiers)
+                            }
+                            onDoubleClicked: mouse => {
+                                if (!(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))) {
+                                    root.selectCard(card)
+                                    root.openSelection()
+                                }
+                            }
+                        }
                         Keys.onReturnPressed: { root.selectCard(card); root.openSelection() }
                         TapHandler {
                             enabled: !card.folder
@@ -175,11 +249,11 @@ Item {
                             onTapped: eventPoint => {
                                 grid.currentIndex = card.index
                                 card.forceActiveFocus(Qt.MouseFocusReason)
-                                root.selectCard(card)
-                                context.present(card.path, card, eventPoint.position)
+                                if (!root.selectedSet.has(card.path)) root.selectCard(card)
+                                context.present(card.path, card, eventPoint.position, root.selectedPaths)
                             }
                         }
-                        background: Rectangle { radius: 11; color: card.path === root.selectedPath ? Theme.selection : card.hovered ? Theme.hover : "transparent"; border.color: card.visualFocus ? Theme.accent : "transparent" }
+                        background: Rectangle { radius: 11; color: root.selectedSet.has(card.path) ? Theme.selection : card.hovered ? Theme.hover : "transparent"; border.color: card.visualFocus ? Theme.accent : "transparent" }
                         contentItem: ColumnLayout {
                             spacing: 6
                             Rectangle {
@@ -226,12 +300,12 @@ Item {
                     Layout.fillWidth: true
                     Label {
                         objectName: "librarySelectionSummary"; Layout.fillWidth: true; Layout.minimumWidth: 0
-                        text: !inspector.visible && root.selectedPath ? root.selectedPath : grid.count + Theme.t(" 个项目"," items"," 個項目")
+                        text: root.selectedPaths.length > 1 ? Theme.t("已选 %1 项", "%1 selected", "已選 %1 項").arg(root.selectedPaths.length) : !inspector.visible && root.selectedPath ? root.selectedPath : grid.count + Theme.t(" 个项目"," items"," 個項目")
                         color: Theme.muted; elide: Text.ElideMiddle
                     }
-                    Tool { objectName: "libraryFavorite"; enabled: !!root.selectedPath && !root.selectedFolder; checked: root.controller.favoriteAssets.includes(root.selectedPath); text: checked ? Theme.t("取消收藏","Unfavorite","取消收藏") : Theme.t("收藏","Favorite","收藏"); onClicked: root.controller.toggleFavorite(root.selectedPath) }
-                    Tool { visible: root.collection === "added"; enabled: !!root.selectedPath; text: Theme.t("移出列表","Remove","移出清單"); onClicked: { root.controller.removeLibraryFile(root.selectedPath); root.selectedPath="" } }
-                    Tool { objectName: "libraryInspect"; primary: true; enabled: !!root.selectedPath; text: root.selectedFolder ? Theme.t("打开目录","Open folder","開啟目錄") : Theme.t("打开检查","Inspect","開啟檢查"); onClicked: root.openSelection() }
+                    Tool { objectName: "libraryFavorite"; enabled: root.selectedPaths.length === 1 && !root.selectedFolder; checked: root.controller.favoriteAssets.includes(root.selectedPath); text: checked ? Theme.t("取消收藏","Unfavorite","取消收藏") : Theme.t("收藏","Favorite","收藏"); onClicked: root.controller.toggleFavorite(root.selectedPath) }
+                    Tool { visible: root.collection === "added"; enabled: root.selectedPaths.length > 0; text: Theme.t("移出列表","Remove","移出清單"); onClicked: { for (const path of root.selectedPaths.slice()) root.controller.removeLibraryFile(path) } }
+                    Tool { objectName: "libraryInspect"; primary: true; enabled: root.selectedPaths.length === 1; text: root.selectedFolder ? Theme.t("打开目录","Open folder","開啟目錄") : Theme.t("打开检查","Inspect","開啟檢查"); onClicked: root.openSelection() }
                 }
             }
         }

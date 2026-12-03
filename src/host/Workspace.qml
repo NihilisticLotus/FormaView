@@ -145,6 +145,13 @@ Item {
         && !editing() && !fileActionDialog.visible && !(root.Window.window?.frostDepth > 0)
         && (!hasFocusWithin(Overlay.overlay) || drawerFileFocused)
         && (!drawer.visible || drawerFileFocused)
+    function trashShortcutPaths() {
+        if (drawerFileFocused || (currentPage === "assets" && files.visible && hasFocusWithin(files)))
+            return controller.files.visibleSelection()
+        if (currentPage === "browse") return library.fileActionsBlocked ? [] : library.selectedPaths
+        if (videoWorkspace && preview.playlistPanel?.listFocused) return preview.playlistPanel.actionPaths()
+        return [fileShortcutPath()]
+    }
     function fileShortcutPath(): string {
         if (drawerFileFocused) return drawerFiles.fileActionPath
         if (currentPage === "browse") return library.fileActionPath
@@ -155,7 +162,7 @@ Item {
     Shortcut {
         sequence: KeyBindings.binding("trashFile"); autoRepeat: false
         enabled: root.fileShortcutsEnabled
-        onActivated: fileActionDialog.present(root.fileShortcutPath(), false)
+        onActivated: fileActionDialog.present(root.trashShortcutPaths(), false)
     }
     Shortcut {
         sequence: KeyBindings.binding("renameFile"); autoRepeat: false

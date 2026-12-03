@@ -12,7 +12,7 @@ FocusScope {
     property string source
     property var playlistController
     signal openVideo(string path)
-    signal trashFileRequested(string path)
+    signal trashFileRequested(var paths)
     signal openAdjacent(int direction)
     signal closeVideo()
     readonly property alias player: video

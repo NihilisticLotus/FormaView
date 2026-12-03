@@ -229,7 +229,10 @@ void FileList::append(std::vector<FileEntry> entries) {
 }
 void FileList::removeAt(int row) {
   beginRemoveRows({}, row, row);
+  selected_.remove(entries_[row].path);
   entries_.erase(entries_.begin() + row);
+  if (anchor_ > row) --anchor_;
+  anchor_ = std::clamp(anchor_, 0, std::max(0, rowCount() - 1));
   endRemoveRows();
 }
 void FileList::sourceChanged(const QString &oldPath, const QString &newPath) {
@@ -239,8 +242,6 @@ void FileList::sourceChanged(const QString &oldPath, const QString &newPath) {
     if (!sameSourcePath(entry.path, oldPath)) continue;
     if (newPath.isEmpty()) {
       removeAt(row);
-      if (anchor_ > row) --anchor_;
-      anchor_ = std::clamp(anchor_, 0, std::max(0, rowCount() - 1));
     } else {
       entry.path = newPath;
       entry.name = QFileInfo(newPath).fileName();
@@ -254,6 +255,11 @@ int FileList::indexOf(const QString &path) const {
   const auto it = std::find_if(entries_.begin(), entries_.end(),
                                [&](const auto &e) { return sameSourcePath(e.path, path); });
   return it == entries_.end() ? -1 : static_cast<int>(it - entries_.begin());
+}
+QVariantMap FileList::details(const QString &path) const {
+  const auto *entry = at(indexOf(path));
+  if (!entry) return {};
+  return {{"folder", entry->directory}, {"kind", entry->kind}, {"bytes", entry->bytes}};
 }
 void FileList::restoreSelection(const QSet<QString> &paths) {
   selected_ = paths;
@@ -1037,14 +1043,22 @@ void Desktop::filter(const QString &text, int type, int order) {
           return formaview::TaskResult{};
         });
 }
-void Desktop::select(int row, int modifiers) {
+QStringList FileList::visibleSelection() const {
+  QStringList result;
+  for (const auto &entry : entries_) {
+    if (result.size() == selected_.size()) break;
+    if (selected_.contains(entry.path)) result.append(entry.path);
+  }
+  return result;
+}
+void Desktop::select(int row, int modifiers, bool preview) {
   const auto *entry = files_.at(row);
   if (!entry)
     return;
   current_ = row;
   files_.select(row, modifiers);
   emit changed();
-  if (!(modifiers & (Qt::ControlModifier | Qt::ShiftModifier)) &&
+  if (preview && !(modifiers & (Qt::ControlModifier | Qt::ShiftModifier)) &&
       !entry->directory && entry->kind != "archive")
     openPath(entry->path);
 }
@@ -1057,11 +1071,13 @@ void Desktop::activate(int row) {
   else
     openPath(entry->path);
 }
+void FileList::selectAll() {
+  QSet<QString> paths;
+  for (const auto &entry : entries_) paths.insert(entry.path);
+  restoreSelection(paths);
+}
 void Desktop::selectAll() {
-  auto paths = QSet<QString>{};
-  for (auto i = 0; i < files_.rowCount(); ++i)
-    paths.insert(files_.at(i)->path);
-  files_.restoreSelection(paths);
+  files_.selectAll();
   emit changed();
 }
 QString Desktop::assetKind(const QString &path) { return kind(path); }
@@ -1166,6 +1182,7 @@ void Desktop::refreshVideoPlaylist(bool assetOpened) {
   if (manualVideoPlaylist_ || folder != videoDirectory_) {
     manualVideoPlaylist_ = false;
     videoDirectory_ = folder;
+    videos_.restoreSelection({});
     videos_.replace({});
   }
   if (!archives_.sourceFor(path).isEmpty()) {
