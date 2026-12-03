@@ -982,6 +982,118 @@ private slots:
     desktop_->clearAsset();
   }
 #endif
+  void previewCropExport() {
+#ifdef FORMAVIEW_IMAGE_UI
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto original = dir.filePath("贴图.png");
+    const auto destination = dir.filePath("裁剪.png");
+    QImage source(96, 64, QImage::Format_RGBA64);
+    for (int y = 0; y < source.height(); ++y) {
+      auto *row = reinterpret_cast<QRgba64 *>(source.scanLine(y));
+      for (int x = 0; x < source.width(); ++x)
+        row[x] = QRgba64::fromRgba64(x * 607, y * 977, x * 37 + y, 32767);
+    }
+    QVERIFY(source.save(original));
+    desktop_->openPath(original);
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); });
+    auto *session = qobject_cast<ImageSession *>(desktop_->image());
+    QTRY_COMPARE(session->path(), original);
+    QTRY_VERIFY(item("imageCropButton") && item("imageCropButton")->isEnabled());
+    session->setting("channel", 0);
+    QVERIFY(QMetaObject::invokeMethod(item("imageCropButton"), "clicked"));
+    QTRY_VERIFY(item("imageCropLayer") && item("cropField0"));
+    QTest::qWait(80);
+    auto *view = qobject_cast<ImageView *>(item("imageViewport"));
+    QVERIFY(view && view->zoom() > 1);
+    const auto at = [view](int x, int y) {
+      return view->mapToScene(view->imageRect().topLeft() +
+          QPointF(x + .5, y + .5) * view->zoom()).toPoint();
+    };
+    QTest::mousePress(window_, Qt::LeftButton, {}, at(35, 28));
+    QTest::mouseMove(window_, at(7, 9), 25);
+    QTest::mouseRelease(window_, Qt::LeftButton, {}, at(7, 9));
+    const QRect expected(7, 9, 29, 20);
+    auto *pane = item("imagePane");
+    QVERIFY(pane);
+    QTRY_COMPARE(pane->property("crop").toRect(), expected);
+    auto *picker = window_->findChild<QObject *>("imageCropPicker");
+    QVERIFY(picker);
+    QVERIFY(picker->setProperty("selectedFile", QUrl::fromLocalFile(destination)));
+    QVERIFY(QMetaObject::invokeMethod(picker, "accepted"));
+    QTRY_VERIFY_WITH_TIMEOUT(!session->exporting(), 10000);
+    QVERIFY2(session->exportError().isEmpty(), qPrintable(session->exportError()));
+    QCOMPARE(QImage(destination).convertToFormat(source.format()), source.copy(expected));
+    using formaview::imaging::ImageDocument;
+    const auto png = ImageDocument::open(destination.toStdWString()).decode(0);
+    for (const auto ext : {"dds", "tiff"}) {
+      const auto other = dir.filePath(QString("crop.") + ext);
+      session->exportCrop(other, expected);
+      QTRY_VERIFY_WITH_TIMEOUT(!session->exporting(), 10000);
+      QVERIFY2(session->exportError().isEmpty(), qPrintable(session->exportError()));
+      const auto crop = ImageDocument::open(other.toStdWString()).decode(0);
+      QCOMPARE(crop.data_window.width, png.data_window.width);
+      QCOMPARE(crop.data_window.height, png.data_window.height);
+      QCOMPARE(crop.channels.size(), png.channels.size());
+      for (size_t c = 0; c < png.channels.size(); ++c) {
+        QCOMPARE(crop.channels[c].name, png.channels[c].name);
+        QVERIFY(crop.channels[c].samples.bytes == png.channels[c].samples.bytes);
+      }
+    }
+    session->exportCrop(original, expected);
+    QTRY_VERIFY_WITH_TIMEOUT(!session->exporting(), 10000);
+    QVERIFY(!session->exportError().isEmpty());
+    QCOMPARE(QImage(original).convertToFormat(source.format()), source);
+    session->exportCrop(dir.filePath("outside.png"), QRect(-1, 3, 2, 2));
+    QVERIFY(!session->exportError().isEmpty());
+    QVERIFY(!QFileInfo::exists(dir.filePath("outside.png")));
+    // EXR coordinates in the crop UI start at the data window's top left.
+    formaview::ImageSubresource hdr;
+    hdr.data_window = hdr.display_window = {-8, 11, 3, 2};
+    formaview::Buffer samples;
+    const std::array<float, 6> values{-4.f, 0.f, 1.f, -2.f, 3.25f, 80.f};
+    samples.scalar = formaview::ScalarType::Float32;
+    samples.element_count = values.size();
+    samples.bytes.resize(sizeof(values));
+    std::memcpy(samples.bytes.data(), values.data(), sizeof(values));
+    hdr.channels.push_back({"depth.Z", std::move(samples), formaview::SampleEncoding::Numeric});
+    const auto exr = formaview::imaging::encode_professional(hdr, {});
+    QFile inputExr(dir.filePath("depth.exr"));
+    QVERIFY(inputExr.open(QIODevice::WriteOnly));
+    QCOMPARE(inputExr.write(reinterpret_cast<const char *>(exr.data()), exr.size()), qint64(exr.size()));
+    inputExr.close();
+    session->open(inputExr.fileName());
+    QTRY_COMPARE(session->path(), inputExr.fileName());
+    const auto outExr = dir.filePath("detail.exr");
+    session->exportCrop(outExr, QRect(1, 1, 2, 1));
+    QTRY_VERIFY_WITH_TIMEOUT(!session->exporting(), 10000);
+    QVERIFY2(session->exportError().isEmpty(), qPrintable(session->exportError()));
+    const auto detail = ImageDocument::open(outExr.toStdWString()).decode(0);
+    QCOMPARE(detail.data_window.x, 0);
+    QCOMPARE(detail.channels.at(0).name, std::string("depth.Z"));
+    QCOMPARE(formaview::imaging::value(detail.channels.at(0), 0), 3.25);
+    QCOMPARE(formaview::imaging::value(detail.channels.at(0), 1), 80.);
+    // Two composited GIF frames, first red and second blue.
+    QFile gif(dir.filePath("frames.gif"));
+    QVERIFY(gif.open(QIODevice::WriteOnly));
+    gif.write(QByteArray::fromBase64("R0lGODlhBAADAIEAAP8AAAAAAAAAAAAAACH5BAAIAAAALAAAAAAEAAMAAAgIAAEIHEhQYEAAIfkEAQgAAQAsAAAAAAQAAwCBAAD/AAAAAAAAAAAACAgAAQgcSFBgQAA7"));
+    gif.close();
+    session->open(gif.fileName());
+    QTRY_COMPARE(session->path(), gif.fileName());
+    if (session->playing()) session->togglePlay();
+    session->seekFrame(1);
+    QTRY_COMPARE(session->frame(), 1);
+    const auto outGif = dir.filePath("frame.png");
+    session->exportCrop(outGif, QRect(2, 1, 2, 2));
+    QTRY_VERIFY_WITH_TIMEOUT(!session->exporting(), 10000);
+    QVERIFY2(session->exportError().isEmpty(), qPrintable(session->exportError()));
+    const QImage gifCrop(outGif);
+    QCOMPARE(gifCrop.size(), QSize(2, 2));
+    QCOMPARE(gifCrop.pixelColor(1, 1), QColor(Qt::blue));
+#else
+    QSKIP("Requires image preview");
+#endif
+  }
   void sourceFileActionsOnOpenAlembic() {
 #if defined(FORMAVIEW_MODEL_UI) && defined(FORMAVIEW_TEST_ABC)
     QTemporaryDir media;
@@ -7844,6 +7956,7 @@ private slots:
     for (const auto &folder : folders) {
       QImage read(output + "/" + folder + "/material-converted.png");
       QVERIFY(!read.isNull());
+      QCOMPARE(read.size(), QSize(8, 8));
       QCOMPARE(read.pixelColor(0, 0), QColor(folder == folders.front() ? Qt::red : Qt::cyan));
     }
     QStringList models;

@@ -185,3 +185,9 @@ Windows 窗口和后台两种模式分别验证了六次非顺序请求。测试
 Windows 文件资源管理器使用 Ctrl+W 关闭当前标签。PowerToys Peek 把文件间导航和预览内容内的操作分开。FormaView 已把方向键用于视频跳转、D/F 用于逐帧，本轮将文件切换安排在 Ctrl 组合键上。[Windows 快捷键](https://support.microsoft.com/en-gb/accessibility/windows/keyboard-shortcuts-in-windows) · [PowerToys Peek](https://learn.microsoft.com/windows/powertoys/peek)
 
 Qt 6 在 Windows 默认感知每个显示器的 DPI。QT_SCALE_FACTOR 会与屏幕的原生缩放相乘，适合复测布局断点。实机跨屏还需验证窗口迁移及焦点。[Qt High DPI](https://doc.qt.io/qt-6/highdpi.html)
+
+## 从预览裁剪导出贴图
+
+在图片检查页点击「裁剪导出…」，在主图上拖出矩形，或直接输入 X、Y、宽和高。坐标从当前帧或子资源的左上角按原始像素计数，从 0 开始。点击「导出裁剪区域…」另存，源文件会受到覆盖保护。
+
+普通贴图可保存为 PNG，单通道或双通道游戏贴图可选 DDS，浮点或命名通道可选 OpenEXR，也可按通道布局选 TIFF。导出采用源像素精度；目标格式无法表达源通道时会提示原因。缩放、曝光、单通道查看和透明棋盘格只影响预览。批量转换仍按整张贴图处理。

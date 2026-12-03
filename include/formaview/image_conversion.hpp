@@ -66,4 +66,8 @@ struct ImageConversionProduct {
 prepare_image_conversion(const ImageDocument &, const ImageConversionOptions &,
                          Limits = {}, std::stop_token = {});
 [[nodiscard]] std::string_view image_target_name(ImageTarget);
+// Single-image preview export. Coordinates are relative to the data window.
+[[nodiscard]] std::vector<std::byte> encode_texture_crop(
+    const ImageDocument &, std::size_t entry, ImageWindow rectangle,
+    ImageTarget, Limits = {}, std::stop_token = {});
 } // namespace formaview::imaging

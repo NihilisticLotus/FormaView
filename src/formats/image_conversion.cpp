@@ -128,6 +128,62 @@ ImageSubresource ImageDocument::decode_preview(std::size_t entry,
       [&](const auto &file) { return file.decode_preview(entry, r, stop); },
       file_);
 }
+std::vector<std::byte> encode_texture_crop(const ImageDocument &document,
+    std::size_t entry, ImageWindow rect, ImageTarget target, Limits limits,
+    std::stop_token stop) {
+  const auto &description = document.description();
+  const auto full = description.subresources.at(entry).data_window;
+  if (rect.x < 0 || rect.y < 0 || !rect.width || !rect.height ||
+      rect.width > full.width || rect.height > full.height ||
+      static_cast<std::uint64_t>(rect.x) > full.width - rect.width ||
+      static_cast<std::uint64_t>(rect.y) > full.height - rect.height)
+    invalid("Crop rectangle outside source pixels");
+  auto image = document.decode(entry, stop);
+  const auto count = full.width * full.height;
+  for (auto &channel : image.channels) {
+    auto &samples = channel.samples;
+    if (samples.element_count != count || samples.bytes.empty() ||
+        samples.bytes.size() % count != 0)
+      invalid("Invalid source channel layout for crop");
+    const auto stride = samples.bytes.size() / count;
+    const auto rowBytes = rect.width * stride;
+    for (std::uint64_t row = 0; row < rect.height; ++row) {
+      if (stop.stop_requested())
+        throw skeletal::Failure(ErrorCode::Cancelled, "Crop export cancelled");
+      const auto offset = ((rect.y + row) * full.width + rect.x) * stride;
+      std::memmove(samples.bytes.data() + row * rowBytes,
+                   samples.bytes.data() + offset, rowBytes);
+    }
+    samples.element_count = rect.width * rect.height;
+    samples.bytes.resize(samples.element_count * stride);
+  }
+  image.data_window = image.display_window = {0, 0, rect.width, rect.height};
+  image.encoded_blocks.clear();
+  image.block_encoding.reset();
+  if (target == ImageTarget::Exr)
+    return encode_professional(image, {}, limits, stop);
+  const auto semantics = document.semantics(entry);
+  const auto alpha = semantics.alpha;
+  if (target == ImageTarget::Dds) {
+    ProfessionalEncodeOptions options;
+    options.target = ProfessionalTarget::Dds;
+    options.alpha = alpha;
+    options.srgb = semantics.colour_space == "sRGB";
+    return encode_professional(image, options, limits, stop);
+  }
+  if (target == ImageTarget::Tiff) {
+    ExtendedEncodeOptions options;
+    options.alpha = alpha;
+    options.icc_profile = profile(description, entry);
+    return encode_extended(image, options, limits, stop);
+  }
+  if (target != ImageTarget::Png)
+    invalid("Unsupported crop output format");
+  RasterEncodeOptions options;
+  options.alpha = alpha;
+  options.icc_profile = profile(description, entry);
+  return encode_raster(image, options, limits, stop);
+}
 std::string_view image_target_name(ImageTarget target) {
   switch (target) {
   case ImageTarget::Png:

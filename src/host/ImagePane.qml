@@ -6,15 +6,44 @@ import QtQuick.Dialogs
 import FormaView.Images
 
 ColumnLayout {
-    id: root
+    id: root; objectName: "imagePane"
     required property var controller
     readonly property var session: controller.image
     readonly property var mapping: session.info.mapping || ["", "", "", ""]
     readonly property bool fixedSample: session.samplePinned
+    readonly property string primaryPath: controller.asset.path || ""
+    property bool cropping: false
+    property bool cropSubmitted: false
+    property rect crop: Qt.rect(0, 0, 0, 0)
+    readonly property int sourceWidth: session.info.dataWindow?.width || 0
+    readonly property int sourceHeight: session.info.dataWindow?.height || 0
+    readonly property string cropSource: JSON.stringify([primaryPath, session.requested, session.path,
+                        session.selected, session.frame, session.info.sourceStamp])
+    onCropSourceChanged: { cropping = false; cropSubmitted = false }
+    function startCrop(): void {
+        if (session.playing) session.togglePlay()
+        view.fit()
+        crop = Qt.rect(0, 0, sourceWidth, sourceHeight)
+        cropSubmitted = false
+        cropping = true
+        view.forceActiveFocus()
+    }
+    function changeCrop(field: int, value: int): void {
+        const x = field === 0 ? value : crop.x
+        const y = field === 1 ? value : crop.y
+        crop = Qt.rect(x, y, Math.min(field === 2 ? value : crop.width, sourceWidth - x),
+                             Math.min(field === 3 ? value : crop.height, sourceHeight - y))
+    }
     property bool loadingNotice: false
     Timer { id: loadingDelay; interval: 300; onTriggered: root.loadingNotice = root.session.busy }
     Connections {
         target: root.session
+        function onExportChanged() {
+            if (root.cropSubmitted && !root.session.exporting && !root.session.exportError) {
+                root.cropSubmitted = false
+                root.cropping = false
+            }
+        }
         function onChanged() {
             if (!root.session.busy) { loadingDelay.stop(); root.loadingNotice = false }
             else if (!loadingDelay.running && !root.loadingNotice) loadingDelay.start()
@@ -23,6 +52,7 @@ ColumnLayout {
     Component.onCompleted: if (session.busy) loadingDelay.start()
     spacing: 4
     Flow {
+        visible: !root.cropping
         Layout.fillWidth: true; Layout.preferredHeight: implicitHeight; Layout.margins: 8; spacing: 4
         Repeater {
             model: ["RGB" + KeyBindings.hint("rgb"), "R", "G", "B", "A"]
@@ -56,6 +86,12 @@ ColumnLayout {
             onValueModified: root.session.setting("exposure", realValue)
         }
         Tool {
+            objectName: "imageCropButton"
+            text: Theme.t("裁剪导出…", "Crop and export…", "裁剪匯出…")
+            enabled: root.session.available && !root.session.busy && !root.session.error && !root.session.exporting
+            onClicked: root.startCrop()
+        }
+        Tool {
             iconName: "more"; quiet: true; hint: Theme.t("更多", "More", "更多"); onClicked: more.open()
             AppPopupMenu {
                 id: more; y: parent.height
@@ -76,6 +112,46 @@ ColumnLayout {
             }
         }
     }
+    Flow {
+        visible: root.cropping
+        Layout.fillWidth: true; Layout.preferredHeight: implicitHeight; Layout.margins: 8; spacing: 6
+        Repeater {
+            model: ["X", "Y", Theme.t("宽", "Width", "寬"), Theme.t("高", "Height", "高")]
+            Row {
+                required property int index
+                required property string modelData
+                spacing: 3
+                Label { anchors.verticalCenter: parent.verticalCenter; text: parent.modelData; color: Theme.text }
+                SpinBox {
+                    objectName: "cropField" + parent.index
+                    Accessible.name: parent.modelData
+                    editable: true
+                    from: parent.index < 2 ? 0 : 1
+                    to: Math.max(from, [root.sourceWidth - 1, root.sourceHeight - 1,
+                              root.sourceWidth - root.crop.x, root.sourceHeight - root.crop.y][parent.index])
+                    value: [root.crop.x, root.crop.y, root.crop.width, root.crop.height][parent.index]
+                    onValueModified: root.changeCrop(parent.index, value)
+                }
+            }
+        }
+        Tool {
+            text: Theme.t("导出裁剪区域…", "Export selection…", "匯出裁剪區域…"); primary: true
+            enabled: !root.session.exporting && !root.session.busy && !root.session.error
+            onClicked: {
+                cropPicker.currentFolder = root.controller.existingFolderUrl(root.controller.directory)
+                cropPicker.present()
+            }
+        }
+        Tool { text: Theme.t("取消", "Cancel", "取消"); onClicked: {
+            if (root.cropSubmitted && root.session.exporting) root.session.cancelExport()
+            root.cropping = false
+        } }
+    }
+    Label {
+        Layout.fillWidth: true; wrapMode: Text.Wrap; color: Theme.error
+        visible: root.cropping && root.cropSubmitted && !!root.session.exportError
+        text: root.session.exportError
+    }
     Item {
         Layout.fillWidth: true; Layout.fillHeight: true
         ImageView {
@@ -83,6 +159,10 @@ ColumnLayout {
             Accessible.role: Accessible.Canvas
             Accessible.name: Theme.t("图片视口", "Image viewport", "影像視口")
             Keys.onPressed: event => {
+                if (root.cropping) {
+                    if (event.key === Qt.Key_Escape) { root.cropping = false; event.accepted = true }
+                    return
+                }
                 const action = KeyBindings.action("image", event)
                 if (event.isAutoRepeat || more.visible) return
                 if (action === "imageFit") view.fit()
@@ -100,6 +180,7 @@ ColumnLayout {
         }
         Rectangle { anchors.fill: parent; color: "transparent"; border.width: view.activeFocus ? 2 : 0; border.color: Theme.accent; Accessible.ignored: true }
         MouseArea {
+            enabled: !root.cropping
             anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.MiddleButton
             property point start
             property point oldPan
@@ -112,6 +193,42 @@ ColumnLayout {
                 else if (!root.fixedSample) view.pick(mouse.x, mouse.y)
             }
             onWheel: wheel => { view.zoomAt(Math.pow(1.0015, wheel.angleDelta.y), wheel.x, wheel.y); wheel.accepted = true }
+        }
+        Item {
+            id: cropLayer
+            objectName: "imageCropLayer"; anchors.fill: parent; visible: root.cropping
+            readonly property rect bounds: view.sourceRect
+            Rectangle {
+                x: cropLayer.bounds.x + root.crop.x * view.zoom
+                y: cropLayer.bounds.y + root.crop.y * view.zoom
+                width: root.crop.width * view.zoom
+                height: root.crop.height * view.zoom
+                color: "transparent"; border.width: 2; border.color: Theme.accent
+                Rectangle { anchors.fill: parent; anchors.margins: 2; color: "transparent"; border.color: "#aa171717" }
+            }
+            MouseArea {
+                anchors.fill: parent; cursorShape: Qt.CrossCursor
+                property point first
+                function sourcePoint(x: real, y: real): point {
+                    return Qt.point(Math.max(0, Math.min(root.sourceWidth - 1, Math.floor((x - cropLayer.bounds.x) / view.zoom))),
+                                    Math.max(0, Math.min(root.sourceHeight - 1, Math.floor((y - cropLayer.bounds.y) / view.zoom))))
+                }
+                function selectTo(p: point): void {
+                    root.crop = Qt.rect(Math.min(first.x,p.x), Math.min(first.y,p.y),
+                                        Math.abs(first.x-p.x)+1, Math.abs(first.y-p.y)+1)
+                }
+                onPressed: mouse => {
+                    const b = cropLayer.bounds
+                    if (mouse.x < b.x || mouse.x >= b.x+b.width || mouse.y < b.y || mouse.y >= b.y+b.height) {
+                        mouse.accepted = false
+                        return
+                    }
+                    view.forceActiveFocus()
+                    first = sourcePoint(mouse.x, mouse.y)
+                    selectTo(first)
+                }
+                onPositionChanged: mouse => { if (pressed) selectTo(sourcePoint(mouse.x, mouse.y)) }
+            }
         }
         Rectangle {
             objectName: "imageLoadingNotice"
@@ -132,6 +249,7 @@ ColumnLayout {
         }
         Label { textFormat: Text.PlainText; anchors.centerIn: parent; width: parent.width - 40; visible: !!view.renderError; wrapMode: Text.WordWrap; color: Theme.error; text: Theme.t("图片无法在 GPU 上显示；源文件未更改。", "The GPU could not display this image; the source is unchanged.", "GPU 無法顯示此影像；來源檔案未變更。") + "\n" + view.renderError }
         Rectangle {
+            visible: !root.cropping
             anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 10
             width: Math.min(parent.width - 20, hud.implicitWidth + 12); height: hud.implicitHeight + 8; color: "#dd222326"; radius: Theme.radius
             Label { textFormat: Text.PlainText; id: hud; x: 6; y: 4; width: parent.width - 12; color: Theme.text; wrapMode: Text.WordWrap; text: (view.pixelScale * 100).toFixed(1) + "% · " + (root.session.display.channel < 0 ? "RGB" : ["R", "G", "B", "A"][root.session.display.channel]) + (root.session.pixel.valid ? " · (" + root.session.pixel.x + ", " + root.session.pixel.y + ")" + (root.session.display.tiled ? " · tile (" + root.session.pixel.tileX + ", " + root.session.pixel.tileY + ")" : "") : "") + (root.fixedSample ? Theme.t(" · 固定取样", " · Pinned sample", " · 固定取樣") : "") }
@@ -141,7 +259,7 @@ ColumnLayout {
         objectName: "gifTimeline"
         Layout.fillWidth: true
         Layout.preferredHeight: gifControls.implicitHeight + 12
-        visible: root.session.animated
+        visible: root.session.animated && !root.cropping
         color: Theme.panel
         radius: Theme.radius
         ColumnLayout {
@@ -186,6 +304,21 @@ ColumnLayout {
         Layout.minimumHeight: 0; Layout.maximumHeight: Math.max(0, root.height * .35)
         visible: pixelToggle.checked
         controller: root.controller
+    }
+    FrostFileDialog {
+        id: cropPicker; objectName: "imageCropPicker"
+        parentWindow: root.Window.window
+        title: Theme.t("导出裁剪后的贴图", "Export cropped texture", "匯出裁剪後的貼圖")
+        fileMode: FileDialog.SaveFile
+        readonly property bool floatSource: root.session.channels.some(c => ["half","float","uint32"].includes(c.type))
+        readonly property string preferredFormat: root.session.info.format === "DDS" ? "DDS (*.dds)"
+                                                 : floatSource ? "OpenEXR (*.exr)" : "PNG (*.png)"
+        nameFilters: [preferredFormat, ...["PNG (*.png)", "DDS (*.dds)", "TIFF (*.tiff)", "OpenEXR (*.exr)"].filter(f => f !== preferredFormat)]
+        defaultSuffix: selectedNameFilter.extensions[0] || (floatSource ? "exr" : "png")
+        onAccepted: if (root.cropping) {
+            root.cropSubmitted = true
+            root.session.exportCrop(root.controller.localFile(selectedFile), root.crop)
+        }
     }
     FrostFolderDialog {
         parentWindow: root.Window.window

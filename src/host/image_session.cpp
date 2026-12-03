@@ -1180,6 +1180,69 @@ void ImageSession::exportFrames(const QString &directory,
   emit exportChanged();
 }
 
+void ImageSession::exportCrop(const QString &destination, QRect rectangle) {
+  if (exporting_)
+    return;
+  if (!pixels_ || busy() || !error_.isEmpty() || playing_ ||
+      !rectangle.isValid() || !QRect(QPoint(), pixels_->previewFull).contains(rectangle)) {
+    exportError_ = tr("Choose a rectangle within the current texture");
+    emit exportChanged();
+    return;
+  }
+  const auto source = path();
+  const auto stamp = pixels_->info.value("sourceStamp").toString();
+  const int entry = animated() ? frame_ : selected_;
+  const auto extension = QFileInfo(destination).suffix().toLower();
+  if (extension != "png" && extension != "tif" && extension != "tiff" &&
+      extension != "exr" && extension != "dds") {
+    exportError_ = tr("Choose a PNG, DDS, TIFF or EXR destination");
+    emit exportChanged();
+    return;
+  }
+  const auto target = extension == "png" ? ImageTarget::Png :
+                      extension == "exr" ? ImageTarget::Exr :
+                      extension == "dds" ? ImageTarget::Dds : ImageTarget::Tiff;
+  TaskRequest request;
+  request.priority = Priority::Foreground;
+  request.resources = {1, 1, 512ULL * 1024 * 1024, 0};
+  request.work = [source, stamp, destination, rectangle, entry, target](std::stop_token stop) {
+    TaskResult result;
+    try {
+      const ImageAdmission admission(true, stop);
+      AccessScope scope;
+      const std::filesystem::path input(source.toStdWString()), output(destination.toStdWString());
+      scope.input_roots = {input.parent_path()};
+      scope.output_roots = {output.parent_path()};
+      scope.allow_overwrite = true;
+      const auto lease = InputIdentityLease::open(scope, input, stop);
+      if (stamp != fileStamp(source, stop))
+        throw skeletal::Failure(ErrorCode::Io, "Source image changed; reopen it before cropping");
+      const auto allocated = allocate_output(scope, output, lease.snapshot(), ConflictPolicy::Overwrite, {}, stop);
+      const auto doc = ImageDocument::open(input, {}, stop);
+      const auto bytes = encode_texture_crop(doc, entry, {rectangle.x(), rectangle.y(),
+          quint64(rectangle.width()), quint64(rectangle.height())}, target, {}, stop);
+      OutputTransaction transaction(scope, allocated.path, lease.snapshot(), ConflictPolicy::Overwrite);
+      transaction.write(bytes, stop);
+      (void)transaction.commit(stop);
+    } catch (const skeletal::Failure &e) {
+      result.error = e.error;
+    } catch (const std::exception &e) {
+      result.error = Error{ErrorCode::Io, e.what(), {}, true};
+    }
+    return result;
+  };
+  const auto submitted = scheduler_.submit(std::move(request));
+  exportError_.clear();
+  if (submitted.task) {
+    exportTask_ = *submitted.task;
+    exporting_ = true;
+    timer_.start();
+  } else {
+    exportError_ = text(submitted.error->message);
+  }
+  emit exportChanged();
+}
+
 void ImageSession::cancelExport() {
   if (exportTask_)
     exportTask_->cancel();

@@ -122,6 +122,7 @@ public:
   Q_INVOKABLE void setLoop(bool loop);
   Q_INVOKABLE void exportFrames(const QString &directory, const QString &prefix,
                                 const QString &conflict);
+  Q_INVOKABLE void exportCrop(const QString &destination, QRect rectangle);
   Q_INVOKABLE void cancelExport();
 signals:
   void changed();

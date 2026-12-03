@@ -13,6 +13,7 @@ class ImageView : public QQuickRhiItem {
   Q_PROPERTY(QPointF pan READ pan WRITE setPan NOTIFY viewChanged)
   Q_PROPERTY(bool fitMode READ fitMode NOTIFY viewChanged)
   Q_PROPERTY(double pixelScale READ pixelScale NOTIFY viewChanged)
+  Q_PROPERTY(QRectF sourceRect READ imageRect NOTIFY viewChanged)
   Q_PROPERTY(QString renderError READ renderError NOTIFY renderErrorChanged)
 public:
   explicit ImageView(QQuickItem *parent = nullptr);
