@@ -2105,12 +2105,18 @@ private slots:
     QVERIFY(existing.open(QIODevice::ReadOnly));
     QCOMPARE(existing.readAll(), QByteArray("keep"));
   }
+  void preciseClipExportWithAudioAndSubtitles_data() {
+    QTest::addColumn<bool>("compact");
+    QTest::newRow("lossless-mkv") << false;
+    QTest::newRow("compact-mp4") << true;
+  }
   void preciseClipExportWithAudioAndSubtitles() {
+    QFETCH(bool, compact);
     const auto sample = qEnvironmentVariable("FORMAVIEW_PRECISE_TEST_VIDEO");
     const auto source = sample.isEmpty() ? QFINDTESTDATA("fixtures/precise-boundaries.mkv") : sample;
     const double first = sample.isEmpty() ? .83 : qEnvironmentVariable("FORMAVIEW_PRECISE_TEST_A").toDouble();
     const double last = sample.isEmpty() ? 1.77 : qEnvironmentVariable("FORMAVIEW_PRECISE_TEST_B").toDouble();
-    const auto output = root_ + "/precise-test.mkv";
+    const auto output = root_ + (compact ? "/precise-test.mp4" : "/precise-test.mkv");
     desktop_->openPath(source);
     auto restore = qScopeGuard([&] { desktop_->clearAsset(); });
     QTRY_VERIFY(item("videoSession"));
@@ -2119,7 +2125,7 @@ private slots:
     if (!session->clipExportAvailable()) QSKIP("Requires FFmpeg");
     QTRY_VERIFY(session->tracks().size() >= 3);
     session->setOption("pause", "yes");
-    auto *action = window_->findChild<QObject *>("videoExportPreciseClipAction");
+    auto *action = window_->findChild<QObject *>(compact ? "videoExportCompactClipAction" : "videoExportPreciseClipAction");
     auto *picker = window_->findChild<QObject *>("videoExportClipDialog");
     QVERIFY(action && picker && !action->property("enabled").toBool());
     session->loop(first, last);
@@ -2127,9 +2133,10 @@ private slots:
     QVERIFY(QMetaObject::invokeMethod(action, "triggered"));
     QTRY_VERIFY(picker->property("visible").toBool());
     QVERIFY(picker->property("precise").toBool());
+    QVERIFY(picker->property("nameFilters").toStringList().join(' ').contains(compact ? "*.mp4" : "*.mkv"));
     QCOMPARE(picker->property("first").toDouble(), first);
     QCOMPARE(picker->property("last").toDouble(), last);
-    QVERIFY(picker->property("selectedFile").toUrl().toLocalFile().endsWith("-AB-precise.mkv"));
+    QVERIFY(picker->property("selectedFile").toUrl().toLocalFile().endsWith(compact ? "-AB-precise.mp4" : "-AB-precise.mkv"));
     QSignalSpy done(session, &VideoSession::clipExportFinished);
 #ifdef Q_OS_WIN
     QTRY_VERIFY_WITH_TIMEOUT(nativeDialog(), 10000);
@@ -2148,7 +2155,7 @@ private slots:
       return edit;
     };
     QTRY_VERIFY_WITH_TIMEOUT(fileNameEdit(), 10000);
-    const auto nativePath = QDir::toNativeSeparators(output).toStdWString();
+    const auto nativePath = QDir::toNativeSeparators(compact ? output.chopped(4) : output).toStdWString();
     QVERIFY(SetWindowTextW(fileNameEdit(), nativePath.c_str()));
     QVERIFY(PostMessageW(dialog, WM_COMMAND, IDOK, 0));
 #else
@@ -2172,11 +2179,35 @@ private slots:
         const auto frames = decoded(source, {"-map", "0:v:0", "-vf", "trim=start=0.8:end=1.8",
                                               "-fps_mode", "passthrough", "-f", "rawvideo"});
         QVERIFY(!frames.isEmpty());
-        QCOMPARE(decoded(output, {"-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo"}), frames);
+        const auto pictures = decoded(output, {"-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo"});
+        if (compact) {
+          QCOMPARE(pictures.size(), frames.size());
+          // Compare each decoded picture to its own original, including the two boundary frames.
+          const int frameBytes = frames.size() / 10;
+          for (int pos = 0; pos < frames.size(); pos += frameBytes) {
+            qint64 error = 0;
+            for (int i = pos; i < pos + frameBytes; ++i)
+              error += std::abs(int(uchar(pictures[i])) - int(uchar(frames[i])));
+            QVERIFY(error < 5LL * frameBytes);
+          }
+        } else QCOMPARE(pictures, frames);
         const auto samples = decoded(source, {"-map", "0:a:0", "-af", "atrim=start_sample=38400:end_sample=86400",
                                                "-f", "f32le"});
         QCOMPARE(samples.size(), 48000 * 4);
-        QCOMPARE(decoded(output, {"-map", "0:a:0", "-f", "f32le"}), samples);
+        const auto sound = decoded(output, {"-map", "0:a:0", "-f", "f32le"});
+        if (compact) {
+          // AAC decoders can expose padding in the last access unit.
+          QVERIFY(sound.size() >= samples.size() && sound.size() < samples.size() + 1024 * 4);
+          double signal = 0, noise = 0;
+          for (int i = 0; i < samples.size(); i += sizeof(float)) {
+            float reference, encoded;
+            std::memcpy(&reference, samples.constData() + i, sizeof(float));
+            std::memcpy(&encoded, sound.constData() + i, sizeof(float));
+            signal += double(reference) * reference;
+            noise += (encoded - reference) * (encoded - reference);
+          }
+          QVERIFY(signal > 20 * noise);
+        } else QCOMPARE(sound, samples);
         const auto cues = decoded(output, {"-map", "0:s:0", "-f", "srt"});
         QVERIFY(cues.contains("00:00:00,000 --> 00:00:00,450"));
         QVERIFY(cues.contains("00:00:00,700 --> 00:00:01,000"));

@@ -408,9 +408,10 @@ bool VideoSession::clipExportAvailable() const {
 #endif
 }
 
-QUrl VideoSession::suggestedClipFile(bool precise) const {
+QUrl VideoSession::suggestedClipFile(bool precise, bool compact) const {
   const QFileInfo file(source_);
-  if (precise) return QUrl::fromLocalFile(file.dir().filePath(file.completeBaseName() + "-AB-precise.mkv"));
+  if (precise) return QUrl::fromLocalFile(file.dir().filePath(file.completeBaseName() +
+      (compact ? "-AB-precise.mp4" : "-AB-precise.mkv")));
   const QString suffix = file.suffix().toLower();
   return QUrl::fromLocalFile(file.dir().filePath(file.completeBaseName() + "-AB." +
       ((suffix == "mp4" || suffix == "mov" || suffix == "m4v") ? "mp4" : "mkv")));

@@ -51,8 +51,6 @@ VideoClipResult writeVideoClip(const QString &source, const QString &path, doubl
   if (suffix != "mp4" && suffix != "mkv")
     return {QStringLiteral("请选择 MP4 或 MKV 输出文件")};
 
-  if (precise && suffix != "mkv") return {QStringLiteral("精确裁剪请选择 MKV 文件")};
-
   AVFormatContext *input = nullptr;
   int rc = avformat_open_input(&input, inputFile.absoluteFilePath().toUtf8().constData(), nullptr, nullptr);
   if (rc < 0) return {ffError(QStringLiteral("打开源视频失败"), rc)};

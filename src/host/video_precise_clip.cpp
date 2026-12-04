@@ -1,4 +1,5 @@
 #include "video_precise_clip.hpp"
+#include <QScopeGuard>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -7,6 +8,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 }
@@ -122,9 +124,9 @@ void copyDisplayData(AVCodecParameters *dst, AVPacketSideDataType type,
   std::memcpy(sd->data, bytes, size);
 }
 
-Codec videoEncoder(AVStream *src, AVStream *dst, AVFrame *f, AVRational rate) {
-  const auto *enc = avcodec_find_encoder(AV_CODEC_ID_FFV1);
-  if (!enc) throw QStringLiteral("当前视频组件缺少 FFV1 编码器");
+Codec videoEncoder(AVStream *src, AVStream *dst, AVFrame *f, AVRational rate, bool mp4) {
+  const auto *enc = mp4 ? avcodec_find_encoder_by_name("libaom-av1") : avcodec_find_encoder(AV_CODEC_ID_FFV1);
+  if (!enc) throw QStringLiteral("当前视频组件缺少所选格式的视频编码器");
   Codec c(allocated(avcodec_alloc_context3(enc)));
   c->width = f->width;
   c->height = f->height;
@@ -139,7 +141,14 @@ Codec videoEncoder(AVStream *src, AVStream *dst, AVFrame *f, AVRational rate) {
   c->framerate = rate;
   c->thread_count = 4;
   c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER | AV_CODEC_FLAG_FRAME_DURATION;
-  check(avcodec_open2(c.get(), enc, nullptr), "无法以源像素格式打开 FFV1 编码器");
+  if (mp4) {
+    c->bit_rate = 0;
+    check(av_opt_set_int(c->priv_data, "crf", 30, 0), "设置 AV1 质量失败");
+    check(av_opt_set_int(c->priv_data, "cpu-used", 8, 0), "设置 AV1 编码速度失败");
+    check(av_opt_set_int(c->priv_data, "lag-in-frames", 0, 0), "设置 AV1 编码延迟失败");
+    check(av_opt_set_int(c->priv_data, "row-mt", 1, 0), "设置 AV1 并行编码失败");
+  }
+  check(avcodec_open2(c.get(), enc, nullptr), "无法以源像素格式打开视频编码器");
   check(avcodec_parameters_from_context(dst->codecpar, c.get()), "复制视频编码参数失败");
   dst->avg_frame_rate = rate;
   dst->time_base = us;
@@ -171,6 +180,47 @@ void encodeFrame(AVCodecContext *codec, AVFrame *frame, AVFormatContext *output,
   if (rc != AVERROR_EOF && rc != AVERROR(EAGAIN)) check(rc, "编码片段失败");
 }
 
+// Decode text through FFmpeg so ASS styling, Unicode and line breaks use the
+// same conversion as an MP4 timed-text transcode. Cue timing comes from the
+// shared clip clock, independently of the text packet format.
+struct TimedText {
+  Codec reader, writer;
+
+  TimedText(AVStream *src, AVStream *dst) : reader(decoder(src)) {
+    const auto *enc = avcodec_find_encoder(AV_CODEC_ID_MOV_TEXT);
+    if (!enc) throw QStringLiteral("缺少 MP4 文本字幕编码器");
+    writer.reset(allocated(avcodec_alloc_context3(enc)));
+    if (reader->subtitle_header_size > 0) {
+      writer->subtitle_header = static_cast<uint8_t *>(allocated(av_mallocz(
+          size_t(reader->subtitle_header_size) + AV_INPUT_BUFFER_PADDING_SIZE)));
+      writer->subtitle_header_size = reader->subtitle_header_size;
+      std::memcpy(writer->subtitle_header, reader->subtitle_header, reader->subtitle_header_size);
+    }
+    writer->time_base = us;
+    writer->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    check(avcodec_open2(writer.get(), enc, nullptr), "打开 MP4 字幕编码器失败");
+    check(avcodec_parameters_from_context(dst->codecpar, writer.get()), "复制字幕参数失败");
+    dst->time_base = us;
+  }
+
+  bool convert(AVPacket *pkt) {
+    AVSubtitle sub{};
+    const auto cleanup = qScopeGuard([&] { avsubtitle_free(&sub); });
+    int got = 0;
+    check(avcodec_decode_subtitle2(reader.get(), &sub, &got, pkt), "解码字幕失败");
+    if (!got || !sub.num_rects) return false;
+    // The tx3g text field has a 16-bit length; leave room for styling boxes.
+    std::vector<uint8_t> bytes(128 * 1024);
+    const int size = avcodec_encode_subtitle(writer.get(), bytes.data(), int(bytes.size()), &sub);
+    check(size, "编码 MP4 字幕失败");
+    if (!size) return false;
+    av_packet_unref(pkt);
+    check(av_new_packet(pkt, size), "分配 MP4 字幕包失败");
+    std::memcpy(pkt->data, bytes.data(), size);
+    return true;
+  }
+};
+
 struct AudioTrack {
   Codec codec, encoder;
   Frame block{allocated(av_frame_alloc())};
@@ -182,17 +232,18 @@ struct AudioTrack {
   int64_t nextSample = AV_NOPTS_VALUE;
   bool finished = false;
 
-  AudioTrack(AVStream *src, AVFormatContext *out) : codec(decoder(src)), dst(newTrack(out, src)) {
-    const auto *wavpack = avcodec_find_encoder(AV_CODEC_ID_WAVPACK);
-    if (!wavpack) throw QStringLiteral("当前视频组件缺少 WavPack 音频编码器");
-    encoder.reset(allocated(avcodec_alloc_context3(wavpack)));
+  AudioTrack(AVStream *src, AVFormatContext *out, bool mp4) : codec(decoder(src)), dst(newTrack(out, src)) {
+    const auto *enc = avcodec_find_encoder(mp4 ? AV_CODEC_ID_AAC : AV_CODEC_ID_WAVPACK);
+    if (!enc) throw QStringLiteral("当前视频组件缺少所选格式的音频编码器");
+    encoder.reset(allocated(avcodec_alloc_context3(enc)));
+    if (mp4) encoder->bit_rate = 64000LL * codec->ch_layout.nb_channels;
     encoder->sample_fmt = AV_SAMPLE_FMT_FLTP;
     encoder->sample_rate = codec->sample_rate;
     if (codec->sample_rate <= 0 || codec->ch_layout.nb_channels <= 0) throw QStringLiteral("源音轨缺少采样参数");
     check(av_channel_layout_copy(&encoder->ch_layout, &codec->ch_layout), "复制声道布局失败");
     encoder->time_base = AVRational{1, codec->sample_rate};
     encoder->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    check(avcodec_open2(encoder.get(), wavpack, nullptr), "打开音轨编码器失败");
+    check(avcodec_open2(encoder.get(), enc, nullptr), "打开音轨编码器失败");
     check(avcodec_parameters_from_context(dst->codecpar, encoder.get()), "复制音频编码参数失败");
     dst->time_base = encoder->time_base;
     block->format = encoder->sample_fmt;
@@ -297,18 +348,27 @@ VideoClipResult encodePreciseClip(AVFormatContext *input, AVFormatContext *outpu
     auto *srcVideo = input->streams[video];
     const auto rate = av_guess_frame_rate(input, srcVideo, a.picture.get());
     auto *dstVideo = newTrack(output, srcVideo);
-    auto encoder = videoEncoder(srcVideo, dstVideo, a.picture.get(), rate);
+    const bool mp4 = std::strcmp(output->oformat->name, "mp4") == 0;
+    auto encoder = videoEncoder(srcVideo, dstVideo, a.picture.get(), rate, mp4);
     auto reader = decoder(srcVideo);
     std::vector<std::unique_ptr<AudioTrack>> audio(input->nb_streams);
     std::vector<AVStream *> subtitles(input->nb_streams);
+    std::vector<std::unique_ptr<TimedText>> timedText(input->nb_streams);
     int activeAudio = 0;
     for (unsigned i = 0; i < input->nb_streams; ++i) {
       auto *s = input->streams[i];
       const auto type = s->codecpar->codec_type;
       if (type == AVMEDIA_TYPE_AUDIO) {
-        audio[i] = std::make_unique<AudioTrack>(s, output);
+        audio[i] = std::make_unique<AudioTrack>(s, output, mp4);
         ++activeAudio;
-      } else if (type == AVMEDIA_TYPE_SUBTITLE || type == AVMEDIA_TYPE_ATTACHMENT) {
+      } else if (mp4 && type == AVMEDIA_TYPE_SUBTITLE) {
+        const auto *desc = avcodec_descriptor_get(s->codecpar->codec_id);
+        if (!desc || !(desc->props & AV_CODEC_PROP_TEXT_SUB))
+          throw QStringLiteral("MP4 无法保留此图形字幕，请选择 MKV");
+        auto *d = newTrack(output, s);
+        timedText[i] = std::make_unique<TimedText>(s, d);
+        subtitles[i] = d;
+      } else if (!mp4 && (type == AVMEDIA_TYPE_SUBTITLE || type == AVMEDIA_TYPE_ATTACHMENT)) {
         auto *d = newTrack(output, s);
         check(avcodec_parameters_copy(d->codecpar, s->codecpar), "复制字幕或附件失败");
         d->codecpar->codec_tag = 0;
@@ -316,7 +376,11 @@ VideoClipResult encodePreciseClip(AVFormatContext *input, AVFormatContext *outpu
         if (type == AVMEDIA_TYPE_SUBTITLE) subtitles[i] = d;
       }
     }
-    check(avformat_write_header(output, nullptr), "源轨道无法写入精确裁剪 MKV");
+    if (mp4) {
+      // MP4 edit-list lengths (including AAC priming) use the movie clock.
+      check(av_opt_set_int(output->priv_data, "movie_timescale", AV_TIME_BASE, 0), "设置 MP4 时间精度失败");
+    }
+    check(avformat_write_header(output, nullptr), "源轨道无法写入所选容器");
     Packet encoded(allocated(av_packet_alloc())), pkt(allocated(av_packet_alloc()));
     Frame frame(allocated(av_frame_alloc()));
     int64_t written = AV_NOPTS_VALUE;
@@ -366,6 +430,10 @@ VideoClipResult encodePreciseClip(AVFormatContext *input, AVFormatContext *outpu
           const auto until = std::min(end, av_rescale_q(t + pkt->duration, base, us));
           const auto clipped = std::max(start, from);
           if (until > clipped) {
+            if (timedText[i] && !timedText[i]->convert(pkt.get())) {
+              av_packet_unref(pkt.get());
+              continue;
+            }
             pkt->pts = pkt->dts = clipped - start;
             pkt->duration = until - clipped;
             writePacket(output, dst, pkt.get(), us);

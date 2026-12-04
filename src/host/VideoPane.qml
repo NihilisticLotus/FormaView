@@ -1037,13 +1037,19 @@ FocusScope {
                 objectName: "videoExportClipAction"
                 text: video.clipExporting ? qsTr("正在导出片段…") : qsTr("无损导出 A–B 片段…")
                 enabled: video.clipExportAvailable && !video.clipExporting && root.a >= 0 && root.b > root.a
-                onTriggered: clipDialog.choose(false)
+                onTriggered: clipDialog.choose(false, false)
             }
             PlaybackMenuItem {
                 objectName: "videoExportPreciseClipAction"
-                text: qsTr("精确裁剪 A–B 片段…")
+                text: qsTr("精确裁剪 · 无损 MKV…")
                 enabled: video.clipExportAvailable && !video.clipExporting && root.a >= 0 && root.b > root.a
-                onTriggered: clipDialog.choose(true)
+                onTriggered: clipDialog.choose(true, false)
+            }
+            PlaybackMenuItem {
+                objectName: "videoExportCompactClipAction"
+                text: qsTr("精确裁剪 · 紧凑 MP4…")
+                enabled: video.clipExportAvailable && !video.clipExporting && root.a >= 0 && root.b > root.a
+                onTriggered: clipDialog.choose(true, true)
             }
             PlaybackMenuItem {
                 text: qsTr("清除片段循环") + KeyBindings.hint("clearAB")
@@ -1251,19 +1257,21 @@ FocusScope {
             property real first
             property real last
             property bool precise: false
-            function choose(exact: bool): void {
+            property bool compact: false
+            function choose(exact: bool, smallMp4: bool): void {
+                compact = smallMp4
                 precise = exact
                 sourceAtOpen = video.source
                 first = root.a
                 last = root.b
-                selectedFile = video.suggestedClipFile(exact)
+                selectedFile = video.suggestedClipFile(exact, compact)
                 present()
             }
-            title: precise ? qsTr("精确裁剪（包含 A、B 两帧，导出 MKV）") : qsTr("无损导出 A–B（MP4 隐藏起点前画面，MKV 从前一关键帧开始）")
+            title: precise ? qsTr("精确裁剪（包含 A、B 两帧）") : qsTr("无损导出 A–B（MP4 隐藏起点前画面，MKV 从前一关键帧开始）")
             fileMode: FileDialog.SaveFile
-            nameFilters: precise ? ["Matroska (*.mkv)"] : /\.(mp4|mov|m4v)$/i.test(video.source)
+            nameFilters: precise ? (compact ? ["MP4 (*.mp4)"] : ["Matroska (*.mkv)"]) : /\.(mp4|mov|m4v)$/i.test(video.source)
                          ? ["MP4 (*.mp4)", "Matroska (*.mkv)"] : ["Matroska (*.mkv)", "MP4 (*.mp4)"]
-            defaultSuffix: selectedNameFilter.extensions[0] || "mkv"
+            defaultSuffix: precise ? (compact ? "mp4" : "mkv") : (selectedNameFilter.extensions[0] || "mkv")
             onAccepted: {
                 if (sourceAtOpen !== video.source) { root.showNotice(qsTr("视频已切换，请重新选择片段")); return }
                 video.exportClip(selectedFile, first, last, precise)
