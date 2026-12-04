@@ -1,4 +1,5 @@
 #include "video_clip.hpp"
+#include "video_precise_clip.hpp"
 #include <QFileInfo>
 #include <QSaveFile>
 #include <QScopeGuard>
@@ -37,7 +38,7 @@ int64_t seekBytes(void *opaque, int64_t offset, int whence) {
 }
 }
 
-VideoClipResult writeVideoClip(const QString &source, const QString &path, double first, double last) {
+VideoClipResult writeVideoClip(const QString &source, const QString &path, double first, double last, bool precise) {
   const QFileInfo inputFile(source), outputFile(path);
   if (!inputFile.isFile() || !std::isfinite(first) || !std::isfinite(last) ||
       first < 0 || last <= first || last > INT64_MAX / (2.0 * AV_TIME_BASE))
@@ -49,6 +50,8 @@ VideoClipResult writeVideoClip(const QString &source, const QString &path, doubl
   const auto suffix = outputFile.suffix().toLower();
   if (suffix != "mp4" && suffix != "mkv")
     return {QStringLiteral("请选择 MP4 或 MKV 输出文件")};
+
+  if (precise && suffix != "mkv") return {QStringLiteral("精确裁剪请选择 MKV 文件")};
 
   AVFormatContext *input = nullptr;
   int rc = avformat_open_input(&input, inputFile.absoluteFilePath().toUtf8().constData(), nullptr, nullptr);
@@ -64,7 +67,7 @@ VideoClipResult writeVideoClip(const QString &source, const QString &path, doubl
   const auto a = origin + std::llround(first * AV_TIME_BASE);
   const auto b = origin + std::llround(last * AV_TIME_BASE);
   const auto videoBase = input->streams[video]->time_base;
-  if (first > 0) {
+  if (!precise && first > 0) {
     const auto target = av_rescale_q_rnd(a, us, videoBase, AV_ROUND_DOWN);
     rc = av_seek_frame(input, video, target, AVSEEK_FLAG_BACKWARD);
     if (rc < 0) return {ffError(QStringLiteral("定位起始关键帧失败"), rc)};
@@ -74,6 +77,31 @@ VideoClipResult writeVideoClip(const QString &source, const QString &path, doubl
   rc = avformat_alloc_output_context2(&output, nullptr, suffix == "mp4" ? "mp4" : "matroska", nullptr);
   if (rc < 0 || !output) return {QStringLiteral("无法创建输出容器")};
   const auto closeOutput = qScopeGuard([&] { avformat_free_context(output); });
+  QSaveFile file(path);
+  file.setDirectWriteFallback(false);
+  if (!file.open(QIODevice::WriteOnly)) return {file.errorString()};
+  constexpr int bufferSize = 65536;
+  auto *buffer = static_cast<unsigned char *>(av_malloc(bufferSize));
+  if (!buffer) return {QStringLiteral("输出缓冲区内存不足")};
+  output->pb = avio_alloc_context(buffer, bufferSize, 1, &file, nullptr, writeBytes, seekBytes);
+  if (!output->pb) {
+    av_free(buffer);
+    return {QStringLiteral("创建输出缓冲区失败")};
+  }
+  output->flags |= AVFMT_FLAG_CUSTOM_IO;
+  const auto closeIo = qScopeGuard([&] {
+    av_freep(&output->pb->buffer);
+    avio_context_free(&output->pb);
+  });
+  if (precise) {
+    auto result = encodePreciseClip(input, output, video, origin, a, b);
+    if (!result.error.isEmpty()) return result;
+    avio_flush(output->pb);
+    if (output->pb->error < 0) return {ffError(QStringLiteral("写入片段失败"), output->pb->error)};
+    if (!file.commit()) return {file.errorString()};
+    return result;
+  }
+
   std::vector<int> mapping(input->nb_streams, -1);
   for (unsigned i = 0; i < input->nb_streams; ++i) {
     auto *src = input->streams[i];
@@ -93,22 +121,6 @@ VideoClipResult writeVideoClip(const QString &source, const QString &path, doubl
     mapping[i] = dst->index;
   }
   av_dict_copy(&output->metadata, input->metadata, 0);
-  QSaveFile file(path);
-  file.setDirectWriteFallback(false);
-  if (!file.open(QIODevice::WriteOnly)) return {file.errorString()};
-  constexpr int bufferSize = 65536;
-  auto *buffer = static_cast<unsigned char *>(av_malloc(bufferSize));
-  if (!buffer) return {QStringLiteral("输出缓冲区内存不足")};
-  output->pb = avio_alloc_context(buffer, bufferSize, 1, &file, nullptr, writeBytes, seekBytes);
-  if (!output->pb) {
-    av_free(buffer);
-    return {QStringLiteral("创建输出缓冲区失败")};
-  }
-  output->flags |= AVFMT_FLAG_CUSTOM_IO;
-  const auto closeIo = qScopeGuard([&] {
-    av_freep(&output->pb->buffer);
-    avio_context_free(&output->pb);
-  });
   const bool editList = suffix == "mp4";
   if (editList) output->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
   AVDictionary *options = nullptr;

@@ -408,14 +408,15 @@ bool VideoSession::clipExportAvailable() const {
 #endif
 }
 
-QUrl VideoSession::suggestedClipFile() const {
+QUrl VideoSession::suggestedClipFile(bool precise) const {
   const QFileInfo file(source_);
+  if (precise) return QUrl::fromLocalFile(file.dir().filePath(file.completeBaseName() + "-AB-precise.mkv"));
   const QString suffix = file.suffix().toLower();
   return QUrl::fromLocalFile(file.dir().filePath(file.completeBaseName() + "-AB." +
       ((suffix == "mp4" || suffix == "mov" || suffix == "m4v") ? "mp4" : "mkv")));
 }
 
-void VideoSession::exportClip(const QUrl &destination, double first, double last) {
+void VideoSession::exportClip(const QUrl &destination, double first, double last, bool precise) {
 #ifdef FORMAVIEW_INDEXED_VIDEO
   if (clipExporting_) return;
   const QString path = destination.toLocalFile();
@@ -429,10 +430,11 @@ void VideoSession::exportClip(const QUrl &destination, double first, double last
   });
   clipExporting_ = true;
   emit clipExportingChanged();
-  watcher->setFuture(QtConcurrent::run(writeVideoClip, source_, path, first, last));
+  watcher->setFuture(QtConcurrent::run(writeVideoClip, source_, path, first, last, precise));
 #else
   Q_UNUSED(first)
   Q_UNUSED(last)
+  Q_UNUSED(precise)
   emit clipExportFinished(destination.toLocalFile(), 0, 0, tr("此构建未包含视频导出组件"));
 #endif
 }

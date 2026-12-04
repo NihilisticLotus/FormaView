@@ -43,8 +43,8 @@ public:
   bool optionPending(const QString &name) const { return pendingPlaybackOptions_.contains(name); }
   bool clipExportAvailable() const;
   bool clipExporting() const { return clipExporting_; }
-  Q_INVOKABLE QUrl suggestedClipFile() const;
-  Q_INVOKABLE void exportClip(const QUrl &destination, double first, double last);
+  Q_INVOKABLE QUrl suggestedClipFile(bool precise = false) const;
+  Q_INVOKABLE void exportClip(const QUrl &destination, double first, double last, bool precise = false);
   void setSource(const QString &path);
   Q_INVOKABLE QByteArray windowPlacement(QQuickWindow *window) const;
   Q_INVOKABLE bool restoreWindowPlacement(QQuickWindow *window,

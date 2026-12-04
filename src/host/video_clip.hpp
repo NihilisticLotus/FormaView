@@ -7,4 +7,4 @@ struct VideoClipResult {
   double end = 0;
 };
 
-VideoClipResult writeVideoClip(const QString &source, const QString &path, double first, double last);
+VideoClipResult writeVideoClip(const QString &source, const QString &path, double first, double last, bool precise);

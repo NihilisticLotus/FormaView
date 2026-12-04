@@ -1037,13 +1037,13 @@ FocusScope {
                 objectName: "videoExportClipAction"
                 text: video.clipExporting ? qsTr("正在导出片段…") : qsTr("无损导出 A–B 片段…")
                 enabled: video.clipExportAvailable && !video.clipExporting && root.a >= 0 && root.b > root.a
-                onTriggered: {
-                    clipDialog.sourceAtOpen = video.source
-                    clipDialog.first = root.a
-                    clipDialog.last = root.b
-                    clipDialog.selectedFile = video.suggestedClipFile()
-                    clipDialog.present()
-                }
+                onTriggered: clipDialog.choose(false)
+            }
+            PlaybackMenuItem {
+                objectName: "videoExportPreciseClipAction"
+                text: qsTr("精确裁剪 A–B 片段…")
+                enabled: video.clipExportAvailable && !video.clipExporting && root.a >= 0 && root.b > root.a
+                onTriggered: clipDialog.choose(true)
             }
             PlaybackMenuItem {
                 text: qsTr("清除片段循环") + KeyBindings.hint("clearAB")
@@ -1250,14 +1250,23 @@ FocusScope {
             property string sourceAtOpen
             property real first
             property real last
-            title: qsTr("无损导出 A–B（MP4 隐藏起点前画面，MKV 从前一关键帧开始）")
+            property bool precise: false
+            function choose(exact: bool): void {
+                precise = exact
+                sourceAtOpen = video.source
+                first = root.a
+                last = root.b
+                selectedFile = video.suggestedClipFile(exact)
+                present()
+            }
+            title: precise ? qsTr("精确裁剪（包含 A、B 两帧，导出 MKV）") : qsTr("无损导出 A–B（MP4 隐藏起点前画面，MKV 从前一关键帧开始）")
             fileMode: FileDialog.SaveFile
-            nameFilters: /\.(mp4|mov|m4v)$/i.test(video.source)
+            nameFilters: precise ? ["Matroska (*.mkv)"] : /\.(mp4|mov|m4v)$/i.test(video.source)
                          ? ["MP4 (*.mp4)", "Matroska (*.mkv)"] : ["Matroska (*.mkv)", "MP4 (*.mp4)"]
             defaultSuffix: selectedNameFilter.extensions[0] || "mkv"
             onAccepted: {
                 if (sourceAtOpen !== video.source) { root.showNotice(qsTr("视频已切换，请重新选择片段")); return }
-                video.exportClip(selectedFile, first, last)
+                video.exportClip(selectedFile, first, last, precise)
             }
         }
         FrostFileDialog {

@@ -2105,6 +2105,89 @@ private slots:
     QVERIFY(existing.open(QIODevice::ReadOnly));
     QCOMPARE(existing.readAll(), QByteArray("keep"));
   }
+  void preciseClipExportWithAudioAndSubtitles() {
+    const auto sample = qEnvironmentVariable("FORMAVIEW_PRECISE_TEST_VIDEO");
+    const auto source = sample.isEmpty() ? QFINDTESTDATA("fixtures/precise-boundaries.mkv") : sample;
+    const double first = sample.isEmpty() ? .83 : qEnvironmentVariable("FORMAVIEW_PRECISE_TEST_A").toDouble();
+    const double last = sample.isEmpty() ? 1.77 : qEnvironmentVariable("FORMAVIEW_PRECISE_TEST_B").toDouble();
+    const auto output = root_ + "/precise-test.mkv";
+    desktop_->openPath(source);
+    auto restore = qScopeGuard([&] { desktop_->clearAsset(); });
+    QTRY_VERIFY(item("videoSession"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    QVERIFY(session);
+    if (!session->clipExportAvailable()) QSKIP("Requires FFmpeg");
+    QTRY_VERIFY(session->tracks().size() >= 3);
+    session->setOption("pause", "yes");
+    auto *action = window_->findChild<QObject *>("videoExportPreciseClipAction");
+    auto *picker = window_->findChild<QObject *>("videoExportClipDialog");
+    QVERIFY(action && picker && !action->property("enabled").toBool());
+    session->loop(first, last);
+    QTRY_VERIFY(action->property("enabled").toBool());
+    QVERIFY(QMetaObject::invokeMethod(action, "triggered"));
+    QTRY_VERIFY(picker->property("visible").toBool());
+    QVERIFY(picker->property("precise").toBool());
+    QCOMPARE(picker->property("first").toDouble(), first);
+    QCOMPARE(picker->property("last").toDouble(), last);
+    QVERIFY(picker->property("selectedFile").toUrl().toLocalFile().endsWith("-AB-precise.mkv"));
+    QSignalSpy done(session, &VideoSession::clipExportFinished);
+#ifdef Q_OS_WIN
+    QTRY_VERIFY_WITH_TIMEOUT(nativeDialog(), 10000);
+    const HWND dialog = nativeDialog();
+    const auto fileNameEdit = [&] {
+      HWND edit = nullptr;
+      EnumChildWindows(dialog, [](HWND h, LPARAM data) -> BOOL {
+        wchar_t name[32]{};
+        GetClassNameW(h, name, 32);
+        if (IsWindowVisible(h) && _wcsicmp(name, L"Edit") == 0 && GetDlgCtrlID(h) == 1001) {
+          *reinterpret_cast<HWND *>(data) = h;
+          return FALSE;
+        }
+        return TRUE;
+      }, reinterpret_cast<LPARAM>(&edit));
+      return edit;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(fileNameEdit(), 10000);
+    const auto nativePath = QDir::toNativeSeparators(output).toStdWString();
+    QVERIFY(SetWindowTextW(fileNameEdit(), nativePath.c_str()));
+    QVERIFY(PostMessageW(dialog, WM_COMMAND, IDOK, 0));
+#else
+    QVERIFY(picker->setProperty("selectedFile", QUrl::fromLocalFile(output)));
+    QVERIFY(QMetaObject::invokeMethod(picker, "accept"));
+#endif
+    QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 180000);
+    QVERIFY2(done.first()[3].toString().isEmpty(), qPrintable(done.first()[3].toString()));
+    if (sample.isEmpty()) {
+      QCOMPARE(done.first()[1].toDouble(), .8);
+      QCOMPARE(done.first()[2].toDouble(), 1.8);
+      // Independently decode the fixture and the saved MKV when the test host has FFmpeg.
+      const auto ffmpeg = QStandardPaths::findExecutable("ffmpeg");
+      if (!ffmpeg.isEmpty()) {
+        const auto decoded = [&](const QString &file, const QStringList &args) -> QByteArray {
+          QProcess process;
+          process.start(ffmpeg, QStringList{"-nostdin", "-v", "error", "-i", file} + args + QStringList{"-"});
+          if (!process.waitForFinished(15000) || process.exitCode() != 0) return {};
+          return process.readAllStandardOutput();
+        };
+        const auto frames = decoded(source, {"-map", "0:v:0", "-vf", "trim=start=0.8:end=1.8",
+                                              "-fps_mode", "passthrough", "-f", "rawvideo"});
+        QVERIFY(!frames.isEmpty());
+        QCOMPARE(decoded(output, {"-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo"}), frames);
+        const auto samples = decoded(source, {"-map", "0:a:0", "-af", "atrim=start_sample=38400:end_sample=86400",
+                                               "-f", "f32le"});
+        QCOMPARE(samples.size(), 48000 * 4);
+        QCOMPARE(decoded(output, {"-map", "0:a:0", "-f", "f32le"}), samples);
+        const auto cues = decoded(output, {"-map", "0:s:0", "-f", "srt"});
+        QVERIFY(cues.contains("00:00:00,000 --> 00:00:00,450"));
+        QVERIFY(cues.contains("00:00:00,700 --> 00:00:01,000"));
+      }
+    }
+    const int tracks = session->tracks().size();
+    desktop_->openPath(output);
+    QTRY_VERIFY(session->status().value("duration").toDouble() > 0 &&
+                session->status().value("duration").toDouble() < last - first + .3);
+    QTRY_COMPARE(session->tracks().size(), tracks);
+  }
   void videoLoopShortcutSettings() {
     QTemporaryDir media(root_ + "/video-loop-XXXXXX");
     QVERIFY(media.isValid());
