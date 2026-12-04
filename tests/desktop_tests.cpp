@@ -1013,10 +1013,47 @@ private slots:
     QTest::mousePress(window_, Qt::LeftButton, {}, at(35, 28));
     QTest::mouseMove(window_, at(7, 9), 25);
     QTest::mouseRelease(window_, Qt::LeftButton, {}, at(7, 9));
-    const QRect expected(7, 9, 29, 20);
+    QRect expected(7, 9, 29, 20);
     auto *pane = item("imagePane");
     QVERIFY(pane);
     QTRY_COMPARE(pane->property("crop").toRect(), expected);
+    const auto dragPixels = [&](QPointF from, QPointF to) {
+      const auto screen = [view](QPointF p) {
+        return view->mapToScene(view->imageRect().topLeft() + p * view->zoom()).toPoint();
+      };
+      QTest::mousePress(window_, Qt::LeftButton, {}, screen(from));
+      QTest::mouseMove(window_, screen(to), 12);
+      QTest::mouseRelease(window_, Qt::LeftButton, {}, screen(to));
+    };
+    // The drag starts in source coordinates; the opposite edge stays fixed.
+    for (int y = -1; y <= 1; ++y) {
+      for (int x = -1; x <= 1; ++x) {
+        if (!x && !y) continue;
+        const QPointF handle(expected.x() + expected.width() * (x + 1) / 2.,
+                             expected.y() + expected.height() * (y + 1) / 2.);
+        const QPointF delta(x * 3, y * 2);
+        dragPixels(handle, handle + delta);
+        QTRY_COMPARE(pane->property("crop").toRect(),
+                     expected.adjusted(x < 0 ? -3 : 0, y < 0 ? -2 : 0, x > 0 ? 3 : 0, y > 0 ? 2 : 0));
+        dragPixels(handle + delta, handle);
+        QTRY_COMPARE(pane->property("crop").toRect(), expected);
+      }
+    }
+    dragPixels({18, 17}, {23, 20});
+    expected.translate(5, 3);
+    QTRY_COMPARE(pane->property("crop").toRect(), expected);
+    dragPixels({24, 21}, {0, 0});
+    expected.moveTopLeft({0, 0});
+    QTRY_COMPARE(pane->property("crop").toRect(), expected);
+    dragPixels({0, 0}, {47, 44});
+    QTRY_COMPARE(pane->property("crop").toRect(), QRect(28, 19, 1, 1));
+    dragPixels({40.5, 28.5}, {50.5, 40.5});
+    expected = QRect(40, 28, 11, 13);
+    QTRY_COMPARE(pane->property("crop").toRect(), expected);
+    dragPixels({51, 41}, {54, 43});
+    expected.setSize({14, 15});
+    QTRY_COMPARE(pane->property("crop").toRect(), expected);
+    QCOMPARE(item("cropField2")->property("value").toInt(), expected.width());
     auto *picker = window_->findChild<QObject *>("imageCropPicker");
     QVERIFY(picker);
     QVERIFY(picker->setProperty("selectedFile", QUrl::fromLocalFile(destination)));

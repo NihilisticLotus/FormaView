@@ -12,6 +12,7 @@ ColumnLayout {
     readonly property var mapping: session.info.mapping || ["", "", "", ""]
     readonly property bool fixedSample: session.samplePinned
     readonly property string primaryPath: controller.asset.path || ""
+    property bool cropAdjustable: false
     property bool cropping: false
     property bool cropSubmitted: false
     property rect crop: Qt.rect(0, 0, 0, 0)
@@ -25,10 +26,12 @@ ColumnLayout {
         view.fit()
         crop = Qt.rect(0, 0, sourceWidth, sourceHeight)
         cropSubmitted = false
+        cropAdjustable = false
         cropping = true
         view.forceActiveFocus()
     }
     function changeCrop(field: int, value: int): void {
+        cropAdjustable = true
         const x = field === 0 ? value : crop.x
         const y = field === 1 ? value : crop.y
         crop = Qt.rect(x, y, Math.min(field === 2 ? value : crop.width, sourceWidth - x),
@@ -194,41 +197,13 @@ ColumnLayout {
             }
             onWheel: wheel => { view.zoomAt(Math.pow(1.0015, wheel.angleDelta.y), wheel.x, wheel.y); wheel.accepted = true }
         }
-        Item {
-            id: cropLayer
+        ImageCropOverlay {
             objectName: "imageCropLayer"; anchors.fill: parent; visible: root.cropping
-            readonly property rect bounds: view.sourceRect
-            Rectangle {
-                x: cropLayer.bounds.x + root.crop.x * view.zoom
-                y: cropLayer.bounds.y + root.crop.y * view.zoom
-                width: root.crop.width * view.zoom
-                height: root.crop.height * view.zoom
-                color: "transparent"; border.width: 2; border.color: Theme.accent
-                Rectangle { anchors.fill: parent; anchors.margins: 2; color: "transparent"; border.color: "#aa171717" }
-            }
-            MouseArea {
-                anchors.fill: parent; cursorShape: Qt.CrossCursor
-                property point first
-                function sourcePoint(x: real, y: real): point {
-                    return Qt.point(Math.max(0, Math.min(root.sourceWidth - 1, Math.floor((x - cropLayer.bounds.x) / view.zoom))),
-                                    Math.max(0, Math.min(root.sourceHeight - 1, Math.floor((y - cropLayer.bounds.y) / view.zoom))))
-                }
-                function selectTo(p: point): void {
-                    root.crop = Qt.rect(Math.min(first.x,p.x), Math.min(first.y,p.y),
-                                        Math.abs(first.x-p.x)+1, Math.abs(first.y-p.y)+1)
-                }
-                onPressed: mouse => {
-                    const b = cropLayer.bounds
-                    if (mouse.x < b.x || mouse.x >= b.x+b.width || mouse.y < b.y || mouse.y >= b.y+b.height) {
-                        mouse.accepted = false
-                        return
-                    }
-                    view.forceActiveFocus()
-                    first = sourcePoint(mouse.x, mouse.y)
-                    selectTo(first)
-                }
-                onPositionChanged: mouse => { if (pressed) selectTo(sourcePoint(mouse.x, mouse.y)) }
-            }
+            imageBounds: view.sourceRect
+            imageSize: Qt.size(root.sourceWidth, root.sourceHeight)
+            selection: root.crop; adjustable: root.cropAdjustable
+            onEditingStarted: view.forceActiveFocus()
+            onEdited: selection => { root.crop = selection; root.cropAdjustable = true }
         }
         Rectangle {
             objectName: "imageLoadingNotice"
