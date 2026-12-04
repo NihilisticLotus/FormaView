@@ -19,6 +19,8 @@ class VideoSession : public QQuickItem {
   Q_PROPERTY(QVariantMap status READ status NOTIFY statusChanged)
   Q_PROPERTY(QVariantList tracks READ tracks NOTIFY tracksChanged)
   Q_PROPERTY(QVariantMap playbackInfo READ playbackInfo NOTIFY playbackInfoChanged)
+  Q_PROPERTY(bool clipExportAvailable READ clipExportAvailable CONSTANT)
+  Q_PROPERTY(bool clipExporting READ clipExporting NOTIFY clipExportingChanged)
   Q_PROPERTY(QString error READ error NOTIFY errorChanged)
   Q_PROPERTY(bool playbackKeysEnabled MEMBER playbackKeysEnabled_)
   Q_PROPERTY(QVariantMap playbackBindings MEMBER playbackBindings_)
@@ -39,6 +41,10 @@ public:
   quint64 navigationRevision() const { return navigationRevision_; }
   double indexedStepTarget() const { return requestedStep_; }
   bool optionPending(const QString &name) const { return pendingPlaybackOptions_.contains(name); }
+  bool clipExportAvailable() const;
+  bool clipExporting() const { return clipExporting_; }
+  Q_INVOKABLE QUrl suggestedClipFile() const;
+  Q_INVOKABLE void exportClip(const QUrl &destination, double first, double last);
   void setSource(const QString &path);
   Q_INVOKABLE QByteArray windowPlacement(QQuickWindow *window) const;
   Q_INVOKABLE bool restoreWindowPlacement(QQuickWindow *window,
@@ -64,6 +70,8 @@ signals:
   void tracksChanged();
   void playbackInfoChanged();
   void errorChanged();
+  void clipExportingChanged();
+  void clipExportFinished(const QString &path, double start, double end, const QString &error);
   void screenshotSaved(const QString &path);
   void screenshotFailed(const QString &path, const QString &reason);
 
@@ -82,6 +90,7 @@ private:
   bool playbackKeysEnabled_ = false;
   QVariantMap playbackBindings_;
   QPointer<QQuickWindow> shortcutWindow_;
+  bool clipExporting_ = false;
   bool background_ = false;
   bool repeatCurrent_ = false;
   std::unique_ptr<QWindow> backgroundTarget_;

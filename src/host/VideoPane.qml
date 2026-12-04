@@ -348,6 +348,18 @@ FocusScope {
             border.color: controlVolume.visualFocus ? "white" : "transparent"
         }
     }
+    function alignPlayerMenu(popup) {
+        const right = popup.trigger.mapToItem(popup.dock, popup.trigger.width, 0).x
+        popup.x = Math.max(0, Math.min(right - popup.width, popup.dock.width - popup.width))
+    }
+    component PlaybackMenuSurface: Rectangle {
+        radius: 14
+        border.color: "#52ffffff"
+        gradient: Gradient {
+            GradientStop { position: 0; color: "#ef303239" }
+            GradientStop { position: 1; color: "#ed191a20" }
+        }
+    }
     component PlaybackMenu: Menu {
         id: popup
         required property Item trigger
@@ -357,27 +369,16 @@ FocusScope {
         popupType: Popup.Item
         width: Math.min(menuWidth, dock.width)
         height: Math.min(implicitHeight, Math.max(80, dock.y - 16))
-        function alignToTrigger() {
-            const right = trigger.mapToItem(dock, trigger.width, 0).x
-            x = Math.max(0, Math.min(right - width, dock.width - width))
-        }
-        onAboutToShow: alignToTrigger()
+        onAboutToShow: root.alignPlayerMenu(popup)
         Connections {
             target: popup.dock
             function onWidthChanged() {
-                if (popup.visible) Qt.callLater(popup.alignToTrigger)
+                if (popup.visible) Qt.callLater(root.alignPlayerMenu, popup)
             }
         }
         y: -height - 6
         padding: 6
-        background: Rectangle {
-            radius: 14
-            border.color: "#52ffffff"
-            gradient: Gradient {
-                GradientStop { position: 0; color: "#ef303239" }
-                GradientStop { position: 1; color: "#ed191a20" }
-            }
-        }
+        background: PlaybackMenuSurface {}
     }
     component PlaybackMenuItem: MenuItem {
         id: entry
@@ -436,7 +437,7 @@ FocusScope {
     }
     Rectangle {
         id: surface
-        layer.enabled: root.mode !== "normal" && (settings.visible || jump.visible || subDialog.visible || folder.visible)
+        layer.enabled: root.mode !== "normal" && (settings.visible || jump.visible || subDialog.visible || clipDialog.visible || folder.visible)
         layer.effect: FrostEffect {}
         objectName: "videoViewport"
         parent: root.mode==="hdr" ? root.hdrHost.contentItem : root.mode === "normal" ? root : root.host.contentItem
@@ -509,7 +510,7 @@ FocusScope {
             playbackKeysEnabled: surface.visible && surface.enabled && !root.textOrPopupFocused()
                                   && !(surface.Window.window?.frostDepth > 0)
                                   && !more.visible && !rates.visible && !subtitleMenu.visible && !audioMenu.visible && !settings.visible && !playlist.menuOpen
-                                  && !jump.visible && !folder.visible && !subDialog.visible
+                                  && !jump.visible && !folder.visible && !subDialog.visible && !clipDialog.visible
             onSourceChanged: {
                 if (root.mode === "hdr") {
                     root.mode = root.modeBeforeHdr;
@@ -532,6 +533,10 @@ FocusScope {
                 style: Text.Outline
                 styleColor: "black"
                 font.pixelSize: Math.max(16, parent.height / 24)
+            }
+            onClipExportFinished: (path, start, end, error) => {
+                if (error.length) root.showNotice(qsTr("片段导出失败：") + error)
+                else root.showNotice(qsTr("已导出 %1–%2 秒：%3").arg(start.toFixed(3)).arg(end.toFixed(3)).arg(path))
             }
             onScreenshotSaved: path => root.showNotice(qsTr("截图已保存至 ") + path)
         }
@@ -830,15 +835,51 @@ FocusScope {
                             leftPadding: bar.narrowMini ? 7 : 12
                             hint: qsTr("播放速度")
                             onClicked: rates.open()
-                            PlaybackMenu {
+                            Popup {
                                 id: rates
                                 objectName: "videoRateMenu"
-                                dock: bar
-                                trigger: rateButton
-                                menuWidth: 146
-                                PlaybackMenuItem { text: qsTr("加 0.1×"); onTriggered: root.rate(0.1) }
-                                PlaybackMenuItem { text: qsTr("减 0.1×"); onTriggered: root.rate(-0.1) }
-                                PlaybackMenuItem { text: "1.0×"; onTriggered: video.setOption("speed", 1) }
+                                readonly property Item dock: bar
+                                readonly property Item trigger: rateButton
+                                parent: dock
+                                popupType: Popup.Item
+                                focus: true
+                                padding: 6
+                                width: Math.min(146, dock.width)
+                                y: -height - 6
+                                onAboutToShow: root.alignPlayerMenu(rates)
+                                onOpened: faster.forceActiveFocus()
+                                Connections {
+                                    target: bar
+                                    function onWidthChanged() {
+                                        if (rates.visible) root.alignPlayerMenu(rates)
+                                    }
+                                }
+                                background: PlaybackMenuSurface {}
+                                contentItem: Column {
+                                    PlaybackMenuItem {
+                                        id: faster
+                                        width: parent.width
+                                        text: qsTr("加 0.1×")
+                                        highlighted: hovered
+                                        KeyNavigation.down: slower
+                                        onTriggered: root.rate(0.1)
+                                    }
+                                    PlaybackMenuItem {
+                                        id: slower
+                                        width: parent.width
+                                        text: qsTr("减 0.1×")
+                                        highlighted: hovered
+                                        KeyNavigation.down: normalRate
+                                        onTriggered: root.rate(-0.1)
+                                    }
+                                    PlaybackMenuItem {
+                                        id: normalRate
+                                        width: parent.width
+                                        text: "1.0×"
+                                        highlighted: hovered
+                                        onTriggered: { video.setOption("speed", 1); rates.close() }
+                                    }
+                                }
                             }
                         }
                         Tool {
@@ -991,6 +1032,18 @@ FocusScope {
             PlaybackMenuItem {
                 text: qsTr("设 B  ·  ") + (root.b >= 0 ? root.format(root.b) : "—") + KeyBindings.hint("markB")
                 onTriggered: root.markB()
+            }
+            PlaybackMenuItem {
+                objectName: "videoExportClipAction"
+                text: video.clipExporting ? qsTr("正在导出片段…") : qsTr("无损导出 A–B 片段…")
+                enabled: video.clipExportAvailable && !video.clipExporting && root.a >= 0 && root.b > root.a
+                onTriggered: {
+                    clipDialog.sourceAtOpen = video.source
+                    clipDialog.first = root.a
+                    clipDialog.last = root.b
+                    clipDialog.selectedFile = video.suggestedClipFile()
+                    clipDialog.present()
+                }
             }
             PlaybackMenuItem {
                 text: qsTr("清除片段循环") + KeyBindings.hint("clearAB")
@@ -1188,6 +1241,23 @@ FocusScope {
             onAccepted:{video.seek(Number(when.text),false);surface.forceActiveFocus()}
             TextField{id:when;placeholderText:qsTr("秒，例如 398.000");validator:DoubleValidator{bottom:0;locale:"C";notation:DoubleValidator.StandardNotation}
                 onAccepted:if(acceptableInput)jump.accept()
+            }
+        }
+        FrostFileDialog {
+            id: clipDialog
+            objectName: "videoExportClipDialog"
+            parentWindow: surface.Window.window
+            property string sourceAtOpen
+            property real first
+            property real last
+            title: qsTr("无损导出 A–B（MP4 隐藏起点前画面，MKV 从前一关键帧开始）")
+            fileMode: FileDialog.SaveFile
+            nameFilters: /\.(mp4|mov|m4v)$/i.test(video.source)
+                         ? ["MP4 (*.mp4)", "Matroska (*.mkv)"] : ["Matroska (*.mkv)", "MP4 (*.mp4)"]
+            defaultSuffix: selectedNameFilter.extensions[0] || "mkv"
+            onAccepted: {
+                if (sourceAtOpen !== video.source) { root.showNotice(qsTr("视频已切换，请重新选择片段")); return }
+                video.exportClip(selectedFile, first, last)
             }
         }
         FrostFileDialog {

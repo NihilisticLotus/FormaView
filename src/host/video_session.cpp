@@ -7,6 +7,9 @@
 #include <QQmlEngine>
 #include <QScreen>
 #ifdef FORMAVIEW_INDEXED_VIDEO
+#include "video_clip.hpp"
+#include <QFutureWatcher>
+#include <QtConcurrentRun>
 #include "video_frames.hpp"
 #include "video_index.hpp"
 #include "flv_seek_index.hpp"
@@ -397,6 +400,43 @@ void VideoSession::releaseSession() {
   }
   command({"stop"});
 }
+bool VideoSession::clipExportAvailable() const {
+#ifdef FORMAVIEW_INDEXED_VIDEO
+  return true;
+#else
+  return false;
+#endif
+}
+
+QUrl VideoSession::suggestedClipFile() const {
+  const QFileInfo file(source_);
+  const QString suffix = file.suffix().toLower();
+  return QUrl::fromLocalFile(file.dir().filePath(file.completeBaseName() + "-AB." +
+      ((suffix == "mp4" || suffix == "mov" || suffix == "m4v") ? "mp4" : "mkv")));
+}
+
+void VideoSession::exportClip(const QUrl &destination, double first, double last) {
+#ifdef FORMAVIEW_INDEXED_VIDEO
+  if (clipExporting_) return;
+  const QString path = destination.toLocalFile();
+  auto *watcher = new QFutureWatcher<VideoClipResult>(this);
+  connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, path] {
+    const auto result = watcher->result();
+    watcher->deleteLater();
+    clipExporting_ = false;
+    emit clipExportingChanged();
+    emit clipExportFinished(path, result.start, result.end, result.error);
+  });
+  clipExporting_ = true;
+  emit clipExportingChanged();
+  watcher->setFuture(QtConcurrent::run(writeVideoClip, source_, path, first, last));
+#else
+  Q_UNUSED(first)
+  Q_UNUSED(last)
+  emit clipExportFinished(destination.toLocalFile(), 0, 0, tr("此构建未包含视频导出组件"));
+#endif
+}
+
 void VideoSession::setSource(const QString &path) {
   if (path == source_)
     return;

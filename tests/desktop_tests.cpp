@@ -669,6 +669,8 @@ private slots:
       save(QString("video-menu-%1dpi").arg(GetDpiForWindow(hwnd)));
       const auto first = monitor_drag::screenPoint(hwnd, {bounds.center().x(), bounds.top() + 20});
       QVERIFY(monitor_drag::click(hwnd, first));
+      QTRY_VERIFY(menu->property("opened").toBool());
+      QTest::keyClick(window_, Qt::Key_Escape);
       QTRY_VERIFY(!menu->property("visible").toBool());
       QTRY_VERIFY(std::abs(session->status().value("speed").toDouble() - (outbound ? 1.1 : 1.2)) < .001);
       const auto normal = window_->geometry();
@@ -2028,6 +2030,80 @@ private slots:
     QTest::keyClick(window_, Qt::Key_Escape);
     QTRY_VERIFY(session->property("playbackKeysEnabled").toBool());
     QVERIFY(!state("pause"));
+  }
+  void videoRateClicksAndClipExport() {
+    const auto original = window_->size();
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); window_->resize(original); });
+    window_->resize(1400, 800);
+    const auto source = QFINDTESTDATA("fixtures/seek-clock.mp4");
+    desktop_->openPath(source);
+    QTRY_VERIFY(item("videoSession"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    QVERIFY(session);
+    QTRY_COMPARE(session->status().value("duration").toDouble(), 60.);
+    auto *pane = item("videoPlayerPane");
+    QMetaObject::invokeMethod(pane, "revealControls");
+    auto *trigger = item("videoRateButton");
+    QVERIFY(trigger && trigger->isVisible());
+    QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
+                      trigger->mapToScene(trigger->boundingRect().center()).toPoint());
+    auto *popup = window_->findChild<QObject *>("videoRateMenu");
+    QVERIFY(popup);
+    QTRY_VERIFY(popup->property("opened").toBool());
+    auto *column = popup->property("contentItem").value<QQuickItem *>();
+    QVERIFY(column && column->childItems().size() == 3);
+    auto clickRate = [&](int row) {
+      auto *entry = column->childItems().at(row);
+      QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
+                        entry->mapToScene(entry->boundingRect().center()).toPoint());
+    };
+    clickRate(0);
+    clickRate(0);
+    QTRY_COMPARE(session->status().value("speed").toDouble(), 1.2);
+    clickRate(1);
+    QTRY_COMPARE(session->status().value("speed").toDouble(), 1.1);
+    QVERIFY(popup->property("opened").toBool());
+    QTest::keyClick(window_, Qt::Key_Escape);
+    QTRY_VERIFY(!popup->property("visible").toBool());
+    if (!session->clipExportAvailable()) QSKIP("Requires the FFmpeg runtime");
+    auto *action = window_->findChild<QObject *>("videoExportClipAction");
+    QVERIFY(action && !action->property("enabled").toBool());
+    session->loop(6.25, 8.);
+    QTRY_VERIFY(action->property("enabled").toBool());
+    QSignalSpy done(session, &VideoSession::clipExportFinished);
+    const auto exportTo = [&](const QString &path, double a, double b) {
+      done.clear();
+      session->exportClip(QUrl::fromLocalFile(path), a, b);
+      QVERIFY(session->clipExporting());
+      QTRY_COMPARE(done.size(), 1);
+      QVERIFY(!session->clipExporting());
+    };
+    exportTo(root_ + "/AB片段.mp4", 6.25, 8.);
+    QVERIFY2(done.first()[3].toString().isEmpty(), qPrintable(done.first()[3].toString()));
+    QCOMPARE(done.first()[1].toDouble(), 6.5);
+    // The 7.5 s B-frame references the excluded 9 s picture.
+    QCOMPARE(done.first()[2].toDouble(), 7.5);
+    exportTo(source, 6.25, 8.);
+    QVERIFY(!done.first()[3].toString().isEmpty());
+    desktop_->openPath(QFINDTESTDATA("fixtures/audio-choice.mkv"));
+    QTRY_COMPARE(session->tracks().size(), 3);
+    exportTo(root_ + "/双音轨片段.mkv", 0., 4.);
+    QVERIFY2(done.first()[3].toString().isEmpty(), qPrintable(done.first()[3].toString()));
+    desktop_->openPath(root_ + "/双音轨片段.mkv");
+    QTRY_VERIFY(session->status().value("duration").toDouble() > 3.8 &&
+                session->status().value("duration").toDouble() < 4.1);
+    QTRY_COMPARE(session->tracks().size(), 3);
+    desktop_->openPath(QFINDTESTDATA("fixtures/subtitle-choice.mkv"));
+    QTRY_COMPARE(session->tracks().value(1).toMap().value("type").toString(), QString("sub"));
+    const auto protectedPath = root_ + "/existing.mp4";
+    QFile existing(protectedPath);
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    existing.write("keep");
+    existing.close();
+    exportTo(protectedPath, 1., 3.);
+    QVERIFY(!done.first()[3].toString().isEmpty()); // MP4 cannot remux SubRip.
+    QVERIFY(existing.open(QIODevice::ReadOnly));
+    QCOMPARE(existing.readAll(), QByteArray("keep"));
   }
   void videoLoopShortcutSettings() {
     QTemporaryDir media(root_ + "/video-loop-XXXXXX");
