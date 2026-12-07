@@ -1,5 +1,6 @@
 #pragma once
 #include "formaview/pro_image.hpp"
+#include <algorithm>
 #include <fstream>
 #include <span>
 #include <vector>
@@ -24,7 +25,25 @@ public:
   ImageInput() = default;
   ImageInput(const ImageInput &) = delete;
   ImageInput &operator=(const ImageInput &) = delete;
-  ~ImageInput() {
+  ~ImageInput() { release_mapping(); }
+  void detach_mapping(std::stop_token stop) {
+    if (!mapped_)
+      return;
+    std::vector<std::byte> snapshot;
+    snapshot.reserve(length_);
+    constexpr std::size_t chunk = 1024 * 1024;
+    while (snapshot.size() < length_) {
+      if (stop.stop_requested())
+        throw skeletal::Failure(ErrorCode::Cancelled, "Image cache copy cancelled");
+      const auto offset = snapshot.size();
+      const auto count = std::min(chunk, length_ - offset);
+      snapshot.insert(snapshot.end(), mapped_ + offset, mapped_ + offset + count);
+    }
+    owned_.swap(snapshot);
+    release_mapping();
+  }
+private:
+  void release_mapping() {
 #ifdef _WIN32
     if (mapped_)
       UnmapViewOfFile(mapped_);
@@ -32,13 +51,18 @@ public:
       CloseHandle(mapping_);
     if (file_ != INVALID_HANDLE_VALUE)
       CloseHandle(file_);
+    mapping_ = nullptr;
+    file_ = INVALID_HANDLE_VALUE;
 #else
     if (mapped_)
       munmap(const_cast<std::byte *>(mapped_), length_);
     if (file_ >= 0)
       close(file_);
+    file_ = -1;
 #endif
+    mapped_ = nullptr;
   }
+public:
   void map(const std::filesystem::path &path) {
 #ifdef _WIN32
     file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,

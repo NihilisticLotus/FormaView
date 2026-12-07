@@ -303,7 +303,71 @@ void waitFor(ImageSession &session) {
   }
   require(!session.busy() && !session.refining(), "Session timed out");
 }
+void checkAnimatedWebp() {
+  const auto path = QFileInfo(QString::fromUtf8(__FILE__)).dir().filePath("fixtures/preview-animation.webp");
+  ImageSession session;
+  session.open(path);
+  const auto checkFrame = [&](int frame, int delay, int cornerAlpha, int patchAlpha) {
+    waitFor(session);
+    require(session.error().isEmpty(), qPrintable(session.error()));
+    require(session.animated() && session.frameCount() == 3 && session.frame() == frame &&
+            session.frameDelay() == delay, "WebP timeline does not match the source");
+    const auto pixels = session.pixels();
+    require(pixels->previewFull == QSize(32, 24) && pixels->source.channels.size() == 4,
+            "WebP canvas or transparency missing");
+    const auto &alpha = pixels->source.channels[3].samples.bytes;
+    require(std::to_integer<int>(alpha.at(0)) == cornerAlpha &&
+            std::to_integer<int>(alpha.at(17 * 32 + 20)) == patchAlpha, "Incorrect composed WebP frame");
+  };
+  checkFrame(0, 80, 255, 0);
+  session.stepFrame(1);
+  checkFrame(1, 190, 255, 128);
+  session.seekFrame(2);
+  checkFrame(2, 310, 0, 128);
+  session.stepFrame(-1);
+  checkFrame(1, 190, 255, 128);
+  const QStringList mapping{"B", "G", "R", "A"};
+  session.mapChannels(mapping);
+  waitFor(session);
+  require(session.info().value("mapping").toStringList() == mapping, "WebP channel mapping was not applied");
+  session.setLoop(false);
+  session.togglePlay();
+  QElapsedTimer elapsed;
+  elapsed.start();
+  while (session.playing() && elapsed.elapsed() < 5000) {
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    QThread::msleep(1);
+  }
+  require(!session.playing(), "WebP playback did not stop after its final frame");
+  checkFrame(2, 310, 0, 128);
+  require(session.info().value("mapping").toStringList() == mapping, "Playback reset the WebP channel mapping");
+  session.stepFrame(-1);
+  session.stepFrame(-1);
+  waitFor(session);
+  checkFrame(0, 80, 255, 0);
+  require(session.info().value("mapping").toStringList() == mapping, "Stepping reset the WebP channel mapping");
+
+  Limits limits;
+  limits.preview = true;
+  auto document = ImageDocument::open(path.toStdWString(), limits);
+  std::stop_source stop;
+  stop.request_stop();
+  bool cancelled = false;
+  try {
+    document.cache_preview_input(1024 * 1024, stop.get_token());
+  } catch (const skeletal::Failure &error) {
+    cancelled = error.error.code == ErrorCode::Cancelled;
+  }
+  require(cancelled, "A cancelled WebP cache request continued loading");
+  require(document.cache_preview_input(1024 * 1024), "Retry after cancellation failed");
+  for (const auto [index, cornerAlpha] : {std::pair{2, 0}, {0, 255}, {1, 255}}) {
+    const auto frame = document.decode_preview(index, {1, 1, 1, 1, 1, 1});
+    require(std::to_integer<int>(frame.channels[3].samples.bytes.at(0)) == cornerAlpha,
+            "Seeking and sampling the WebP canvas returned the wrong frame");
+  }
+}
 QJsonObject regression(const QString &directory) {
+  checkAnimatedWebp();
   int cases = 0;
   for (const auto mapping : {std::array<int, 4>{0, 1, 2, 3},
                              {2, 0, 1, -1},

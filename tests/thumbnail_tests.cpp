@@ -380,6 +380,12 @@ private slots:
       QVERIFY2(!load(provider, path, &error).isNull(),
                qPrintable(QString(format) + ": " + error));
     }
+    const auto animatedWebp = QFINDTESTDATA("fixtures/preview-animation.webp");
+    QVERIFY(!animatedWebp.isEmpty());
+    const auto cover = load(provider, animatedWebp);
+    QVERIFY(!cover.isNull());
+    QCOMPARE(cover.pixelColor(0, 0), QColor(223, 44, 77));
+    QCOMPARE(cover.pixelColor(cover.width() - 1, cover.height() - 1).alpha(), 0);
     QFile gif(temp.path() + "/first-frame.gif");
     QVERIFY(gif.open(QIODevice::WriteOnly));
     gif.write(QByteArray::fromBase64(

@@ -117,6 +117,8 @@ std::size_t ImageDocument::resident_bytes() const {
 bool ImageDocument::cache_preview_input(std::size_t maximum, std::stop_token stop) {
   if (auto *raster = std::get_if<RasterFile>(&file_))
     return raster->cache_preview_input(maximum,stop);
+  if (auto *extended = std::get_if<ExtendedRasterFile>(&file_))
+    return extended->cache_animation_input(maximum, stop);
   // Other adapters retain mapped storage or native codec views. Reopen those
   // inputs per request instead of holding an asset locked between requests.
   return false;
@@ -234,7 +236,7 @@ prepare_image_conversion(const ImageDocument &document,
     loss("selected_subresource", "Only the explicitly selected "
                                  "entry/part/mip/face/layer/slice is written");
   if (description.subresources.size() > 1 && description.source.properties.contains("loop_count"))
-    loss("animation_timing", "The still output omits GIF frame delays and looping");
+    loss("animation_timing", "The still output omits frame delays and looping");
   for (const auto &name : result.transform.omitted_channels)
     loss("omitted_channel", "Source channel omitted: " + name);
   if (result.transform.alpha_removed)

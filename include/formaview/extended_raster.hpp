@@ -2,7 +2,7 @@
 #include "formaview/pro_image.hpp"
 
 namespace formaview::imaging {
-// TIFF native samples and static WebP. Worker-only, no Qt/window dependency.
+// TIFF native samples and static or animated WebP. Worker-only, no Qt/window dependency.
 class ExtendedRasterFile {
 public:
   static ExtendedRasterFile open(const std::filesystem::path &, Limits = {},
@@ -14,6 +14,7 @@ public:
   [[nodiscard]] ImageSubresource decode(std::size_t entry,
                                         std::stop_token = {}) const;
   [[nodiscard]] std::size_t resident_bytes() const;
+  bool cache_animation_input(std::size_t maximum, std::stop_token stop);
   [[nodiscard]] ImageSubresource decode_preview(std::size_t,
                                                 const PreviewRequest &,
                                                 std::stop_token = {}) const;

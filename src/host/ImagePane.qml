@@ -249,7 +249,7 @@ ColumnLayout {
                 Tool { objectName: "gifNext"; iconName: "animation-step-forward"; quiet: true; hint: Theme.t("下一帧", "Next frame", "下一幀"); onClicked: root.session.stepFrame(1) }
                 OptionCheck { objectName: "gifLoop"; text: Theme.t("循环", "Loop", "循環"); checked: root.session.loop; onToggled: root.session.setLoop(checked) }
                 Label { Layout.fillWidth: true; color: Theme.muted; font.family: "Consolas"; text: Theme.t("帧 %1 / %2 · %3 ms", "Frame %1 / %2 · %3 ms", "幀 %1 / %2 · %3 ms").arg(root.session.frame + 1).arg(root.session.frameCount).arg(root.session.frameDelay) }
-                Tool { objectName: "gifExportFrames"; text: Theme.t("导出逐帧 PNG…", "Export frame PNGs…", "匯出逐幀 PNG…"); enabled: !root.session.exporting; onClicked: gifFolder.present() }
+                Tool { objectName: "gifExportFrames"; visible: root.session.info.format === "GIF"; text: Theme.t("导出逐帧 PNG…", "Export frame PNGs…", "匯出逐幀 PNG…"); enabled: !root.session.exporting; onClicked: gifFolder.present() }
             }
             Slider {
                 objectName: "gifScrubber"
@@ -260,7 +260,7 @@ ColumnLayout {
                 snapMode: Slider.SnapAlways
                 value: root.session.frame
                 onMoved: root.session.seekFrame(Math.round(value))
-                Accessible.name: Theme.t("GIF 帧时间轴", "GIF frame timeline", "GIF 幀時間軸")
+                Accessible.name: Theme.t("动画帧时间轴", "Animation frame timeline", "動畫幀時間軸")
             }
             RowLayout {
                 Layout.fillWidth: true

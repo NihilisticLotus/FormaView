@@ -381,7 +381,7 @@ QJsonObject image_capabilities() {
       {"limitations",
        QJsonArray{
            "Per-file decoding and conversion compatibility require preflight",
-           "Animated GIF: selected composited canvas frame; ICO: selected entry",
+           "Animated GIF and WebP: selected composited canvas frame; ICO: selected entry",
            "BMP includes validated bare DIB variants",
            "EXR: no deep or subsampled channels; tiled level zero only",
            "One selected subresource per output; no generated mip chains, "

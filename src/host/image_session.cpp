@@ -312,7 +312,7 @@ void ImageSession::resourcePage(int offset) {
 void ImageSession::mapChannels(const QStringList &names) {
   if (pixels_ && names.size() == 4) {
     previewRegion_ = {};
-    load(pixels_->path, selected_, names);
+    load(pixels_->path, animated() ? frame_ : selected_, names);
   }
 }
 void ImageSession::selectLayer(const QString &name) {
@@ -542,7 +542,7 @@ void ImageSession::load(const QString &path, int index, QStringList mapping,
       const auto &d = document.description();
       QVariantMap metadata;
       for (const auto &[k, v] : d.source.properties)
-        if (!k.ends_with("icc_hex") && !k.ends_with("icc_base64"))
+        if (!k.ends_with("icc_hex") && !k.ends_with("icc_base64") && !k.ends_with(".playback_delay_ms"))
           metadata.insert(text(k), text(v));
       const auto semantics = document.semantics(index);
       p->info = {
@@ -583,8 +583,16 @@ void ImageSession::load(const QString &path, int index, QStringList mapping,
         identity = QString::fromLatin1(hash.result().toHex());
       }
       p->info["sha256"] = identity;
+      const bool animatedWebp = d.source.identity.adapter == "libwebp" && d.source.properties.contains("frame_count");
+      if (animatedWebp) {
+        p->info["frame"] = index;
+        p->info["frameCount"] = static_cast<int>(d.subresources.size());
+        p->info["frameDelay"] = text(d.source.properties.at(original.part_name + ".playback_delay_ms")).toInt();
+        const int plays = metadata.value("loop_count").toInt();
+        p->info["loopCount"] = plays ? plays - 1 : -1; // session counts repeats after the first play
+      }
       bool mips = false, arrays = false, faces = false, slices = false;
-      for (std::size_t i = 0; i < d.subresources.size(); ++i) {
+      for (std::size_t i = 0; i < (animatedWebp ? 1U : d.subresources.size()); ++i) {
         const auto &s = d.subresources[i];
         mips |= s.mip != 0;
         arrays |= s.array_layer != 0;
@@ -605,7 +613,7 @@ void ImageSession::load(const QString &path, int index, QStringList mapping,
       p->info["hasArrays"] = arrays;
       p->info["hasFaces"] = faces;
       p->info["hasSlices"] = slices;
-      p->info["dimensions"] = resourceDimensions(p->subresources, index);
+      p->info["dimensions"] = resourceDimensions(p->subresources, animatedWebp ? 0 : index);
       QStringList defaults{"R", "G", "B", "A"};
       QStringList layers;
       QStringList channelNames;
@@ -708,8 +716,7 @@ void ImageSession::load(const QString &path, int index, QStringList mapping,
   job->index = index;
   job->preserveDisplay =
       pixels_ && pixels_->path == path &&
-      (QFileInfo(path).suffix().compare("gif", Qt::CaseInsensitive) == 0 ||
-       selected_ == index);
+      (pixels_->info.contains("frameCount") || selected_ == index);
   pending_.push_back(std::move(job));
   timer_.start();
 }
@@ -750,12 +757,12 @@ void ImageSession::poll() {
              pixels_->info.value("sourceStamp") != overview_->info.value("sourceStamp") ||
              pixels_->source.data_window.width > overview_->source.data_window.width))
           overview_ = pixels_;
-        const bool gif = pixels_->info.value("format") == "GIF";
-        selected_ = gif ? 0 : (*it)->index;
-        frame_ = gif ? pixels_->info.value("frame").toInt() : 0;
-        frameCount_ = gif ? pixels_->info.value("frameCount").toInt() : 1;
-        frameDelay_ = gif ? pixels_->info.value("frameDelay").toInt() : 100;
-        sourceLoopCount_ = gif ? pixels_->info.value("loopCount").toInt() : 1;
+        const bool hasFrames = pixels_->info.contains("frameCount");
+        selected_ = hasFrames ? 0 : (*it)->index;
+        frame_ = hasFrames ? pixels_->info.value("frame").toInt() : 0;
+        frameCount_ = hasFrames ? pixels_->info.value("frameCount").toInt() : 1;
+        frameDelay_ = hasFrames ? pixels_->info.value("frameDelay").toInt() : 100;
+        sourceLoopCount_ = hasFrames ? pixels_->info.value("loopCount").toInt() : 1;
         resourceOffset_ = (selected_ / 100) * 100;
         const auto &m = pixels_->mapping;
         const auto oldChannel = display_["channel"].toInt();
@@ -1029,7 +1036,7 @@ QString ImageSession::pixelReport() const {
   auto report = pixel_;
   report["path"] = path();
   report["sha256"] = info().value("sha256");
-  report["subresource"] = selected_;
+  report["subresource"] = animated() ? frame_ : selected_;
   report["mapping"] = info().value("mapping");
   report["displayOptions"] = display_;
   return QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(report))
@@ -1043,7 +1050,7 @@ void ImageSession::seekFrame(int frame) {
   // refine a region without mixing in an overview from another frame.
   previewRegion_ = {};
   previewTarget_ = QSize(2048, 2048);
-  load(path(), std::clamp(frame, 0, frameCount_ - 1), {});
+  load(path(), std::clamp(frame, 0, frameCount_ - 1), pixels_->info.value("mapping").toStringList());
 }
 
 void ImageSession::stepFrame(int frames) {
@@ -1052,7 +1059,9 @@ void ImageSession::stepFrame(int frames) {
   playing_ = false;
   playbackTimer_.stop();
   emit animationChanged();
-  seekFrame(std::clamp(frame_ + frames, 0, frameCount_ - 1));
+  const auto from = busy_ && !pending_.empty() && pending_.back()->generation == generation_
+                        ? pending_.back()->index : frame_;
+  seekFrame(static_cast<int>(std::clamp<qint64>(qint64(from) + frames, 0, frameCount_ - 1)));
 }
 
 void ImageSession::togglePlay() {
@@ -1084,7 +1093,7 @@ void ImageSession::setLoop(bool loop) {
 void ImageSession::exportFrames(const QString &directory,
                                 const QString &prefix,
                                 const QString &conflict) {
-  if (!animated() || exporting_ ||
+  if (!animated() || info().value("format") != "GIF" || exporting_ ||
       !QStringList{"skip", "rename", "overwrite"}.contains(conflict))
     return;
   const auto cleanPrefix = prefix.trimmed();

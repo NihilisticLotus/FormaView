@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <tiffio.h>
 #include <webp/decode.h>
 #include <webp/demux.h>
@@ -271,7 +272,47 @@ struct ExtendedRasterFile::Impl {
   Limits limits;
   ImageInput bytes;
   ImageData desc;
-  bool webp{};
+  bool webp{}, animated{};
+  std::size_t canvasBytes{};
+  std::mutex cursorMutex;
+  std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)> cursor{nullptr, WebPAnimDecoderDelete};
+  std::size_t nextFrame{};
+  uint8_t *canvas{};
+
+  void read_animation(ImageSubresource &s, std::size_t entry, const PreviewRequest &region,
+                      std::stop_token stop) {
+    std::lock_guard lock(cursorMutex);
+    if (!cursor) {
+      const WebPData data{reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()};
+      cursor.reset(WebPAnimDecoderNew(&data, nullptr)); // straight RGBA, fully composed
+      valid(bool(cursor), "Invalid animated WebP");
+    }
+    if (nextFrame > entry + 1) {
+      WebPAnimDecoderReset(cursor.get());
+      nextFrame = 0;
+    }
+    while (nextFrame <= entry) {
+      cancel(stop);
+      int timestamp = 0;
+      if (!WebPAnimDecoderGetNext(cursor.get(), &canvas, &timestamp)) {
+        cursor.reset();
+        canvas = nullptr;
+        nextFrame = 0;
+        fail("WebP frame decode failed", ErrorCode::InvalidArgument);
+      }
+      ++nextFrame;
+    }
+    const auto stride = desc.subresources[entry].data_window.width;
+    for (std::uint64_t y = 0; y < region.output_height; ++y) {
+      cancel(stop);
+      const auto *row = canvas + 4 * region.sy(y) * stride;
+      for (std::uint64_t x = 0; x < region.output_width; ++x) {
+        const auto *pixel = row + 4 * region.sx(x);
+        for (std::size_t c = 0; c < s.channels.size(); ++c)
+          s.channels[c].samples.bytes[y * region.output_width + x] = std::byte(pixel[c]);
+      }
+    }
+  }
 };
 ExtendedRasterFile::ExtendedRasterFile(std::unique_ptr<Impl> p)
     : impl_(std::move(p)) {}
@@ -282,7 +323,16 @@ ExtendedRasterFile::operator=(ExtendedRasterFile &&) noexcept = default;
 ExtendedRasterFile::~ExtendedRasterFile() = default;
 const ImageData &ExtendedRasterFile::description() const { return impl_->desc; }
 std::size_t ExtendedRasterFile::resident_bytes() const {
-  return impl_->bytes.resident_bytes();
+  return impl_->bytes.resident_bytes() + 2 * impl_->canvasBytes;
+}
+bool ExtendedRasterFile::cache_animation_input(std::size_t maximum, std::stop_token stop) {
+  std::lock_guard lock(impl_->cursorMutex);
+  cancel(stop);
+  if (!impl_->animated || impl_->cursor || 2 * impl_->canvasBytes > maximum ||
+      impl_->bytes.size() > maximum - 2 * impl_->canvasBytes)
+    return false;
+  impl_->bytes.detach_mapping(stop); // release the source handle before retaining a playback cursor
+  return true;
 }
 ExtendedRasterFile ExtendedRasterFile::open(const std::filesystem::path &path,
                                             Limits limits,
@@ -318,15 +368,14 @@ ExtendedRasterFile ExtendedRasterFile::open(const std::filesystem::path &path,
   if (p->webp) {
     auto demux = webp_demux(p->bytes);
     const auto flags = WebPDemuxGetI(demux.get(), WEBP_FF_FORMAT_FLAGS);
-    if (flags & ANIMATION_FLAG)
-      fail("Animated WebP requires a separate frame composition path");
+    p->animated = (flags & ANIMATION_FLAG) != 0;
     const auto w = WebPDemuxGetI(demux.get(), WEBP_FF_CANVAS_WIDTH),
                h = WebPDemuxGetI(demux.get(), WEBP_FF_CANVAS_HEIGHT);
     budget(w && h && w <= limits.dimension && h <= limits.dimension &&
            (limits.preview ||
             static_cast<std::uint64_t>(w) * h <= limits.decoded_bytes / 16));
-    p->desc.alpha =
-        flags & ALPHA_FLAG ? AlphaMode::Straight : AlphaMode::Absent;
+    // The composed animation canvas can be transparent outside opaque frame rectangles.
+    p->desc.alpha = (p->animated || (flags & ALPHA_FLAG)) ? AlphaMode::Straight : AlphaMode::Absent;
     ImageSubresource s;
     s.data_window = s.display_window = {0, 0, w, h};
     for (const char *name : {"R", "G", "B", "A"}) {
@@ -337,7 +386,33 @@ ExtendedRasterFile ExtendedRasterFile::open(const std::filesystem::path &path,
       b.element_count = static_cast<std::uint64_t>(w) * h;
       s.channels.push_back({name, std::move(b), SampleEncoding::UNorm});
     }
-    p->desc.subresources.push_back(std::move(s));
+    if (p->animated) {
+      const auto count = WebPDemuxGetI(demux.get(), WEBP_FF_FRAME_COUNT);
+      const auto pixels = std::uint64_t(w) * h;
+      budget(count && count <= std::min(10000U, limits.subresources) &&
+             pixels <= 16ULL * 1024 * 1024 && pixels <= limits.decoded_bytes / 16 &&
+             pixels * count <= 4ULL * 1024 * 1024 * 1024 && p->bytes.size() <= limits.input_bytes);
+      p->canvasBytes = static_cast<std::size_t>(pixels * 4);
+      auto &properties = p->desc.source.properties;
+      properties["frame_count"] = std::to_string(count);
+      properties["loop_count"] = std::to_string(WebPDemuxGetI(demux.get(), WEBP_FF_LOOP_COUNT));
+      WebPIterator frame{};
+      valid(WebPDemuxGetFrame(demux.get(), 1, &frame) != 0, "Missing WebP frames");
+      struct Release { WebPIterator &it; ~Release() { WebPDemuxReleaseIterator(&it); } } release{frame};
+      std::uint64_t durationMs = 0;
+      do {
+        cancel(stop);
+        durationMs += frame.duration;
+        budget(durationMs <= INT_MAX); // libwebp returns cumulative timestamps as signed int
+        s.part = static_cast<std::uint32_t>(frame.frame_num - 1);
+        s.part_name = "frame." + std::to_string(s.part);
+        properties[s.part_name + ".playback_delay_ms"] = std::to_string(frame.duration);
+        p->desc.subresources.push_back(s);
+      } while (WebPDemuxNextFrame(&frame));
+      valid(p->desc.subresources.size() == count, "Incomplete WebP animation");
+    } else {
+      p->desc.subresources.push_back(std::move(s));
+    }
     p->desc.source.identity.adapter = "libwebp";
     p->desc.source.identity.adapter_version = "1.6.0";
     WebPChunkIterator chunk{};
@@ -404,6 +479,10 @@ ImageSubresource ExtendedRasterFile::decode(std::size_t entry,
              count = s.channels.size();
   for (auto &c : s.channels)
     c.samples.bytes.resize(w * h * bytes_per(c.samples.scalar));
+  if (impl_->animated) {
+    impl_->read_animation(s, entry, {0, 0, w, h, w, h}, stop);
+    return s;
+  }
   if (impl_->webp) {
     std::vector<std::uint8_t> rgba(w * h * 4);
     if (!WebPDecodeRGBAInto(
@@ -500,6 +579,10 @@ ExtendedRasterFile::decode_preview(std::size_t entry, const PreviewRequest &r,
   valid(entry < impl_->desc.subresources.size(), "Preview entry out of range");
   auto s = preview_output(impl_->desc.subresources[entry], r);
   const auto ow = r.output_width, oh = r.output_height;
+  if (impl_->animated) {
+    impl_->read_animation(s, entry, r, stop);
+    return s;
+  }
   if (impl_->webp) {
     // libwebp crops at even origins. Expand the crop by at most one pixel;
     // retain exact coordinates for raw sampling and odd-origin native views.

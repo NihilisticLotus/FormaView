@@ -6,6 +6,7 @@
 #include <QtEndian>
 #include <QJsonArray>
 #include <QFile>
+#include <QTemporaryDir>
 #include <fstream>
 #include <iostream>
 
@@ -366,7 +367,26 @@ void png_uncompressed_default(const std::filesystem::path &root) {
     }
   std::cout << "PASS PNG stored blocks, 8/16-bit Y/YA/RGB/RGBA exact samples and protocol defaults\n";
 }
+void webp_frame_export(const std::filesystem::path &root) {
+  const auto animation = ImageDocument::open(std::filesystem::path(__FILE__).parent_path() /
+                                            "fixtures" / "preview-animation.webp");
+  ImageConversionOptions still;
+  still.subresource = 2;
+  still.transform.channels = {{"R","R"}, {"G","G"}, {"B","B"}, {"A","A"}};
+  still.transform.alpha_channel = "A";
+  still.transform.source_alpha = AlphaMode::Straight;
+  const auto frame = prepare_image_conversion(animation, still);
+  require(loss(frame, "selected_subresource") && loss(frame, "animation_timing"),
+          "WebP still export omitted the animation loss warnings");
+  const auto png = root / "webp-selected-frame.png";
+  write(png, frame.encoded);
+  const auto decodedFrame = ImageDocument::open(png).decode(0);
+  const auto &frameAlpha = decodedFrame.channels.at(3).samples.bytes;
+  require(frameAlpha.at(0) == std::byte{0} && frameAlpha.at(17 * 32 + 20) == std::byte{128},
+          "WebP still export did not write the selected composed frame");
+}
 void run(const std::filesystem::path &root) {
+  webp_frame_export(root);
   png_uncompressed_default(root);
   const auto capabilities = execute_image_request(
       {{"version", 1}, {"operation", "capabilities"}}, {});
@@ -522,6 +542,9 @@ void run(const std::filesystem::path &root) {
   require(prepare_image_conversion(doc, reordered).encoded ==
               prepare_image_conversion(doc, options).encoded,
           "Named channel enumeration order changed raster output");
+  // Skip-policy outputs must start absent, including on repeated CTest runs.
+  QTemporaryDir roundTrip(QString::fromStdWString((root / "roundtrip-XXXXXX").wstring()));
+  require(roundTrip.isValid(), "Cannot create conversion test output directory");
   for (const auto target :
        {ImageTarget::Png, ImageTarget::Jpeg, ImageTarget::Bmp, ImageTarget::Tga,
         ImageTarget::Tiff, ImageTarget::Webp, ImageTarget::Dds,
@@ -550,7 +573,8 @@ void run(const std::filesystem::path &root) {
     if (o.transform.alpha_action == AlphaAction::Drop)
       require(loss(result, "alpha_removed"), "Unreported alpha loss");
     const auto path =
-        root / ("converted." + std::string(image_target_name(target)));
+        std::filesystem::path(roundTrip.path().toStdWString()) /
+        ("converted." + std::string(image_target_name(target)));
 #ifdef _WIN32
     require(result.input_sha256 == lease.snapshot().content_sha256,
             "Held snapshot differs from decoded bytes");

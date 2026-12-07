@@ -24,7 +24,7 @@ ScrollView {
     clip: true
     ColumnLayout {
         width: root.availableWidth; spacing: 10
-        Label { text: root.info.format === "GIF" ? Theme.t("动图信息","GIF information","動圖資訊") : Theme.t("图像信息","Image information","影像資訊"); font.bold: true; color: Theme.text }
+        Label { text: root.info.frameCount !== undefined ? Theme.t("动图信息","Animation information","動圖資訊") : Theme.t("图像信息","Image information","影像資訊"); font.bold: true; color: Theme.text }
         Repeater {
             model: [[Theme.t("格式","Format","格式"),root.info.format || "—"],
                     [Theme.t("源尺寸","Source size","來源尺寸"),root.sourceWindow.width !== undefined ? root.sourceWindow.width + " × " + root.sourceWindow.height : "—"],
@@ -37,7 +37,7 @@ ScrollView {
         }
         Rectangle {
             Layout.fillWidth: true; implicitHeight: gifRows.implicitHeight+20; radius: 11
-            visible: root.info.format === "GIF"; color: Theme.glass
+            visible: root.info.frameCount !== undefined; color: Theme.glass
             ColumnLayout {
                 id: gifRows; anchors.fill: parent; anchors.margins: 10
                 Label { text: Theme.t("动画采样","Animation frame","動畫取樣"); font.bold: true; color: Theme.text }
