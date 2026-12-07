@@ -347,6 +347,31 @@ void checkAnimatedWebp() {
   checkFrame(0, 80, 255, 0);
   require(session.info().value("mapping").toStringList() == mapping, "Stepping reset the WebP channel mapping");
 
+  // Independent SHA-256 of the complete straight RGBA canvases from Pillow.
+  const std::array expectedFrames{
+      "307e419441ee4e592d22ca7ee0f3c019ca5d5ccc6c938c8603a1929c5131a0ee",
+      "bdc711b1a1d3e04ade8ca7d4e942858422cc2db4ff0490c0c89c27645fe497d0",
+      "7975423c093b0046146c8e3f304bfebb06fd42513090607fbb67de2a698ca831"};
+  QTemporaryDir output;
+  require(output.isValid(), "Cannot create frame export directory");
+  session.seekFrame(2);
+  waitFor(session);
+  session.exportFrames(output.path(), "frame-", "skip");
+  elapsed.restart();
+  while (session.exporting() && elapsed.elapsed() < 5000) {
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    QThread::msleep(1);
+  }
+  require(session.exportError().isEmpty(), qPrintable(session.exportError()));
+  require(!session.exporting() && session.exportProgress() == 3 && session.frame() == 2 &&
+          QDir(output.path()).entryList(QDir::Files).size() == 3, "Incomplete WebP frame sequence");
+  for (int i = 0; i < 3; ++i) {
+    const QString filename = QStringLiteral("frame-%1.png").arg(i, 4, 10, QLatin1Char('0'));
+    const auto image = QImageReader(output.filePath(filename), "PNG").read().convertToFormat(QImage::Format_RGBA8888);
+    require(image.size() == QSize(32, 24) && digest(image.constBits(), image.sizeInBytes()) == expectedFrames[i],
+            "Exported WebP frame order, colour or transparency differs from the source canvas");
+  }
+
   Limits limits;
   limits.preview = true;
   auto document = ImageDocument::open(path.toStdWString(), limits);

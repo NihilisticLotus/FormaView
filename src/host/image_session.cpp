@@ -1093,7 +1093,7 @@ void ImageSession::setLoop(bool loop) {
 void ImageSession::exportFrames(const QString &directory,
                                 const QString &prefix,
                                 const QString &conflict) {
-  if (!animated() || info().value("format") != "GIF" || exporting_ ||
+  if (!animated() || exporting_ ||
       !QStringList{"skip", "rename", "overwrite"}.contains(conflict))
     return;
   const auto cleanPrefix = prefix.trimmed();
@@ -1105,6 +1105,8 @@ void ImageSession::exportFrames(const QString &directory,
   }
   const auto source = path();
   const auto count = frameCount_;
+  const auto isGif = info().value("format") == "GIF";
+  const auto stamp = info().value("sourceStamp").toString();
   const auto output = QDir::cleanPath(directory);
   exportProgress_ = 0;
   exportError_.clear();
@@ -1113,37 +1115,51 @@ void ImageSession::exportFrames(const QString &directory,
   const auto progress = exportProgressShared_;
   TaskRequest request;
   request.priority = Priority::Foreground;
-  request.resources = {1, 1, 128ULL * 1024 * 1024, 0};
-  request.work = [source, output, cleanPrefix, conflict, count,
+  request.resources = {1, 1, 512ULL * 1024 * 1024, 0};
+  request.work = [source, stamp, isGif, output, cleanPrefix, conflict, count,
                   progress](std::stop_token stop) {
     try {
       QDir folder(output);
       if (!folder.exists() && !QDir().mkpath(output))
         throw skeletal::Failure(ErrorCode::Io,
-                                "Cannot create the GIF frame output folder");
+                                "Cannot create the animation frame output folder");
       AccessScope scope;
       scope.input_roots = {std::filesystem::path(QFileInfo(source).absolutePath().toStdWString())};
       scope.output_roots = {std::filesystem::path(folder.absolutePath().toStdWString())};
       scope.allow_overwrite = conflict == "overwrite";
-      const auto input = InputLease::open(scope, std::filesystem::path(source.toStdWString()),
-                                          512ULL * 1024 * 1024, stop);
+      const ImageAdmission admission(true, stop);
+      const auto sourcePath = std::filesystem::path(source.toStdWString());
+      const auto input = InputIdentityLease::open(scope, sourcePath, stop);
+      if (stamp != fileStamp(source, stop))
+        throw skeletal::Failure(ErrorCode::Io, "Source animation changed; reopen it before exporting");
       const auto policy = conflict == "overwrite" ? ConflictPolicy::Overwrite
                           : conflict == "rename" ? ConflictPolicy::Rename
                                                    : ConflictPolicy::Skip;
-      formaview::imaging::GifDecoder reader(source, stop, {}, {}, false);
-      const auto size = reader.size();
-      if (!size.isValid() || reader.imageCount() != count || count > maxGifFrames ||
-          size.width() > 16384 || size.height() > 16384 ||
-          static_cast<quint64>(size.width()) * size.height() > maxGifCanvasPixels ||
-          static_cast<quint64>(size.width()) * size.height() * count > maxGifDecodedPixels)
-        throw skeletal::Failure(ErrorCode::ResourceLimit, "GIF changed or exceeds the animation safety budget; reopen it");
+      std::optional<formaview::imaging::GifDecoder> gif;
+      std::optional<ImageDocument> webp;
+      if (isGif) {
+        gif.emplace(source, stop, QRect{}, QSize{}, false);
+        const auto size = gif->size();
+        if (!size.isValid() || gif->imageCount() != count || count > maxGifFrames ||
+            size.width() > 16384 || size.height() > 16384 ||
+            static_cast<quint64>(size.width()) * size.height() > maxGifCanvasPixels ||
+            static_cast<quint64>(size.width()) * size.height() * count > maxGifDecodedPixels)
+          throw skeletal::Failure(ErrorCode::ResourceLimit, "GIF exceeds the animation safety budget");
+      } else {
+        webp.emplace(ImageDocument::open(sourcePath, {}, stop));
+        const auto &description = webp->description();
+        if (description.source.identity.adapter != "libwebp" ||
+            !description.source.properties.contains("frame_count") ||
+            description.subresources.size() != static_cast<std::size_t>(count))
+          throw skeletal::Failure(ErrorCode::InvalidArgument, "Expected an animated WebP");
+      }
       const int digits =
           std::max(4, static_cast<int>(QString::number(count - 1).size()));
       for (int i = 0; i < count; ++i) {
         if (stop.stop_requested())
           throw skeletal::Failure(ErrorCode::Cancelled,
-                                  "GIF frame export cancelled");
-        const auto image = reader.read(stop);
+                                  "Animation frame export cancelled");
+        const auto image = gif ? gif->read(stop) : QImage{};
         const QString destination = folder.filePath(
             cleanPrefix + QString::number(i).rightJustified(digits, '0') +
             ".png");
@@ -1153,15 +1169,16 @@ void ImageSession::exportFrames(const QString &directory,
           progress->store(i + 1, std::memory_order_relaxed);
           continue;
         }
-        QByteArray encoded;
-        QBuffer buffer(&encoded);
-        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG"))
-          throw skeletal::Failure(ErrorCode::Io,
-                                  "Cannot encode GIF frame PNG: " +
-                                      destination.toStdString());
         OutputTransaction transaction(scope, allocated.path, input.snapshot(), policy);
-        transaction.write(std::span(reinterpret_cast<const std::byte *>(encoded.constData()),
-                                    static_cast<std::size_t>(encoded.size())), stop);
+        if (webp) {
+          transaction.write(encode_frame_png(*webp, i, {}, stop), stop);
+        } else {
+          QByteArray encoded;
+          QBuffer buffer(&encoded);
+          if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG"))
+            throw skeletal::Failure(ErrorCode::Io, "Cannot encode GIF frame PNG: " + destination.toStdString());
+          transaction.write(std::as_bytes(std::span(encoded.constData(), encoded.size())), stop);
+        }
         (void)transaction.commit(stop);
         progress->store(i + 1, std::memory_order_relaxed);
       }

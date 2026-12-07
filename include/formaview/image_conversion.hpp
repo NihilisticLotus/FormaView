@@ -66,6 +66,9 @@ struct ImageConversionProduct {
 prepare_image_conversion(const ImageDocument &, const ImageConversionOptions &,
                          Limits = {}, std::stop_token = {});
 [[nodiscard]] std::string_view image_target_name(ImageTarget);
+// Export the complete source canvas without preview scaling or display transforms.
+[[nodiscard]] std::vector<std::byte> encode_frame_png(
+    const ImageDocument &, std::size_t entry, Limits = {}, std::stop_token = {});
 // Single-image preview export. Coordinates are relative to the data window.
 [[nodiscard]] std::vector<std::byte> encode_texture_crop(
     const ImageDocument &, std::size_t entry, ImageWindow rectangle,

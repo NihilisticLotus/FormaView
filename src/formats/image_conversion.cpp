@@ -130,6 +130,16 @@ ImageSubresource ImageDocument::decode_preview(std::size_t entry,
       [&](const auto &file) { return file.decode_preview(entry, r, stop); },
       file_);
 }
+std::vector<std::byte> encode_frame_png(const ImageDocument &document,
+    std::size_t entry, Limits limits, std::stop_token stop) {
+  const auto image = document.decode(entry, stop);
+  RasterEncodeOptions options;
+  options.alpha = document.semantics(entry).alpha;
+  options.icc_profile = profile(document.description(), entry);
+  options.compression = 6;
+  return encode_raster(image, options, limits, stop);
+}
+
 std::vector<std::byte> encode_texture_crop(const ImageDocument &document,
     std::size_t entry, ImageWindow rect, ImageTarget target, Limits limits,
     std::stop_token stop) {
