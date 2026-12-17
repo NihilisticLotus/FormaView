@@ -39,6 +39,7 @@ MCP（可选 / optional）
   plan_image_channels 按实际通道名拆分源图。选择 A 可导出透明度遮罩，选择 EXR 可保留浮点深度和源通道名。name_template 可用 {channel}；每份计划确认后才写文件。
   单图转换、批量转换和多版本导出均支持 settings，可指定缩小比例、通道映射、合成背景和目标格式的编码参数。
   直通 Alpha 的 sRGB 素材可用 composite、background_linear 与 srgb_to_srgb 在线性空间合成，再输出为 sRGB。
+  plan_animation_frames 支持动画 WebP 和 GIF，保留透明度。first_frame 从 0 开始，frame_count 是输出张数，frame_step 是相邻输出的源帧间隔。预检后通过 submit_image_job 提交。
   plan_gif_frames 按从 0 开始的帧号将 GIF 连续帧合成为 PNG，每份计划最多 4096 帧。可分段选择，文件名保留原帧号。
   plan_image_subresources 将同一图片的多个子资源按源索引分别导出。可用 indices 选取离散项，
   或用 match 按 DDS 的 mip、array_layer、cube_face、depth_slice 或 EXR 的 part_name 筛选。

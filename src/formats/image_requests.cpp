@@ -367,6 +367,7 @@ QJsonObject image_capabilities() {
       {"read_extensions", extensions},
       {"write_targets", writes},
       {"gif_frame_export", reads.contains("gif") && writes.contains("png")},
+      {"webp_frame_export", reads.contains("webp") && writes.contains("png")},
       {"subresource_inventory", true},
 #ifdef FORMAVIEW_MODEL_EXPORT
       {"model_export", model_export::capabilities()},

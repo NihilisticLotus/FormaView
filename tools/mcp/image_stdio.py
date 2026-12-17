@@ -246,8 +246,12 @@ async def get_image_capabilities(source_extension: str | None = None) -> dict[st
             result['variant_export'] = {'tool': 'plan_image_variants', 'output_formats': caps['write_targets']}
             result['channel_export'] = {'tool': 'plan_image_channels',
                                         'output_formats': [t for t in ('png', 'tiff', 'exr') if t in caps['write_targets']]}
-        if batch_enabled and ext in ('dds', 'exr', 'tif', 'tiff', 'ico', 'gif'):
+        if batch_enabled and (ext in ('dds', 'exr', 'tif', 'tiff', 'ico', 'gif') or
+                              (ext == 'webp' and caps.get('webp_frame_export'))):
             result['subresource_export'] = {'tool': 'plan_image_subresources', 'max_outputs_per_plan': plan_limit}
+        if batch_enabled and ext == 'webp' and caps.get('webp_frame_export'):
+            result['frame_export'] = {'tool': 'plan_animation_frames', 'output': 'png',
+                                      'first_index': 0, 'max_frames_per_plan': plan_limit}
         if batch_enabled and ext == 'gif' and caps.get('gif_frame_export'):
             result['frame_export'] = {'tool': 'plan_gif_frames', 'output': 'png',
                                       'first_index': 0, 'max_frames_per_plan': plan_limit}
@@ -728,19 +732,48 @@ async def plan_gif_frames(
     name_template accepts {name}, {index} (1-based output order), and {ext}.
     Inspect the plan and acknowledge the reported single-frame losses before submitting.
     """
+    return await animation_frame_plan(input, output_directory, first_frame, frame_count, 1,
+                                      conflict, name_template, gif_only=True)
+
+
+@batch_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+async def plan_animation_frames(
+    input: str, output_directory: str, first_frame: int = 0, frame_count: int | None = None,
+    frame_step: int = 1, conflict: Literal['skip', 'rename', 'overwrite'] = 'skip',
+    name_template: str | None = None,
+) -> dict[str, Any]:
+    """Plan full-canvas PNGs from animated WebP or GIF, preserving transparency.
+
+    Source frames are zero-based. frame_count counts output files. With first_frame=1,
+    frame_step=2 and frame_count=3, export frames 1, 3 and 5. Omit frame_count to select
+    all remaining sampled frames (up to 4096). Default names retain the source frame index.
+    A custom {index} is the one-based output order. Review and submit via submit_image_job.
+    """
+    return await animation_frame_plan(input, output_directory, first_frame, frame_count, frame_step,
+                                      conflict, name_template, gif_only=False)
+
+
+async def animation_frame_plan(input, output_directory, first_frame, frame_count, frame_step,
+                               conflict, name_template, *, gif_only):
     source, directory = Path(input), Path(output_directory)
     if not source.is_absolute() or not directory.is_absolute():
-        raise ValueError('Choose an absolute GIF path and an absolute output directory.')
+        raise ValueError('Choose absolute input and output directory paths.')
+    if frame_step < 1:
+        raise ValueError('frame_step must be at least 1.')
     if first_frame < 0 or (frame_count is not None and not 1 <= frame_count <= MAX_EXPORT_ITEMS):
         raise ValueError('Choose a non-negative first_frame and 1–4096 frames per plan.')
     info = await inspect_image(input, subresource=first_frame, offset=first_frame, limit=1)
     if 'error' in info:
         return info
-    if info.get('metadata', {}).get('container') != 'gif':
-        raise ValueError('Choose a GIF input for frame export.')
-    if 'frame_count' not in info['metadata']:
-        raise ValueError(info['metadata'].get('scope', 'This host does not expose a GIF frame index.'))
-    remaining = info['total'] - first_frame
+    metadata = info.get('metadata', {})
+    if metadata.get('container') != 'gif':
+        if gif_only:
+            raise ValueError('Choose a GIF input for frame export.')
+        if info.get('adapter') != 'libwebp' or 'frame_count' not in metadata:
+            raise ValueError('Choose an animated WebP or GIF for frame export.')
+    if 'frame_count' not in metadata:
+        raise ValueError(metadata.get('scope', 'This host does not expose a frame index.'))
+    remaining = len(range(first_frame, info['total'], frame_step))
     count = remaining if frame_count is None else frame_count
     if not 1 <= count <= min(remaining, MAX_EXPORT_ITEMS):
         raise ValueError(f'{remaining} frames remain. Select a range of at most 4096 available frames.')
@@ -752,7 +785,7 @@ async def plan_gif_frames(
     items = [
         {'input': input, 'output': str(directory / f'{source.stem}-frame-{i:04d}.png'),
          'options': dict(options, subresource=i), 'conflict': conflict}
-        for i in range(first_frame, first_frame + count)
+        for i in range(first_frame, first_frame + count * frame_step, frame_step)
     ]
     return await batch_plan(items, name_template, 'png')
 

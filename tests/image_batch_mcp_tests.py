@@ -123,7 +123,7 @@ async def main():
                 tools = await session.list_tools()
                 assert {t.name for t in tools.tools} == {'get_image_capabilities', 'inspect_image', 'discover_images', 'get_image_discovery', 'create_image_plan', 'get_image_plan',
                     'submit_image_job', 'get_image_job', 'list_image_jobs', 'cancel_image_work', 'retry_image_plan',
-                    'inspect_model', 'create_model_export_plan', 'read_texture_pixel', 'plan_image_conversion', 'plan_image_batch', 'plan_image_variants', 'plan_image_channels', 'plan_image_subresources', 'plan_gif_frames', 'plan_fbx_export', 'plan_fbx_batch', 'plan_fbx_clips', 'plan_abc_samples', 'discover_export_sources', 'set_export_job_paused'}
+                    'inspect_model', 'create_model_export_plan', 'read_texture_pixel', 'plan_image_conversion', 'plan_image_batch', 'plan_image_variants', 'plan_image_channels', 'plan_image_subresources', 'plan_animation_frames', 'plan_gif_frames', 'plan_fbx_export', 'plan_fbx_batch', 'plan_fbx_clips', 'plan_abc_samples', 'discover_export_sources', 'set_export_job_paused'}
                 capabilities = await call(session, 'get_image_capabilities', {})
                 assert capabilities['max_export_plan_items'] == 4096
                 assert len(capabilities['read_formats']) == 11 and len(capabilities['write_targets']) == 9
@@ -404,6 +404,45 @@ for path, channel, value, width, height, x, display_width in json.loads(sys.argv
                         'from PIL import Image; import sys; a=Image.open(sys.argv[1]); a.seek(int(sys.argv[2])); '
                         'b=Image.open(sys.argv[3]); assert b.mode=="RGBA" and a.size==b.size '
                         'and a.convert("RGBA").tobytes()==b.tobytes()', str(gif), str(i), str(target)], check=True)
+                animation_source = inputs / '透明动画.webp'
+                shutil.copyfile(Path(__file__).parent / 'fixtures' / 'preview-animation.webp', animation_source)
+                animation_args = dict(input=str(animation_source), output_directory=str(outputs))
+                webp_caps = await call(session, 'get_image_capabilities', {'source_extension': '.WEBP'})
+                assert webp_caps['frame_export']['tool'] == 'plan_animation_frames'
+                assert (await session.call_tool('plan_gif_frames', animation_args)).isError
+                for values in (dict(frame_step=0), dict(first_frame=1, frame_count=2, frame_step=2)):
+                    assert (await session.call_tool('plan_animation_frames', dict(animation_args, **values))).isError
+                still = inputs / 'static.webp'
+                subprocess.run([str(args.decoder_python), '-c', 'from PIL import Image; import sys; '
+                                'Image.open(sys.argv[1]).save(sys.argv[2], lossless=True)',
+                                str(sources[0]), str(still)], check=True)
+                assert (await session.call_tool('plan_animation_frames', dict(animation_args, input=str(still)))).isError
+                (outputs / 'sampled').mkdir()
+                sampled_args = dict(animation_args, frame_step=2, output_directory=str(outputs / 'sampled'))
+                sampled = await call(session, 'plan_animation_frames', sampled_args)
+                sampled_plan = await terminal(session, 'plan', sampled['plan_id'])
+                assert [r['request']['options']['subresource'] for r in sampled_plan['items']] == [0, 2]
+                sampled_job = await call(session, 'submit_image_job', submission(sampled_plan, 'webp-sampled'))
+                assert (await terminal(session, 'job', sampled_job['job_id']))['state'] == 'succeeded'
+                queued = await call(session, 'plan_animation_frames', animation_args)
+                prepared = await terminal(session, 'plan', queued['plan_id'])
+                paths = [outputs / f'{animation_source.stem}-frame-{i:04d}.png' for i in range(3)]
+                assert [Path(i['preflight']['output']) for i in prepared['items']] == paths
+                assert not any(p.exists() for p in paths)
+                submitted = await call(session, 'submit_image_job', submission(prepared, 'webp-frames'))
+                assert (await terminal(session, 'job', submitted['job_id']))['state'] == 'succeeded'
+                subprocess.run([str(args.decoder_python), '-c', """from PIL import Image
+import sys
+with Image.open(sys.argv[1]) as source:
+    for index, path in enumerate(sys.argv[2:]):
+        source.seek(index)
+        with Image.open(path) as frame:
+            assert frame.format == 'PNG' and frame.mode == 'RGBA' and frame.size == source.size
+            assert frame.tobytes() == source.convert('RGBA').tobytes()
+""", str(animation_source), *map(str, paths)], check=True)
+                sampled_paths = sorted((outputs / 'sampled').glob('*.png'))
+                assert [p.name for p in sampled_paths] == [paths[i].name for i in (0, 2)]
+                assert [p.read_bytes() for p in sampled_paths] == [paths[i].read_bytes() for i in (0, 2)]
                 pair_directory = inputs / 'pairs'; pair_directory.mkdir()
                 planes = outputs / 'channel-planes'; planes.mkdir()
                 plane_args = dict(input=str(sources[0]), output_directory=str(planes))

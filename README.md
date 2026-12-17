@@ -276,6 +276,7 @@ flowchart LR
 | `plan_image_batch` | 把选中的 1–4096 张图片转换成同一目标格式。按每张图片的实际通道生成一份批量预检计划，输出沿用输入文件的主名 |
 | `plan_image_variants` | 将同一张图片或指定子资源按多套参数导出。每个目标可单独指定格式、缩小比例、透明度处理和编码参数，所有输出共用一次预检和提交 |
 | `plan_image_channels` | 将选定通道分别导出为单通道文件。PNG、TIFF 使用灰度通道，EXR 保留源通道名。可指定帧、mip 或部件对应的子资源索引 |
+| `plan_animation_frames` | 将动画 WebP 或 GIF 的完整合成帧导出为 PNG。可选起始帧、输出张数和抽帧间隔，默认文件名保留源帧号 |
 | `plan_gif_frames` | 将 GIF 的连续帧导出为带原始帧号的 PNG，每份计划最多 4096 帧。输出保留完整画布和透明区域 |
 | `plan_image_subresources` | 将一张图片的多个子资源分别写为独立文件。可按索引选择，也可按 DDS 的 mip、数组层、立方体面、深度切片或 EXR 部件名筛选，最多 4096 项 |
 | `create_image_plan`、`get_image_plan` | 创建批量预检计划并查看输入快照、输出路径和损失 |
@@ -318,6 +319,8 @@ MCP 在 `plan_image_batch` 和 `plan_fbx_batch` 中传入共同源目录的绝�
 批量图片、FBX、逐片段 FBX、GIF 拆帧和图片子资源导出均可传入 `name_template`。例如，两份来自不同目录的 `shot.png` 用 `{index}-{name}.{ext}` 导出为 `1-shot.tif`、`2-shot.tif`。`{index}` 从 1 起按本次输出顺序编号。需要保留 GIF 帧号或子资源的源索引时，使用默认命名。模板只填文件名，后缀须与所选扩展名一致。
 
 FBX 可使用 `{clip}`。拆分动画时填入实际片段名，片段名中的路径分隔符等字符会转换成下划线。静态模型使用 `model`，ABC 采样使用 `frameN`，一个 FBX 合并多个动画栈时可用 `{name}-animations.{ext}`。最终文件名会出现在授权提交前的预检结果中。
+
+例如，要从 `walk.webp` 每隔两帧取一张，调用 `plan_animation_frames`，设置 `first_frame=0`、`frame_step=2`。文件名保留源帧号 0000、0002、0004……。可用 `frame_count` 限定输出张数。PNG 序列的原始播放延时可以通过 `inspect_image` 查询。
 
 例如，要从 `walk.gif` 提取第 11 至 13 帧，调用 `plan_gif_frames`，传入授权范围内的输入绝对路径、已有输出目录，以及 `first_frame=10`、`frame_count=3`。核对计划后提交，可得到 `walk-frame-0010.png` 至 `walk-frame-0012.png`。如需重建播放节奏，`inspect_image` 的分页帧信息提供播放延时（毫秒），容器元数据提供循环次数。也可通过 `plan_image_conversion` 的 `subresource` 单独选择一帧并指定输出格式和文件名。
 
