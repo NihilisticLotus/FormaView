@@ -51,14 +51,33 @@ public:
   };
   Lease acquire(bool foreground, std::stop_token stop) {
     std::unique_lock lock(mutex);
-    if (foreground)
-      ++foreground_waiters;
+    struct ForegroundWaiter {
+      std::size_t *count{};
+      std::condition_variable_any *cv{};
+      ForegroundWaiter(std::size_t *c, std::condition_variable_any *v)
+          : count(c), cv(v) {
+        if (count)
+          ++(*count);
+      }
+      ForegroundWaiter(const ForegroundWaiter &) = delete;
+      ForegroundWaiter &operator=(const ForegroundWaiter &) = delete;
+      void release() noexcept { count = nullptr; }
+      ~ForegroundWaiter() {
+        if (count) {
+          --(*count);
+          cv->notify_all();
+        }
+      }
+    } waiter{foreground ? &foreground_waiters : nullptr, &changed};
     const auto ready = changed.wait(lock, stop, [&] {
       return !active && (foreground || !foreground_waiters);
     });
-    if (foreground)
+    if (foreground) {
       --foreground_waiters;
+      waiter.release();
+    }
     if (!ready) {
+      lock.unlock();
       changed.notify_all();
       throw skeletal::Failure(ErrorCode::Cancelled,
                               "Image allocation admission cancelled");

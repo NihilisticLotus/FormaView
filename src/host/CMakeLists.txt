@@ -234,7 +234,7 @@ if(BUILD_TESTING)
                 target_compile_definitions(formaview_model_abc_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
                 add_test(NAME model_abc COMMAND formaview_model_abc_tests "${model_test_output}/abc")
                 set_tests_properties(model_abc PROPERTIES TIMEOUT 600
-                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:$<TARGET_FILE_DIR:OpenEXR::OpenEXR>"
                     LABELS "model")
                 # Opt-in read-only real-asset benchmark; never writes beside the input.
                 qt_add_executable(formaview_model_abc_performance ../../tests/model_abc_performance.cpp)
@@ -298,6 +298,13 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(formaview_thumbnail_tests PRIVATE formaview_desktop Qt6::Test Qt6::PngPrivate Qt6::BundledLibpng formaview_options)
     add_test(NAME thumbnails COMMAND formaview_thumbnail_tests)
+    set_tests_properties(thumbnails PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+        ENVIRONMENT "QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+    if(TARGET OpenEXR::OpenEXR)
+        set_property(TEST thumbnails APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:OpenEXR::OpenEXR>")
+    endif()
     if(FORMAVIEW_FFMPEG_ROOT)
         target_compile_definitions(formaview_thumbnail_tests PRIVATE FORMAVIEW_VIDEO_THUMBNAILS)
         target_compile_definitions(formaview_desktop_tests PRIVATE FORMAVIEW_VIDEO_THUMBNAILS)
@@ -363,10 +370,28 @@ if(BUILD_TESTING)
     set_tests_properties(host_smoke host_capabilities PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
         ENVIRONMENT "QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins;QML_IMPORT_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../qml")
+    if(TARGET OpenEXR::OpenEXR)
+        foreach(exr_host_test IN ITEMS
+                host_smoke host_capabilities desktop_integration
+                model_state model_state_uv_budget model_format model_render
+                model_gpu model_performance)
+            if(TEST ${exr_host_test})
+                set_property(TEST ${exr_host_test} APPEND PROPERTY
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:OpenEXR::OpenEXR>")
+            endif()
+        endforeach()
+    endif()
     if(MSVC AND FORMAVIEW_ASAN)
         get_filename_component(compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-        set_property(TEST host_smoke host_capabilities APPEND PROPERTY
-            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${compiler_bin}")
+        foreach(asan_host_test IN ITEMS
+                host_smoke host_capabilities gif_animation thumbnails
+                model_state model_state_uv_budget model_format model_render
+                model_gpu model_performance camera_preview model_abc)
+            if(TEST ${asan_host_test})
+                set_property(TEST ${asan_host_test} APPEND PROPERTY
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${compiler_bin}")
+            endif()
+        endforeach()
         if(FORMAVIEW_UI_TEST_ROOT)
             set_property(TEST desktop_integration APPEND PROPERTY
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${compiler_bin}")

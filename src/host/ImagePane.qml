@@ -8,20 +8,21 @@ import FormaView.Images
 ColumnLayout {
     id: root; objectName: "imagePane"
     required property var controller
-    readonly property var session: controller.image
-    readonly property var mapping: session.info.mapping || ["", "", "", ""]
-    readonly property bool fixedSample: session.samplePinned
-    readonly property string primaryPath: controller.asset.path || ""
+    readonly property var session: controller ? controller.image : null
+    readonly property var mapping: session && session.info ? (session.info.mapping || ["", "", "", ""]) : ["", "", "", ""]
+    readonly property bool fixedSample: !!session && session.samplePinned
+    readonly property string primaryPath: controller && controller.asset ? (controller.asset.path || "") : ""
     property bool cropAdjustable: false
     property bool cropping: false
     property bool cropSubmitted: false
     property rect crop: Qt.rect(0, 0, 0, 0)
-    readonly property int sourceWidth: session.info.dataWindow?.width || 0
-    readonly property int sourceHeight: session.info.dataWindow?.height || 0
-    readonly property string cropSource: JSON.stringify([primaryPath, session.requested, session.path,
-                        session.selected, session.frame, session.info.sourceStamp])
+    readonly property int sourceWidth: session && session.info && session.info.dataWindow ? (session.info.dataWindow.width || 0) : 0
+    readonly property int sourceHeight: session && session.info && session.info.dataWindow ? (session.info.dataWindow.height || 0) : 0
+    readonly property string cropSource: session ? JSON.stringify([primaryPath, session.requested, session.path,
+                        session.selected, session.frame, session.info ? session.info.sourceStamp : ""]) : ""
     onCropSourceChanged: { cropping = false; cropSubmitted = false }
     function startCrop(): void {
+        if (!session) return
         if (session.playing) session.togglePlay()
         view.fit()
         crop = Qt.rect(0, 0, sourceWidth, sourceHeight)
@@ -38,21 +39,26 @@ ColumnLayout {
                              Math.min(field === 3 ? value : crop.height, sourceHeight - y))
     }
     property bool loadingNotice: false
-    Timer { id: loadingDelay; interval: 300; onTriggered: root.loadingNotice = root.session.busy }
+    Timer { id: loadingDelay; interval: 300; onTriggered: root.loadingNotice = !!root.session && root.session.busy }
     Connections {
         target: root.session
         function onExportChanged() {
+            if (!root.session) return
             if (root.cropSubmitted && !root.session.exporting && !root.session.exportError) {
                 root.cropSubmitted = false
                 root.cropping = false
             }
         }
         function onChanged() {
-            if (!root.session.busy) { loadingDelay.stop(); root.loadingNotice = false }
+            if (!root.session || !root.session.busy) { loadingDelay.stop(); root.loadingNotice = false }
             else if (!loadingDelay.running && !root.loadingNotice) loadingDelay.start()
         }
     }
-    Component.onCompleted: if (session.busy) loadingDelay.start()
+    Component.onCompleted: if (session && session.busy) loadingDelay.start()
+    Component.onDestruction: {
+        loadingDelay.stop()
+        view.session = null
+    }
     spacing: 4
     Flow {
         visible: !root.cropping

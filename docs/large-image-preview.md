@@ -82,3 +82,60 @@ flowchart LR
 原生 D3D11 同条件独立运行的导航基准中，三图帧间隔 P95 仍约 20.1–20.7 ms，最大间隔从约 22.7–23.9 ms 变为约 20.9–21.8 ms；最近已同步操作到呈现的 P95 有改善也有小幅波动，不据此宣称达到固定帧率。主要确定收益是减少重复解码、文件重新打开、GPU 资源重建及底图上传。顺序编码的首次区域读取仍受 codec 能力限制。
 
 本轮证据：`development/navigation-perf-before.json`、`navigation-perf-verified.json`、`navigation-perf-ui-before/`、`navigation-perf-ui-after/` 及 `navigation-perf-ui-tests.txt`。Release 主程序和测试目标构建通过；原图像素/ROI 经 Pillow 独立比对；4823 + 45 + 10 个格式样本共 20012 个区域检查通过；34 项 CPU 回归包含 40 种映射的 LRU 淘汰及文件更新；JPEG 15 次区域往返、ASan/UBSan 的导航、CPU 回归及 GIF 比对通过。桌面 9 个实际用例及初始化/清理共 11 passed、0 failed、0 skipped，新增小幅平移不更换缓冲断言。保持 v0.1 修补范围，没有制作安装器或修改版本。
+
+## 2026-12-17 崩溃排查与 ImageSession 稳定性加固
+
+### 崩溃现象与现场证据
+
+Windows 事件查看器（Application 日志 ID 1000/1001）与 `%LOCALAPPDATA%\CrashDumps` 记录了三次已安装版 `C:\Program Files\FormaView\formaview.exe`（v0.2.0.0，PE 时间戳 `0x6B162B6A`，与本地诊断目录 `out/crash-20261217/formaview.map` 一致）的 `0xC0000005` 访问冲突：
+
+1. `formaview.exe.75112.dmp`（运行约 2 小时 26 分，打开 `17_dust_000_00_msk4.png`）：Qt QML 垃圾回收 `Qt6Qml!QV4::Heap::QObjectWrapper::destroy+0x55` 写入故障；`rcx=rbx=0x00000177ceeb1210`、`rdx=0x00000175ceeb0f70`（高 32 位相差 `0x200000000`，即 bit 33 翻转）。小转储未包含该堆页内容。
+2. `formaview.exe.58200.dmp`（运行约 3 分 15 秒）：后台工作线程 `formaview::run_worker` 在 `scheduler.cpp:111` 释放 `ImageSession::sample()` 任务闭包析构捕获的 `std::shared_ptr<ImagePixels>`（`sampleResult_`）时访问冲突；虚表指针 `rax=0x00007ff58ed405a0` 对比 `formaview.map` 实际虚表 `0x00007ff78ed405a0` 同样存在精确 bit 33（`0x200000000`）翻转。
+3. `formaview.exe.59888.dmp`（运行约 6 秒，打开 `D:\Project\Unreal\NihilisticUE\LSGame\Saved\EffectStudio01.png`）：主线程在 `ImageView::pickAt` → `ImageSession::sample` → `emit pixelChanged()` → QML 绑定更新 `QQuickTextEdit::setText` → `QTextFormatCollection::indexForFormat` 处访问冲突（故障指针 `0x0000041498edd368`）。该转储引用的 `EffectStudio01.png` 当前磁盘已不存在，复现与回归改用 `E:\BaiduNetdiskDownload\Pragmata_识质存在\Smoke\17_dust_000_00_msk4.png`（1024×1024 8-bit RGBA PNG）及合成 PNG/JPEG/ICO/GIF/WebP 夹具。
+
+> 客观边界说明：75112 与 58200 两份转储均出现完全相同的 bit 33（`1 → 0`，掩码 `0x200000000`）翻转，在非 ECC 桌面内存上既可能是前置堆破坏的结果，也无法排除本机内存单比特硬件错误；以下修复针对本次代码审计与 ASAN 确证的软件缺陷，不将硬件因素误判为已由软件根除。
+
+### 确证的软件根因
+
+1. **`ImageSession::poll()` 信号重入与容器迭代器失效（ASAN 复现确证）**：修复前 `poll()` 直接用迭代器遍历 `pending_` 并在循环内同步发出 `displayChanged`/`animationChanged`/`changed` 信号；若槽函数同步调用 `open()`、`load()`、`viewport()` 或 `clear()` 导致 `pending_` 扩容/清空，返回后继续执行 `pending_.erase(it)` 即触发 `AddressSanitizer: heap-buffer-overflow`。
+2. **`ImageSession` 生命周期、重入与高频取样竞态**：
+   - `load()` 与 `clear()` 后台任务捕获裸 `this` 指针；
+   - `sampleSource_` 成员在取样完成发信号后保留引用，高频鼠标移动不断提交取样任务并挤占原 `queue_capacity = 3` 队列；
+   - `load()`、`clear()`、`setting()`、`stepFrame()`、`togglePlay()` 发出多个信号期间缺少 `QPointer<ImageSession>` 自销毁检查；
+   - 局部细化（`preserveSample`）命中源文件变更（`sourceStamp` 变化）时未同步失效旧取样状态。
+3. **第三方 C 解码库回调跨边界抛 C++ 异常**：`src/formats/raster_preview.hpp`（`libpng`）和 `src/formats/raster_jpeg_preview.hpp`（`libjpeg`）原先在 `error_fn`/`read_fn`/`error_exit` 回调内直接 `throw` C++ 异常穿过 C 库栈帧，取消或坏文件路径下存在未定义行为与清理风险。
+4. **`ImageView` 绑定销毁时序空指针解引用**：Qt 在清除 `QPointer` 守卫之前先发出 `QObject::destroyed`；`ImageView` 原未监听 `session_` 销毁并在 `fit()`/`imageRect()`/`pickAt()` 中假定 `previous_` 非空时 `session_` 必有效。
+5. **QML 销毁清理与隐藏面板更新**：`ImagePane.qml` 销毁时未主动解绑 `view.session = null` 及停止防抖定时器；`PixelPanel.qml` 折叠不可见时仍在每次悬停更新只读 `TextEdit` 文档。
+6. **MSVC `RelWithDebInfo` + ASAN 第三方库 CRT/STL 配置不一致**：`CMakeLists.txt` 未将 `RelWithDebInfo` 的导入包映射到 Release CRT（`/MD`），导致 vcpkg `OpenEXR`/`Imath` 回退链接 Debug 版本（`OpenEXR-3_5_d.dll`，`/MDd`）并在跨 DLL 传递 `std::string` 时崩溃；同时静态第三方库与 MSVC ASAN STL 注解需 `_DISABLE_VECTOR_ANNOTATION` / `_DISABLE_STRING_ANNOTATION` 对齐。
+
+### 修复策略
+
+- **`ImageSession` 两阶段安全轮询与生命周期隔离**（`src/host/image_session.hpp`、`src/host/image_session.cpp`）：
+  - `poll()` 引入基于 `QPointer<ImageSession>` 的 `PollGuard` 重入保护与 `pollPending_` 循环；`pollOnce()` 拆分为三阶段：① 先从 `pending_`、`activeSample_`、`exportTask_` 提取已完成任务（使用 `remaining` 向量整体替换，不再在迭代中 `erase`）；② 统一校验 `generation`、`requested_`、`contentGeneration_`、`sampleSequence_`、`sourceStamp` 与 `index` 后提交状态并派发合并后的最新取样请求；③ 最后统一发信号，每次 `emit` 后检查 `QPointer<ImageSession>`。
+  - 将 `cache_` 改为 `std::shared_ptr<Cache>`，缓存条目与任务结果改为 `std::shared_ptr<const ImagePixels>`，消除后台任务对 `this` 的裸捕获；析构时先停两个 `QTimer`、取消全部任务再调用 `scheduler_.shutdown()`。
+  - 移除 `sampleSource_`，改用 `activeSample_` + `queuedSample_` 单飞合并调度并提高队列容量至 16，防止高频鼠标移动堆积任务与取消竞态；取消后立即清理已终态的 `pending_` 项。
+- **解码器取消路径与 C 边界隔离**：
+  - `src/formats/raster_preview.hpp` 与 `src/formats/raster_jpeg_preview.hpp` 改为独立纯 C 帧 `setjmp`/`longjmp` 跳转并由 RAII 状态对象保证 `png_destroy_read_struct` / `jpeg_destroy_decompress` 顺序释放，取消不再向 `libpng`/`libjpeg` 内部抛 C++ 异常。
+  - `src/formats/raster_image.cpp`、`src/formats/extended_raster.cpp` 补全循环取消检查；`src/formats/image_conversion.cpp` 增加裁剪子资源边界校验；`src/service/image_batch.cpp` 为 `ImageGate::acquire()` 增加非拷贝 RAII `ForegroundWaiter` 并在取消路径解锁后唤醒等待线程。
+- **`ImageView` 与 QML 防护**：
+  - `src/host/image_view.cpp` 连接 `QObject::destroyed` 并在回调首行显式 `session_.clear()`、停止 `previewTimer_`、重置 `previous_`，同时在 `fit()`/`imageRect()`/`pickAt()`/`refresh()` 增加空指针与 `QPointer<ImageView>` 保护。
+  - `src/host/ImagePane.qml` 增加空值守卫与 `Component.onDestruction` 断开逻辑；`src/host/PixelPanel.qml` 在面板不可见时停止驱动隐藏读数文本更新。
+- **ASAN 与 CTest 构建配置**（`CMakeLists.txt`、`tests/CMakeLists.txt`、`src/host/CMakeLists.txt`、`src/render/CMakeLists.txt`）：为 `MSVC` 配置 `CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO`/`MINSIZEREL` 映射到 Release CRT，为 `MSVC AND FORMAVIEW_ASAN` 添加 STL 容器注解关闭宏、编译器运行库 `PATH` 和 `image_groups`/`export_flow` 的 ASAN 超时预算，并补齐各测试的 `Qt6::Core`/`OpenEXR::OpenEXR` 运行时 `PATH`。
+
+### ASAN 与 Release 验证结果及新增回归测试
+
+- **ASAN 复现确认**：修复前对原诊断构建 `out/crash-20261217/asan` 运行 `ctest -C RelWithDebInfo -R "^image_session$"` 稳定复现 `ImageSession::poll()`（`image_session.cpp:807`）处的 `heap-buffer-overflow`。
+- **新增回归与压力测试**：
+  - `tests/image_session_tests.cpp`（`--regression`）：覆盖重复 30 次打开 1024×1024 透明 PNG、连续切换 A→B→A 与 `clear()` 后重开、在 `changed`/`displayChanged`/`animationChanged`/`pixelChanged` 回调中同步重入 `open()`/`viewport()`/`clear()`/`sample()`/`processEvents()` 及同步销毁 `ImageSession`、150 步快速鼠标移动 `sample()` 合并、异步取样期间切换文件/`viewport()`（同图与磁盘覆写）/`clear()`、携带活跃后台任务销毁 `ImageSession`、透明 PNG / 大图 JPEG / 多条目 ICO / 多帧 GIF / 动画 WebP、以及 `libpng`/`libjpeg` 并发取消与截断文件拒绝。
+  - `tests/image_session_tests.cpp`（`--stability-stress [OPTIONAL_PNG_PATH]`）：以 `17_dust_000_00_msk4.png` 及合成大图 PNG/JPEG/多帧 GIF/动画 WebP 执行 3,090 次快速切换与 4,723 次快速取样（含信号重入切图与中途销毁会话）。
+  - `tests/desktop_tests.cpp`（`imageViewSurvivesSessionDestruction`）：验证 `ImageView` 在已加载图片后 `ImageSession` 被销毁时（含 `sessionChanged` 同步回调内）安全解绑且 `fit()`/`imageRect()`/`pick()`/`pinAt()`/`setSize()` 不发生空解引用。
+- **Windows + MSVC 19.44 + Qt 6.12.0 验证结果**：
+  - **ASAN（`RelWithDebInfo`，`FORMAVIEW_ASAN=ON`）**：全量构建通过（`/W4 /WX`）；全部 42/42 个已启用 CTest 回归通过（`image_session`、`image_batch`、`image_groups`、`export_flow`、`image_conversion`、`extended_raster`、`image_transform`、`professional_*`、`core_*`、`skeletal_*`、`transform_validation`、`skeleton_compare_synthetic`、`animation_post_synthetic`、`gltf_anim_synthetic`、`model_state_uv_budget`、`model_render`、`camera_preview`、`model_abc`、`gif_animation`、`thumbnails`、`host_smoke`、`host_capabilities`）；`formaview_desktop_tests imageViewSurvivesSessionDestruction`（offscreen headless）通过；`--stability-stress "17_dust_000_00_msk4.png"` 通过（`switches=3090 samples=4723`）；`--sample-stress "17_dust_000_00_msk4.png"` 全部 12 轮通过。
+  - **Release（`FORMAVIEW_ASAN=OFF`）**：隔离构建 `out/release-verify` 全量通过（`/W4 /WX`）；42/42 个已启用 CTest 回归通过（首次整批运行时 `export_flow` 在与本次改动无关的 220ms 队列计时抖动断言偶发失败，单独干净重跑 `export_flow` 26.24s 通过）；`imageViewSurvivesSessionDestruction`、`--stability-stress`（`switches=3090 samples=4723`）和 `--sample-stress`（12 轮）全部通过。
+
+### 尚未复现或尚未完成系统级验证的部分
+
+- 转储 `59888` 引用的 `D:\Project\Unreal\NihilisticUE\LSGame\Saved\EffectStudio01.png` 已不存在，无法直接针对该原文件实测，已用 `17_dust_000_00_msk4.png` 与项目合成夹具替代。
+- 转储 `75112` 为长时间（2 小时 26 分）交互运行后的 Qt6Qml 垃圾回收崩溃，本次未执行数小时原生交互长跑，也未启用需要外部大型素材目录的 6 项禁用 CTest（`animation_loop`、`model_state`、`model_format`、`model_gpu`、`model_performance`、`desktop_integration` 全量原生 D3D11 套件）。
+- 针对转储 `75112` 与 `58200` 共现的 bit 33（`0x200000000`）单比特翻转现象，建议在持续观察软件稳定性的同时对宿主物理内存执行一次 Windows Memory Diagnostic / MemTest86 排查。
+- 所有崩溃转储、临时日志与 `out/crash-*`、`out/asan-host-verify`、`out/release-verify` 诊断/构建目录均位于忽略或仓库外路径，不提交进 Git。

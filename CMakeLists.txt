@@ -4,6 +4,16 @@ project(FormaView VERSION 0.2.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC)
+    # RelWithDebInfo and MinSizeRel compile with the Release CRT (/MD,
+    # _ITERATOR_DEBUG_LEVEL=0). Map imported third-party packages (OpenEXR,
+    # Imath, DirectXTex, Alembic, WebP, TIFF, ZLIB) to Release rather than
+    # falling back to Debug (/MDd) when they only export Debug/Release.
+    set(CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO "RelWithDebInfo;Release;MinSizeRel" CACHE STRING
+        "Map RelWithDebInfo imported targets to Release-CRT configurations")
+    set(CMAKE_MAP_IMPORTED_CONFIG_MINSIZEREL "MinSizeRel;Release;RelWithDebInfo" CACHE STRING
+        "Map MinSizeRel imported targets to Release-CRT configurations")
+endif()
 option(FORMAVIEW_BUILD_HOST "Build the Qt engineering host" ON)
 option(FORMAVIEW_ASAN "Enable AddressSanitizer" OFF)
 option(FORMAVIEW_UBSAN "Enable UndefinedBehaviorSanitizer (Clang/GCC)" OFF)
@@ -19,6 +29,10 @@ endif()
 if(FORMAVIEW_ASAN)
     if(MSVC)
         target_compile_options(formaview_options INTERFACE /fsanitize=address /Zi)
+        # Prebuilt third-party static libraries (DirectXTex, OpenEXR, Alembic,
+        # libtiff, libwebp, FBX SDK) are compiled without MSVC STL container
+        # annotations; keep ASan heap/stack/use-after-free checks without LNK2038.
+        target_compile_definitions(formaview_options INTERFACE _DISABLE_VECTOR_ANNOTATION _DISABLE_STRING_ANNOTATION)
         target_link_options(formaview_options INTERFACE /INCREMENTAL:NO)
     else()
         target_compile_options(formaview_options INTERFACE -fsanitize=address -fno-omit-frame-pointer)

@@ -5,147 +5,278 @@
 #include <QImageReader>
 #include <QtEndian>
 #include <QtPng/png.h>
+#include <algorithm>
+#include <csetjmp>
+#include <cstring>
+#include <vector>
 
 namespace formaview::imaging {
-struct PngRead {
+struct PngPreviewState {
   const QByteArray &bytes;
   std::size_t offset{};
   std::stop_token stop;
+  png_structp png{};
+  png_infop info{};
+  char error[256]{};
+  bool cancelled{};
+  png_uint_32 width{}, height{};
+  int bitDepth{}, colorType{}, passes{1};
+  std::size_t rowBytes{};
+  unsigned component{1};
+  const char *iccName{};
+  const png_byte *iccProfile{};
+  png_uint_32 iccLength{};
+  bool hasSrgb{};
+  bool hasGamma{};
+  double gamma{};
+  bool hasChrm{};
+  double wx{}, wy{}, rx{}, ry{}, gx{}, gy{}, bx{}, by{};
+  std::vector<png_byte> row;
+  QImage result;
+  uchar *dstBits{};
+  qsizetype dstStride{};
+
+  PngPreviewState(const QByteArray &data, std::stop_token token)
+      : bytes(data), stop(token) {}
+  ~PngPreviewState() {
+    if (png)
+      png_destroy_read_struct(&png, info ? &info : nullptr, nullptr);
+  }
+  PngPreviewState(const PngPreviewState &) = delete;
+  PngPreviewState &operator=(const PngPreviewState &) = delete;
 };
-template <class F>
-auto with_png_header(const QByteArray &bytes, std::stop_token stop, F body) {
-  PngRead input{bytes, 0, stop};
-  auto *png = png_create_read_struct(
-      PNG_LIBPNG_VER_STRING, nullptr,
-      [](png_structp, png_const_charp message) {
-        throw skeletal::Failure(ErrorCode::InvalidArgument,
-                                std::string("PNG: ") + message);
-      },
-      [](png_structp, png_const_charp) {});
-  if (!png)
+
+inline void png_preview_error(png_structp png, png_const_charp message) {
+  auto *state = static_cast<PngPreviewState *>(png_get_error_ptr(png));
+  if (state && message) {
+    const auto len = std::min(std::strlen(message), sizeof(state->error) - 1);
+    std::memcpy(state->error, message, len);
+    state->error[len] = '\0';
+  }
+  png_longjmp(png, 1);
+}
+inline void png_preview_warning(png_structp, png_const_charp) {}
+inline void png_preview_read(png_structp png, png_bytep out, png_size_t n) {
+  auto *state = static_cast<PngPreviewState *>(png_get_io_ptr(png));
+  if (state->stop.stop_requested()) {
+    state->cancelled = true;
+    png_error(png, "Image preview cancelled");
+  }
+  if (n > static_cast<std::size_t>(state->bytes.size()) - state->offset)
+    png_error(png, "Truncated stream");
+  std::memcpy(out, state->bytes.constData() + state->offset, n);
+  state->offset += n;
+}
+inline void png_preview_init(PngPreviewState &state) {
+  preview_cancel(state.stop);
+  state.png = png_create_read_struct(PNG_LIBPNG_VER_STRING, &state,
+                                     png_preview_error, png_preview_warning);
+  if (!state.png)
     throw std::bad_alloc();
-  struct Cleanup {
-    png_structp png;
-    png_infop info{};
-    ~Cleanup() { png_destroy_read_struct(&png, &info, nullptr); }
-  } cleanup{png, png_create_info_struct(png)};
-  if (!cleanup.info)
+  state.info = png_create_info_struct(state.png);
+  if (!state.info)
     throw std::bad_alloc();
+}
+[[noreturn]] inline void png_preview_throw(const PngPreviewState &state) {
+  if (state.cancelled || state.stop.stop_requested())
+    throw skeletal::Failure(ErrorCode::Cancelled, "Image preview cancelled");
+  throw skeletal::Failure(ErrorCode::InvalidArgument,
+                          std::string("PNG: ") +
+                              (state.error[0] ? state.error : "Decode error"));
+}
+
+#ifdef _MSC_VER
+#pragma warning(push)
+// Isolated libpng setjmp boundaries below hold only trivially destructible
+// locals. Non-trivial C++ objects live in PngPreviewState above these frames.
+#pragma warning(disable : 4611)
+#endif
+inline bool png_read_space_c(PngPreviewState *state) {
+  auto *png = state->png;
+  auto *info = state->info;
+  auto *jump = png_set_longjmp_fn(png, longjmp, sizeof(jmp_buf));
+  if (!jump) {
+    std::memcpy(state->error, "PNG jump buffer unavailable", 28);
+    return false;
+  }
+  if (setjmp(*jump))
+    return false;
   png_set_user_limits(png, INT_MAX, INT_MAX);
   png_set_chunk_malloc_max(png, 1024 * 1024);
   png_set_chunk_cache_max(png, 128);
-  png_set_read_fn(png, &input, [](png_structp p, png_bytep out, png_size_t n) {
-    auto &in = *static_cast<PngRead *>(png_get_io_ptr(p));
-    preview_cancel(in.stop);
-    if (n > static_cast<std::size_t>(in.bytes.size()) - in.offset)
-      png_error(p, "Truncated stream");
-    std::memcpy(out, in.bytes.constData() + in.offset, n);
-    in.offset += n;
-  });
-  png_read_info(png, cleanup.info);
-  return body(png, cleanup.info);
+  png_set_read_fn(png, state, png_preview_read);
+  png_read_info(png, info);
+  png_charp name{};
+  int compression{};
+  png_bytep profile{};
+  png_uint_32 length{};
+  if (png_get_iCCP(png, info, &name, &compression, &profile, &length) &&
+      length) {
+    state->iccName = name;
+    state->iccProfile = profile;
+    state->iccLength = length;
+    return true;
+  }
+  int intent{};
+  if (png_get_sRGB(png, info, &intent) && intent >= 0 && intent <= 3) {
+    state->hasSrgb = true;
+    return true;
+  }
+  double gamma{};
+  if (png_get_gAMA(png, info, &gamma) && gamma > 0) {
+    state->hasGamma = true;
+    state->gamma = gamma;
+    if (png_get_cHRM(png, info, &state->wx, &state->wy, &state->rx, &state->ry,
+                     &state->gx, &state->gy, &state->bx, &state->by))
+      state->hasChrm = true;
+  }
+  return true;
 }
+inline bool png_prepare_preview_c(PngPreviewState *state) {
+  auto *png = state->png;
+  auto *info = state->info;
+  auto *jump = png_set_longjmp_fn(png, longjmp, sizeof(jmp_buf));
+  if (!jump) {
+    std::memcpy(state->error, "PNG jump buffer unavailable", 28);
+    return false;
+  }
+  if (setjmp(*jump))
+    return false;
+  png_set_user_limits(png, INT_MAX, INT_MAX);
+  png_set_chunk_malloc_max(png, 1024 * 1024);
+  png_set_chunk_cache_max(png, 128);
+  png_set_read_fn(png, state, png_preview_read);
+  png_read_info(png, info);
+  state->width = png_get_image_width(png, info);
+  state->height = png_get_image_height(png, info);
+  state->bitDepth = png_get_bit_depth(png, info);
+  state->colorType = png_get_color_type(png, info);
+  if (state->colorType == PNG_COLOR_TYPE_PALETTE)
+    png_set_palette_to_rgb(png);
+  if (state->colorType == PNG_COLOR_TYPE_GRAY && state->bitDepth < 8)
+    png_set_expand_gray_1_2_4_to_8(png);
+  const bool transparent = png_get_valid(png, info, PNG_INFO_tRNS) != 0;
+  if (transparent)
+    png_set_tRNS_to_alpha(png);
+  const bool alpha = (state->colorType & PNG_COLOR_MASK_ALPHA) || transparent;
+  const bool gray = !(state->colorType & PNG_COLOR_MASK_COLOR) &&
+                    state->colorType != PNG_COLOR_TYPE_PALETTE;
+  if (gray)
+    png_set_gray_to_rgb(png);
+  if (!alpha)
+    png_set_add_alpha(png, state->bitDepth == 16 ? 65535 : 255,
+                      PNG_FILLER_AFTER);
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+  if (state->bitDepth == 16)
+    png_set_swap(png);
+#endif
+  state->passes = png_set_interlace_handling(png);
+  png_read_update_info(png, info);
+  state->rowBytes = png_get_rowbytes(png, info);
+  state->component = state->bitDepth == 16 ? 2U : 1U;
+  return true;
+}
+inline bool png_decode_rows_c(PngPreviewState *state, const PreviewRequest *r) {
+  auto *png = state->png;
+  auto *jump = png_set_longjmp_fn(png, longjmp, sizeof(jmp_buf));
+  if (!jump) {
+    std::memcpy(state->error, "PNG jump buffer unavailable", 28);
+    return false;
+  }
+  if (setjmp(*jump))
+    return false;
+  static constexpr unsigned xStart[]{0, 4, 0, 2, 0, 1, 0},
+      yStart[]{0, 0, 4, 0, 2, 0, 1};
+  static constexpr unsigned xStep[]{8, 8, 4, 4, 2, 2, 1},
+      yStep[]{8, 8, 8, 4, 4, 2, 2};
+  const auto component = state->component;
+  const auto passes = state->passes;
+  const auto height = state->height;
+  auto *rowData = state->row.data();
+  auto *dstBits = state->dstBits;
+  const auto dstStride = state->dstStride;
+  for (int pass = 0; pass < passes; ++pass)
+    for (std::uint64_t y = 0; y < height; ++y) {
+      if (state->stop.stop_requested()) {
+        state->cancelled = true;
+        return false;
+      }
+      png_read_row(png, rowData, nullptr);
+      if (passes > 1 &&
+          (y < yStart[pass] || (y - yStart[pass]) % yStep[pass]))
+        continue;
+      for (auto py = r->first_y(y); py < r->first_y(y + 1); ++py) {
+        auto *dst = dstBits + static_cast<qsizetype>(py) * dstStride;
+        for (std::uint64_t px = 0; px < r->output_width; ++px) {
+          const auto x = r->sx(px);
+          if (passes > 1 &&
+              (x < xStart[pass] || (x - xStart[pass]) % xStep[pass]))
+            continue;
+          std::memcpy(dst + px * 4 * component, rowData + x * 4 * component,
+                      4 * component);
+        }
+      }
+    }
+  png_read_end(png, nullptr);
+  return true;
+}
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
 inline QColorSpace preview_png_space(const QByteArray &bytes,
                                      std::stop_token stop) {
-  return with_png_header(bytes, stop, [](png_structp png, png_infop info) {
-    png_charp name{};
-    int compression{};
-    png_bytep profile{};
-    png_uint_32 length{};
-    if (png_get_iCCP(png, info, &name, &compression, &profile, &length) &&
-        length) {
-      auto cs = QColorSpace::fromIccProfile(
-          QByteArray(reinterpret_cast<const char *>(profile), length));
-      if (cs.description().isEmpty())
-        cs.setDescription(QString::fromLatin1(name));
-      return cs;
-    }
-    int intent{};
-    if (png_get_sRGB(png, info, &intent) && intent >= 0 && intent <= 3)
-      return QColorSpace(QColorSpace::SRgb);
-    double gamma{};
-    if (!png_get_gAMA(png, info, &gamma) || gamma <= 0)
-      return QColorSpace{};
-    double wx{}, wy{}, rx{}, ry{}, gx{}, gy{}, bx{}, by{};
-    if (png_get_cHRM(png, info, &wx, &wy, &rx, &ry, &gx, &gy, &bx, &by)) {
-      QColorSpace custom(QPointF(wx, wy), QPointF(rx, ry), QPointF(gx, gy),
-                         QPointF(bx, by), QColorSpace::TransferFunction::Gamma,
-                         1.F / float(gamma));
-      if (custom.isValid())
-        return custom;
-    }
-    return QColorSpace(QColorSpace::Primaries::SRgb,
+  PngPreviewState state(bytes, stop);
+  png_preview_init(state);
+  if (!png_read_space_c(&state))
+    png_preview_throw(state);
+  if (state.iccProfile && state.iccLength) {
+    auto cs = QColorSpace::fromIccProfile(QByteArray(
+        reinterpret_cast<const char *>(state.iccProfile), state.iccLength));
+    if (cs.description().isEmpty() && state.iccName)
+      cs.setDescription(QString::fromLatin1(state.iccName));
+    return cs;
+  }
+  if (state.hasSrgb)
+    return QColorSpace(QColorSpace::SRgb);
+  if (!state.hasGamma)
+    return QColorSpace{};
+  if (state.hasChrm) {
+    QColorSpace custom(QPointF(state.wx, state.wy), QPointF(state.rx, state.ry),
+                       QPointF(state.gx, state.gy), QPointF(state.bx, state.by),
                        QColorSpace::TransferFunction::Gamma,
-                       1.F / float(gamma));
-  });
+                       1.F / float(state.gamma));
+    if (custom.isValid())
+      return custom;
+  }
+  return QColorSpace(QColorSpace::Primaries::SRgb,
+                     QColorSpace::TransferFunction::Gamma,
+                     1.F / float(state.gamma));
 }
 inline QImage preview_png(const QByteArray &bytes, const PreviewRequest &r,
                           std::stop_token stop) {
-  return with_png_header(bytes, stop, [&](png_structp png, png_infop info) {
-    const auto width = png_get_image_width(png, info),
-               height = png_get_image_height(png, info);
-    const auto bits = png_get_bit_depth(png, info),
-               colour = png_get_color_type(png, info);
-    if (colour == PNG_COLOR_TYPE_PALETTE)
-      png_set_palette_to_rgb(png);
-    if (colour == PNG_COLOR_TYPE_GRAY && bits < 8)
-      png_set_expand_gray_1_2_4_to_8(png);
-    const bool transparent = png_get_valid(png, info, PNG_INFO_tRNS) != 0;
-    if (transparent)
-      png_set_tRNS_to_alpha(png);
-    const bool alpha = (colour & PNG_COLOR_MASK_ALPHA) || transparent;
-    const bool gray =
-        !(colour & PNG_COLOR_MASK_COLOR) && colour != PNG_COLOR_TYPE_PALETTE;
-    if (gray)
-      png_set_gray_to_rgb(png);
-    if (!alpha)
-      png_set_add_alpha(png, bits == 16 ? 65535 : 255, PNG_FILLER_AFTER);
-#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
-    if (bits == 16)
-      png_set_swap(png);
-#endif
-    const int passes = png_set_interlace_handling(png);
-    png_read_update_info(png, info);
-    const auto rowBytes = png_get_rowbytes(png, info);
-    if (rowBytes > 64ULL * 1024 * 1024)
-      throw skeletal::Failure(ErrorCode::ResourceLimit,
-                              "PNG scanline exceeds 64 MiB");
-    const auto component = bits == 16 ? 2U : 1U;
-    if (rowBytes != std::uint64_t(width) * 4 * component)
-      png_error(png, "Unexpected transformed row layout");
-    std::vector<png_byte> row(rowBytes);
-    QImage result(static_cast<int>(r.output_width),
-                  static_cast<int>(r.output_height),
-                  bits == 16 ? QImage::Format_RGBA64 : QImage::Format_RGBA8888);
-    if (result.isNull())
-      throw std::bad_alloc();
-    result.fill(Qt::transparent);
-    static constexpr unsigned xStart[]{0, 4, 0, 2, 0, 1, 0},
-        yStart[]{0, 0, 4, 0, 2, 0, 1};
-    static constexpr unsigned xStep[]{8, 8, 4, 4, 2, 2, 1},
-        yStep[]{8, 8, 8, 4, 4, 2, 2};
-    for (int pass = 0; pass < passes; ++pass)
-      for (std::uint64_t y = 0; y < height; ++y) {
-        preview_cancel(stop);
-        png_read_row(png, row.data(), nullptr);
-        if (passes > 1 &&
-            (y < yStart[pass] || (y - yStart[pass]) % yStep[pass]))
-          continue;
-        for (auto py = r.first_y(y); py < r.first_y(y + 1); ++py) {
-          auto *dst = result.scanLine(static_cast<int>(py));
-          for (std::uint64_t px = 0; px < r.output_width; ++px) {
-            const auto x = r.sx(px);
-            if (passes > 1 &&
-                (x < xStart[pass] || (x - xStart[pass]) % xStep[pass]))
-              continue;
-            std::memcpy(dst + px * 4 * component,
-                        row.data() + x * 4 * component, 4 * component);
-          }
-        }
-      }
-    png_read_end(png, nullptr);
-    return result;
-  });
+  PngPreviewState state(bytes, stop);
+  png_preview_init(state);
+  if (!png_prepare_preview_c(&state))
+    png_preview_throw(state);
+  if (state.rowBytes > 64ULL * 1024 * 1024)
+    throw skeletal::Failure(ErrorCode::ResourceLimit,
+                            "PNG scanline exceeds 64 MiB");
+  if (state.rowBytes != std::uint64_t(state.width) * 4 * state.component)
+    throw skeletal::Failure(ErrorCode::InvalidArgument,
+                            "PNG: Unexpected transformed row layout");
+  state.row.resize(state.rowBytes);
+  state.result = QImage(
+      static_cast<int>(r.output_width), static_cast<int>(r.output_height),
+      state.bitDepth == 16 ? QImage::Format_RGBA64 : QImage::Format_RGBA8888);
+  if (state.result.isNull())
+    throw std::bad_alloc();
+  state.result.fill(Qt::transparent);
+  state.dstBits = state.result.bits();
+  state.dstStride = state.result.bytesPerLine();
+  if (!png_decode_rows_c(&state, &r))
+    png_preview_throw(state);
+  return std::move(state.result);
 }
 // Native BMP/DIB rows: palettes and arbitrary contiguous bitfields, no full
 // QImage allocation. RLE BMP uses a bounded command stream below.

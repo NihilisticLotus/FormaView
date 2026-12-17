@@ -2,6 +2,7 @@
 #include "formaview/image_conversion.hpp"
 #include "formaview/scheduler.hpp"
 #include <QObject>
+#include <QPointer>
 #include <QRect>
 #include <QTimer>
 #include <QVariantMap>
@@ -133,19 +134,25 @@ signals:
 
 private:
   struct Pending;
+  struct SampleRequest;
+  struct PendingSample;
   struct Cache;
-  void load(const QString &, int, QStringList, bool preserveSample = false);
+  void load(const QString &, int, QStringList, bool preserveSample = false,
+            bool notifyAnimation = false);
+  bool hasPendingSample() const;
+  void cancelPendingSamples();
+  bool submitSample(const SampleRequest &request);
+  void applySample(double x, double y, int tileX, int tileY,
+                   const std::shared_ptr<const ImagePixels> &sourcePixels);
   void poll();
+  void pollOnce(const QPointer<ImageSession> &self);
   formaview::Scheduler scheduler_;
-  std::unique_ptr<Cache> cache_;
+  std::shared_ptr<Cache> cache_;
   QRect previewRegion_;
   QSize previewTarget_{2048, 2048};
-  std::optional<formaview::TaskHandle> sampleTask_;
-  std::shared_ptr<std::shared_ptr<ImagePixels>> sampleResult_;
-  std::shared_ptr<ImagePixels> sampleSource_;
-  quint64 sampleGeneration_{};
-  double sampleX_{}, sampleY_{};
-  int sampleTileX_{}, sampleTileY_{};
+  std::unique_ptr<PendingSample> activeSample_;
+  std::unique_ptr<SampleRequest> queuedSample_;
+  quint64 sampleSequence_{};
   bool samplePinRequested_{};
   std::vector<std::unique_ptr<Pending>> pending_;
   std::optional<formaview::TaskHandle> cleanup_;
@@ -163,6 +170,8 @@ private:
   int exportProgress_{};
   bool busy_{};
   bool refining_{};
+  bool polling_{};
+  bool pollPending_{};
   bool samplePinned_{};
   bool playing_{}, loop_{true}, loopOverride_{}, exporting_{};
   QString exportError_;

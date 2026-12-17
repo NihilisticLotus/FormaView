@@ -15820,6 +15820,48 @@ private slots:
     evidence_["screen_compatibility"] = observations;
   }
 
+  void imageViewSurvivesSessionDestruction() {
+#ifdef FORMAVIEW_IMAGE_UI
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto pngPath = dir.filePath("view-session-destroy.png");
+    QImage img(128, 96, QImage::Format_RGBA8888);
+    img.fill(QColor(40, 120, 200, 180));
+    QVERIFY(img.save(pngPath, "PNG"));
+
+    ImageView view;
+    view.setSize(QSizeF(320, 240));
+    auto session = std::make_unique<ImageSession>();
+    view.setSession(session.get());
+    session->open(pngPath);
+    QTRY_VERIFY_WITH_TIMEOUT(session->available() && !session->busy(), 5000);
+    QVERIFY(!view.imageRect().isEmpty());
+
+    // Destroying the session while still attached to ImageView must detach
+    // cleanly without null-dereferencing session_ during fit/imageRect/pick,
+    // including synchronously inside sessionChanged emitted from destroyed().
+    bool sawNullInsideSessionChanged = false;
+    bool sawEmptyRectInsideSessionChanged = false;
+    QObject::connect(&view, &ImageView::sessionChanged, &view, [&] {
+      sawNullInsideSessionChanged = (view.session() == nullptr);
+      sawEmptyRectInsideSessionChanged = view.imageRect().isEmpty();
+      view.fit();
+      QVERIFY(!view.pick(100, 100));
+    });
+    session.reset();
+    QCoreApplication::processEvents();
+    QVERIFY(sawNullInsideSessionChanged);
+    QVERIFY(sawEmptyRectInsideSessionChanged);
+    QVERIFY(view.session() == nullptr);
+    QVERIFY(view.imageRect().isEmpty());
+    view.fit();
+    QVERIFY(!view.pick(100, 100));
+    QVERIFY(!view.pinAt(100, 100));
+    view.setSize(QSizeF(400, 300));
+    QVERIFY(view.imageRect().isEmpty());
+#endif
+  }
+
   void cleanupTestCase() {
     if (const auto mem = formaview::process_memory()) {
       evidence_["working_set_bytes"] =
@@ -15878,7 +15920,7 @@ int main(int argc, char **argv) {
   QCoreApplication::setOrganizationName("FormaViewTests");
   QCoreApplication::setApplicationName("Desktop");
   if (workflowHeadless()) {
-    const QSet<QString> allowed{"modelAnimationCapability", "modelAnimationAvailability", "desktopQuickNavigation", "fileViewPreferenceCompatibility", "fileViewModes", "fileViewResetDuringIncubation", "iconAlignment", "quickExportWorkflow", "settingsDirtyLeaveCallbacks", "conversionEditorPlanBinding", "imageJobsCancelAndShutdown", "folderMenuIsolationAndPaths", "folderNavigationInteraction", "imageHistoryBeyondTwoPages", "preparedModelTreesTransferOwnership", "convertOnlyInputsAndFutureFormats", "abcGeometryCachePreview", "abcCurrentFrameExport", "filesPaneSplitterCanBeDraggedAndPersistsWidth"};
+    const QSet<QString> allowed{"modelAnimationCapability", "modelAnimationAvailability", "desktopQuickNavigation", "fileViewPreferenceCompatibility", "fileViewModes", "fileViewResetDuringIncubation", "iconAlignment", "quickExportWorkflow", "settingsDirtyLeaveCallbacks", "conversionEditorPlanBinding", "imageJobsCancelAndShutdown", "folderMenuIsolationAndPaths", "folderNavigationInteraction", "imageHistoryBeyondTwoPages", "preparedModelTreesTransferOwnership", "convertOnlyInputsAndFutureFormats", "abcGeometryCachePreview", "abcCurrentFrameExport", "filesPaneSplitterCanBeDraggedAndPersistsWidth", "imageViewSurvivesSessionDestruction"};
     auto selected = 0;
     const auto arguments = app.arguments();
     for (auto i = 1; i < arguments.size(); ++i) {

@@ -297,22 +297,46 @@ void ImageView::setSession(ImageSession *s) {
   if (s) {
     connect(s, &ImageSession::changed, this, &ImageView::refresh);
     connect(s, &ImageSession::displayChanged, this, &ImageView::refresh);
+    connect(s, &QObject::destroyed, this, [this] {
+      const QPointer<ImageView> self(this);
+      // Qt emits QObject::destroyed before clearing QPointer guards; clear
+      // session_ eagerly so slots invoked below never touch a dying session.
+      session_.clear();
+      previewTimer_.stop();
+      previous_.reset();
+      if (!renderError_.isEmpty()) {
+        renderError_.clear();
+        emit renderErrorChanged();
+        if (!self)
+          return;
+      }
+      emit sessionChanged();
+      if (!self)
+        return;
+      update();
+    });
   }
+  const QPointer<ImageView> self(this);
   refresh();
-  emit sessionChanged();
+  if (self)
+    emit sessionChanged();
 }
 void ImageView::refresh() {
+  const QPointer<ImageView> self(this);
   const auto next = session_ ? session_->pixels() : nullptr;
   const bool different = !next || !previous_ || next->path != previous_->path;
-  if (next != previous_ && !renderError_.isEmpty()) {
-    renderError_.clear();
-    emit renderErrorChanged();
-  }
+  const bool clearError = next != previous_ && !renderError_.isEmpty();
   previous_ = next;
   previewTimer_.start();
   if (different) {
     fit_ = true;
     actual_ = false;
+  }
+  if (clearError) {
+    renderError_.clear();
+    emit renderErrorChanged();
+    if (!self)
+      return;
   }
   if (fit_)
     fit();
@@ -322,16 +346,18 @@ void ImageView::fit() {
   fit_ = true;
   actual_ = false;
   pan_ = {};
-  if (previous_) {
+  if (previous_ && session_) {
     const auto display = session_->display()["displayWindow"].toBool();
     const auto w = !previous_->previewFull.isEmpty()
                        ? (display ? previous_->previewDisplayWindow
                                   : previous_->logicalWindow())
                    : display ? previous_->source.display_window
                              : previous_->source.data_window;
-    zoom_ = std::max(.0001, std::min(width() / static_cast<double>(w.width),
-                                     height() / static_cast<double>(w.height)) *
-                                .92);
+    if (w.width > 0 && w.height > 0) {
+      zoom_ = std::max(.0001, std::min(width() / static_cast<double>(w.width),
+                                       height() / static_cast<double>(w.height)) *
+                                  .92);
+    }
   }
   emit viewChanged();
   update();
@@ -372,16 +398,14 @@ void ImageView::zoomAt(double factor, double x, double y) {
   update();
 }
 QRectF ImageView::imageRect() const {
-  if (!previous_)
+  if (!previous_ || !session_)
     return {};
   const auto data = previous_->logicalWindow();
+  const auto useDisplay = session_->display()["displayWindow"].toBool();
   const auto w = !previous_->previewFull.isEmpty()
-                     ? (session_->display()["displayWindow"].toBool()
-                            ? previous_->previewDisplayWindow
-                            : data)
-                 : session_->display()["displayWindow"].toBool()
-                     ? previous_->source.display_window
-                     : data;
+                     ? (useDisplay ? previous_->previewDisplayWindow : data)
+                 : useDisplay ? previous_->source.display_window
+                              : data;
   const auto x = (static_cast<double>(data.x) - static_cast<double>(w.x) -
                   static_cast<double>(w.width) / 2) *
                  zoom_;
@@ -403,10 +427,13 @@ bool ImageView::pinAt(double x, double y) { return pickAt(x, y, true); }
 bool ImageView::pickAt(double x, double y, bool pin) {
   if (!previous_ || !session_ || session_->busy() ||
       !session_->error().isEmpty() || !std::isfinite(x) || !std::isfinite(y) ||
+      !std::isfinite(zoom_) || zoom_ <= 0 ||
       x < 0 || y < 0 || x >= width() || y >= height())
     return false;
   const auto r = imageRect();
   const auto w = previous_->logicalWindow();
+  if (w.width == 0 || w.height == 0)
+    return false;
   auto px = (x - r.x()) / zoom_, py = (y - r.y()) / zoom_;
   int tx = 0, ty = 0;
   if (session_->display()["tiled"].toBool()) {
@@ -420,11 +447,17 @@ bool ImageView::pickAt(double x, double y, bool pin) {
   if (px < 0 || py < 0 || px >= static_cast<double>(w.width) ||
       py >= static_cast<double>(w.height))
     return false;
-  session_->sample(std::floor(px) + static_cast<double>(w.x),
-                   std::floor(py) + static_cast<double>(w.y), tx, ty);
-  if (pin)
-    session_->setSamplePinned(true);
-  return session_->pixel().value("valid").toBool();
+  const QPointer<ImageSession> session = session_;
+  session->sample(std::floor(px) + static_cast<double>(w.x),
+                  std::floor(py) + static_cast<double>(w.y), tx, ty);
+  if (!session)
+    return false;
+  if (pin) {
+    session->setSamplePinned(true);
+    if (!session)
+      return false;
+  }
+  return session->pixel().value("valid").toBool();
 }
 void ImageView::geometryChange(const QRectF &now, const QRectF &old) {
   QQuickRhiItem::geometryChange(now, old);

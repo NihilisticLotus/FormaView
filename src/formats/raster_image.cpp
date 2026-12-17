@@ -527,10 +527,11 @@ RasterFile RasterFile::open(const std::filesystem::path &path, Limits limits,
         wide = std::as_const(p->bytes)[24] == 16;
         alpha = (colour & 4) != 0;
         for (qsizetype at = 8; at + 12 <= p->bytes.size();) {
+          cancel(stop);
           const auto n = qFromBigEndian<quint32>(p->bytes.constData() + at);
           if (std::uint64_t(n) + 12 > std::uint64_t(p->bytes.size() - at))
             invalid("Truncated PNG chunk");
-          if (p->bytes.mid(at + 4, 4) == "tRNS")
+          if (std::memcmp(p->bytes.constData() + at + 4, "tRNS", 4) == 0)
             alpha = true;
           at += qsizetype(n) + 12;
         }
@@ -716,11 +717,13 @@ ImageSubresource RasterFile::decode_preview(std::size_t entry,
                    static_cast<int>(r.output_height), QImage::Format_RGBA8888);
     if (sampled.isNull())
       throw std::bad_alloc();
-    for (std::uint64_t y = 0; y < r.output_height; ++y)
+    for (std::uint64_t y = 0; y < r.output_height; ++y) {
+      cancel(stop);
       for (std::uint64_t x = 0; x < r.output_width; ++x)
         std::memcpy(
             sampled.scanLine(static_cast<int>(y)) + x * 4,
             image.constScanLine(static_cast<int>(r.sy(y))) + r.sx(x) * 4, 4);
+    }
     image = std::move(sampled);
   }
   if (image.size() != QSize(static_cast<int>(r.output_width),

@@ -14,18 +14,22 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
 #include <QtEndian>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
+#include <thread>
 #include <windows.h>
 
 #include <psapi.h>
@@ -652,6 +656,535 @@ QJsonObject regression(const QString &directory) {
   }
   require(last.expired(), "Clear releases retained upload/source storage");
   ++cases;
+  // Additional stability, reentrancy, cancellation, and lifecycle regressions.
+  {
+    const auto awaitSample = [](auto &&predicate, int timeoutMs = 15000) {
+      QElapsedTimer clock;
+      clock.start();
+      while (!predicate() && clock.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+      }
+      require(predicate(), "Timed out waiting for async sample state");
+    };
+    const auto writeBytes = [](const QString &path, const void *data,
+                               std::size_t size) {
+      QFile out(path);
+      require(out.open(QIODevice::WriteOnly), "Open stability fixture");
+      require(out.write(static_cast<const char *>(data),
+                        static_cast<qint64>(size)) ==
+                  static_cast<qint64>(size),
+              "Write stability fixture");
+    };
+    const auto makeTransparentPng = [&](const QString &path, int w, int h,
+                                        int baseR, int baseG, int baseB,
+                                        int baseA) {
+      ImageSubresource src;
+      src.data_window = src.display_window = {0, 0, static_cast<std::uint64_t>(w),
+                                              static_cast<std::uint64_t>(h)};
+      const std::size_t count = static_cast<std::size_t>(w) * h;
+      const std::array<int, 4> bases{baseR, baseG, baseB, baseA};
+      const std::array<const char *, 4> channelNames{"R", "G", "B", "A"};
+      for (std::size_t c = 0; c < 4; ++c) {
+        Buffer buf;
+        buf.scalar = ScalarType::UInt8;
+        buf.element_count = count;
+        buf.bytes.resize(count);
+        for (int y = 0; y < h; ++y)
+          for (int x = 0; x < w; ++x) {
+            const int v = c == 3 ? ((x + y) % 17 == 0 ? 0 : (bases[c] + (x & 31)) % 256)
+                                 : (bases[c] + (x & 63) + ((y & 31) << 1)) % 256;
+            buf.bytes[static_cast<std::size_t>(y) * w + x] =
+                static_cast<std::byte>(v);
+          }
+        src.channels.push_back({channelNames[c], std::move(buf),
+                                SampleEncoding::UNorm});
+      }
+      RasterEncodeOptions opt;
+      opt.target = RasterTarget::Png;
+      opt.alpha = AlphaMode::Straight;
+      opt.compression = 1;
+      const auto encoded = encode_raster(src, opt);
+      writeBytes(path, encoded.data(), encoded.size());
+    };
+    const auto expectedPngChannel = [](int x, int y, int base, bool isAlpha) {
+      return isAlpha ? ((x + y) % 17 == 0 ? 0 : (base + (x & 31)) % 256)
+                     : (base + (x & 63) + ((y & 31) << 1)) % 256;
+    };
+    const auto makeJpeg = [&](const QString &path, int w, int h) {
+      ImageSubresource src;
+      src.data_window = src.display_window = {0, 0, static_cast<std::uint64_t>(w),
+                                              static_cast<std::uint64_t>(h)};
+      const std::size_t count = static_cast<std::size_t>(w) * h;
+      const std::array<const char *, 3> channelNames{"R", "G", "B"};
+      for (std::size_t c = 0; c < 3; ++c) {
+        Buffer buf;
+        buf.scalar = ScalarType::UInt8;
+        buf.element_count = count;
+        buf.bytes.resize(count);
+        for (int y = 0; y < h; ++y)
+          for (int x = 0; x < w; ++x)
+            buf.bytes[static_cast<std::size_t>(y) * w + x] =
+                static_cast<std::byte>((x * (c + 1) + y * 3 + c * 40) % 256);
+        src.channels.push_back({channelNames[c], std::move(buf),
+                                SampleEncoding::UNorm});
+      }
+      RasterEncodeOptions opt;
+      opt.target = RasterTarget::Jpeg;
+      opt.alpha = AlphaMode::Absent;
+      opt.quality = 80;
+      const auto encoded = encode_raster(src, opt);
+      writeBytes(path, encoded.data(), encoded.size());
+    };
+    const auto makeTwoEntryIco = [&](const QString &path, const QString &png1,
+                                     const QString &png2) {
+      QFile f1(png1), f2(png2);
+      require(f1.open(QIODevice::ReadOnly) && f2.open(QIODevice::ReadOnly),
+              "Read ICO PNG payloads");
+      const auto b1 = f1.readAll(), b2 = f2.readAll();
+      QByteArray ico(6 + 32, '\0');
+      qToLittleEndian<quint16>(0, ico.data() + 0);
+      qToLittleEndian<quint16>(1, ico.data() + 2);
+      qToLittleEndian<quint16>(2, ico.data() + 4);
+      const auto putEntry = [&](int idx, quint8 dim, quint32 size,
+                                quint32 offset) {
+        char *e = ico.data() + 6 + idx * 16;
+        e[0] = static_cast<char>(dim);
+        e[1] = static_cast<char>(dim);
+        qToLittleEndian<quint16>(1, e + 4);
+        qToLittleEndian<quint16>(32, e + 6);
+        qToLittleEndian<quint32>(size, e + 8);
+        qToLittleEndian<quint32>(offset, e + 12);
+      };
+      putEntry(0, 16, static_cast<quint32>(b1.size()), 38);
+      putEntry(1, 32, static_cast<quint32>(b2.size()),
+               static_cast<quint32>(38 + b1.size()));
+      ico.append(b1);
+      ico.append(b2);
+      writeBytes(path, ico.constData(), static_cast<std::size_t>(ico.size()));
+    };
+    const QString png1024A = temp.filePath("transparent-1024-a.png");
+    const QString png1024B = temp.filePath("transparent-1024-b.png");
+    const QString largePngA = temp.filePath("large-transparent-a.png");
+    const QString largePngB = temp.filePath("large-transparent-b.png");
+    const QString largeJpg = temp.filePath("large-sample.jpg");
+    const QString smallPng16 = temp.filePath("ico16.png");
+    const QString smallPng32 = temp.filePath("ico32.png");
+    const QString multiIco = temp.filePath("multi.ico");
+    const QString animGif = temp.filePath("anim-disposal.gif");
+    const QString animWebp =
+        QFileInfo(QString::fromUtf8(__FILE__))
+            .dir()
+            .filePath("fixtures/preview-animation.webp");
+    makeTransparentPng(png1024A, 1024, 1024, 30, 80, 140, 120);
+    makeTransparentPng(png1024B, 1024, 1024, 170, 40, 20, 180);
+    makeTransparentPng(largePngA, 3072, 2304, 10, 60, 110, 90);
+    makeTransparentPng(largePngB, 3072, 2304, 200, 10, 50, 210);
+    makeJpeg(largeJpg, 2560, 1920);
+    makeTransparentPng(smallPng16, 16, 16, 15, 25, 35, 200);
+    makeTransparentPng(smallPng32, 32, 32, 115, 125, 135, 150);
+    makeTwoEntryIco(multiIco, smallPng16, smallPng32);
+    const auto gifBytes = QByteArray::fromBase64(QByteArrayLiteral(
+        "R0lGODlhBAADAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwECAAAh+QQEAwAAA"
+        "CwAAAAABAADAAAICAABCBxIUGBAACH5BAUHAAAALAAAAAAEAAMAgQAAAAD/AAAAAAAAAA"
+        "gLAAEIFBggwECBAQEAIfkECQsAAAAsAAAAAAMAAgCBAAAAAAD/AAAAAAAACAcAAwAYODA"
+        "gADs="));
+    writeBytes(animGif, gifBytes.constData(),
+               static_cast<std::size_t>(gifBytes.size()));
+
+    // 1. Repeated open of the same 1024x1024 transparent PNG and A/B/A cycles.
+    {
+      ImageSession pngSession;
+      for (int i = 0; i < 30; ++i) {
+        pngSession.open(png1024A);
+        waitFor(pngSession);
+        require(pngSession.error().isEmpty() && pngSession.path() == png1024A &&
+                    pngSession.pixels()->previewFull == QSize(1024, 1024),
+                "Repeated 1024x1024 PNG open failed");
+      }
+      const auto first1024 = pngSession.pixels();
+      pngSession.open(png1024B);
+      waitFor(pngSession);
+      require(pngSession.path() == png1024B && pngSession.error().isEmpty(),
+              "1024x1024 PNG switch to B");
+      pngSession.open(png1024A);
+      waitFor(pngSession);
+      require(pngSession.path() == png1024A &&
+                  pngSession.pixels() == first1024,
+              "1024x1024 PNG A/B/A cache reuse");
+      pngSession.clear();
+      pngSession.open(png1024A);
+      waitFor(pngSession);
+      require(pngSession.path() == png1024A && pngSession.error().isEmpty(),
+              "1024x1024 PNG reopen after clear");
+      ++cases;
+    }
+
+    // 2. Reentrancy from changed, displayChanged, animationChanged, pixelChanged,
+    //    including nested processEvents and synchronous destruction in a slot.
+    {
+      ImageSession s;
+      int stage = 0;
+      QObject::connect(&s, &ImageSession::changed, &s, [&] {
+        if (s.busy())
+          return;
+        if (stage == 0 && s.path() == png1024A) {
+          stage = 1;
+          s.open(png1024B);
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+        } else if (stage == 1 && s.path() == png1024B) {
+          stage = 2;
+          s.open(png1024A);
+        }
+      });
+      s.open(png1024A);
+      waitFor(s);
+      require(stage == 2 && s.path() == png1024A && s.error().isEmpty(),
+              "Multi-hop open inside changed signal");
+      ++cases;
+    }
+    {
+      ImageSession s;
+      bool switched = false;
+      QObject::connect(&s, &ImageSession::displayChanged, &s, [&] {
+        if (!switched && s.path() == png1024A) {
+          switched = true;
+          s.open(png1024B);
+        }
+      });
+      s.open(png1024A);
+      waitFor(s);
+      require(switched && s.path() == png1024B && s.error().isEmpty(),
+              "Switch inside displayChanged signal");
+      ++cases;
+    }
+    {
+      ImageSession s;
+      bool switched = false;
+      QObject::connect(&s, &ImageSession::animationChanged, &s, [&] {
+        if (!switched && s.animated() && s.path() == animGif) {
+          switched = true;
+          s.open(png1024A);
+        }
+      });
+      s.open(animGif);
+      waitFor(s);
+      require(switched && !s.animated() && s.path() == png1024A &&
+                  s.error().isEmpty(),
+              "Switch inside animationChanged signal");
+      ++cases;
+    }
+    {
+      ImageSession s;
+      bool refined = false, cleared = false;
+      QObject::connect(&s, &ImageSession::changed, &s, [&] {
+        if (s.busy() || s.refining())
+          return;
+        if (!refined && s.path() == largePngA) {
+          refined = true;
+          s.viewport(QRect(100, 100, 512, 512), QSize(512, 512));
+        } else if (refined && !cleared && s.available() &&
+                   s.pixels()->previewRegion == QRect(100, 100, 512, 512)) {
+          cleared = true;
+          s.clear();
+        }
+      });
+      s.open(largePngA);
+      QElapsedTimer deadline;
+      deadline.start();
+      while (!cleared && deadline.elapsed() < 15000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+      }
+      require(refined && cleared && !s.available() && !s.busy(),
+              "Reentrant viewport and clear inside changed signal");
+      ++cases;
+    }
+    {
+      ImageSession s;
+      s.open(largePngA);
+      waitFor(s);
+      bool chained = false;
+      bool secondValid = false;
+      QObject::connect(&s, &ImageSession::pixelChanged, &s, [&] {
+        if (!s.pixel().value("valid").toBool())
+          return;
+        if (!chained && s.pixel().value("x").toInt() == 17) {
+          chained = true;
+          s.sample(2900, 2100);
+        } else if (chained && s.pixel().value("x").toInt() == 2900) {
+          secondValid = true;
+        }
+      });
+      s.sample(17, 29);
+      awaitSample([&] { return secondValid; });
+      const auto srcRows = s.pixel().value("source").toList();
+      require(chained && secondValid && srcRows.size() == 4 &&
+                  srcRows[0].toMap().value("source").toInt() ==
+                      expectedPngChannel(2900, 2100, 10, false) &&
+                  srcRows[3].toMap().value("source").toInt() ==
+                      expectedPngChannel(2900, 2100, 90, true),
+              "Reentrant sample from pixelChanged must decode fresh target");
+      ++cases;
+    }
+    {
+      auto *victimA = new ImageSession();
+      QPointer<ImageSession> guardA(victimA);
+      QObject::connect(victimA, &ImageSession::changed, victimA, [&] {
+        if (guardA && !guardA->busy() && guardA->available())
+          delete guardA.data();
+      });
+      victimA->open(png1024A);
+      QElapsedTimer deadline;
+      deadline.start();
+      while (guardA && deadline.elapsed() < 10000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+      }
+      require(!guardA, "ImageSession self-destruction inside changed()");
+
+      auto *victimB = new ImageSession();
+      QPointer<ImageSession> guardB(victimB);
+      victimB->open(largePngA);
+      waitFor(*victimB);
+      QObject::connect(victimB, &ImageSession::pixelChanged, victimB, [&] {
+        if (guardB && guardB->pixel().value("valid").toBool())
+          delete guardB.data();
+      });
+      victimB->sample(400, 500);
+      deadline.restart();
+      while (guardB && deadline.elapsed() < 10000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+      }
+      require(!guardB, "ImageSession self-destruction inside pixelChanged()");
+      ++cases;
+    }
+
+    // 3. Rapid consecutive sample() burst, mouse-sweep coalescing, and sample
+    //    during open(), viewport(), clear().
+    {
+      ImageSession s;
+      s.open(largePngA);
+      waitFor(s);
+      for (int i = 0; i < 150; ++i) {
+        s.sample(10 + i * 17, 20 + i * 13);
+        if (i % 10 == 0)
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+      }
+      const int finalX = 2501, finalY = 1803;
+      s.sample(finalX, finalY);
+      awaitSample([&] {
+        return s.pixel().value("valid").toBool() &&
+               s.pixel().value("x").toInt() == finalX &&
+               s.pixel().value("y").toInt() == finalY;
+      });
+      const auto rows = s.pixel().value("source").toList();
+      require(rows.size() == 4 &&
+                  rows[0].toMap().value("source").toInt() ==
+                      expectedPngChannel(finalX, finalY, 10, false) &&
+                  rows[3].toMap().value("source").toInt() ==
+                      expectedPngChannel(finalX, finalY, 90, true),
+              "Rapid mouse-sweep sampling converged to exact final pixel");
+
+      // Switch image while async sample is in flight: stale A sample must never
+      // commit onto B.
+      s.sample(120, 140);
+      s.setSamplePinned(true);
+      s.open(largePngB);
+      waitFor(s);
+      QElapsedTimer settle;
+      settle.start();
+      while (settle.elapsed() < 80) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+      }
+      require(s.path() == largePngB && !s.pixel().value("valid").toBool() &&
+                  !s.samplePinned(),
+              "In-flight sample from old image must not leak after open()");
+      s.sample(120, 140);
+      awaitSample([&] { return s.pixel().value("valid").toBool(); });
+      const auto rowsB = s.pixel().value("source").toList();
+      require(rowsB[0].toMap().value("source").toInt() ==
+                  expectedPngChannel(120, 140, 200, false),
+              "Sample after image switch reads new image pixels");
+
+      // viewport() while async sample is in flight (unchanged file preserves sample).
+      s.sample(900, 700);
+      s.setSamplePinned(true);
+      s.viewport(QRect(700, 500, 512, 512), QSize(512, 512));
+      waitFor(s);
+      awaitSample([&] { return s.samplePinned(); });
+      require(s.pixel().value("x").toInt() == 900 &&
+                  s.pixel().value("y").toInt() == 700 &&
+                  s.pixel().value("source").toList()[0].toMap().value("source").toInt() ==
+                      expectedPngChannel(900, 700, 200, false),
+              "viewport() during sample preserves exact source sample");
+
+      // viewport() while async sample is in flight when file on disk changes:
+      // stale sample must be invalidated when new sourceStamp arrives.
+      s.open(largePngA);
+      waitFor(s);
+      s.sample(300, 300);
+      s.setSamplePinned(true);
+      makeTransparentPng(largePngA, 3072, 2304, 150, 150, 150, 250);
+      s.viewport(QRect(200, 200, 512, 512), QSize(512, 512));
+      waitFor(s);
+      settle.restart();
+      while (settle.elapsed() < 80) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+      }
+      require(!s.samplePinned() && !s.pixel().value("valid").toBool(),
+              "Replaced file during viewport invalidates stale sample");
+
+      // clear() while async sample is in flight.
+      s.open(largePngB);
+      waitFor(s);
+      s.sample(800, 800);
+      s.setSamplePinned(true);
+      s.clear();
+      settle.restart();
+      while (settle.elapsed() < 80) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+      }
+      require(!s.available() && !s.busy() && !s.samplePinned() &&
+                  !s.pixel().value("valid").toBool(),
+              "clear() during sample discards late sample result");
+      ++cases;
+    }
+
+    // 4. Destroy ImageSession while background tasks are actively running
+    //    (open, sample, viewport, exportFrames, clear).
+    {
+      for (int iter = 0; iter < 4; ++iter) {
+        {
+          ImageSession s;
+          s.open(largePngB);
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        {
+          ImageSession s;
+          s.open(largePngB);
+          waitFor(s);
+          s.sample(500 + iter * 50, 600 + iter * 40);
+          s.viewport(QRect(400, 400, 600, 600), QSize(600, 600));
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        {
+          ImageSession s;
+          s.open(animGif);
+          waitFor(s);
+          s.exportFrames(temp.filePath(QString("gif-cancel-%1").arg(iter)),
+                         "f-", "overwrite");
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        {
+          ImageSession s;
+          s.open(animWebp);
+          waitFor(s);
+          s.exportFrames(temp.filePath(QString("webp-cancel-%1").arg(iter)),
+                         "w-", "overwrite");
+          s.clear();
+        }
+      }
+      ++cases;
+    }
+
+    // 5. Multi-format (large JPEG, multi-frame GIF, animated WebP, multi-entry
+    //    ICO) rapid switching + sampling + safe libpng/libjpeg cancellation &
+    //    error handling.
+    {
+      ImageSession s;
+      s.open(largeJpg);
+      waitFor(s);
+      require(s.error().isEmpty() && s.pixels()->previewFull == QSize(2560, 1920),
+              "Large JPEG open");
+      s.sample(1200, 900);
+      s.viewport(QRect(1000, 800, 512, 512), QSize(512, 512));
+      waitFor(s);
+      awaitSample([&] { return s.pixel().value("valid").toBool(); });
+
+      s.open(multiIco);
+      waitFor(s);
+      require(s.error().isEmpty() && s.subresourceCount() == 2,
+              "Multi-entry ICO subresources");
+      s.selectSubresource(1);
+      s.selectSubresource(0);
+      s.selectSubresource(1);
+      waitFor(s);
+      require(s.error().isEmpty() && s.selected() == 1 &&
+                  s.pixels()->previewFull == QSize(32, 32),
+              "Rapid subresource switch settles on latest");
+
+      for (const QString &anim : {animGif, animWebp}) {
+        s.open(anim);
+        waitFor(s);
+        require(s.error().isEmpty() && s.animated() && s.frameCount() == 3,
+                "Animated fixture loaded");
+        for (int i = 0; i < 12; ++i) {
+          s.seekFrame(i % 3);
+          s.sample(i % 3, i % 2);
+        }
+        waitFor(s);
+        require(s.error().isEmpty() && s.frame() == 2,
+                "Rapid animation seek settled cleanly");
+      }
+
+      const Limits previewLimits{512ULL * 1024 * 1024, 512ULL * 1024 * 1024,
+                                 INT_MAX, 65536, 256, true};
+      for (const QString &file : {largePngB, largeJpg}) {
+        auto doc = ImageDocument::open(
+            std::filesystem::path(file.toStdWString()), previewLimits);
+        std::stop_source stop;
+        std::atomic<bool> started{false};
+        std::thread canceller([&] {
+          while (!started.load(std::memory_order_acquire))
+            std::this_thread::yield();
+          stop.request_stop();
+        });
+        try {
+          started.store(true, std::memory_order_release);
+          static_cast<void>(
+              doc.decode_preview(0, {0, 0, 2048, 1536, 1024, 768},
+                                 stop.get_token()));
+        } catch (const skeletal::Failure &e) {
+          require(e.error.code == ErrorCode::Cancelled,
+                  "Mid-decode cancellation must report Cancelled");
+        }
+        canceller.join();
+      }
+      const QString badPng = temp.filePath("truncated.png");
+      const QString badJpg = temp.filePath("truncated.jpg");
+      {
+        QFile f(png1024A);
+        require(f.open(QIODevice::ReadOnly), "Read PNG for truncation");
+        const auto partial = f.read(128);
+        writeBytes(badPng, partial.constData(),
+                   static_cast<std::size_t>(partial.size()));
+      }
+      {
+        QFile f(largeJpg);
+        require(f.open(QIODevice::ReadOnly), "Read JPEG for truncation");
+        const auto partial = f.read(256);
+        writeBytes(badJpg, partial.constData(),
+                   static_cast<std::size_t>(partial.size()));
+      }
+      for (const QString &corrupt : {badPng, badJpg}) {
+        bool rejected = false;
+        try {
+          auto doc = ImageDocument::open(
+              std::filesystem::path(corrupt.toStdWString()), previewLimits);
+          static_cast<void>(doc.decode_preview(0, {0, 0, 1, 1, 1, 1}));
+        } catch (const skeletal::Failure &) {
+          rejected = true;
+        }
+        require(rejected, "Truncated PNG/JPEG must reject cleanly");
+      }
+      ++cases;
+    }
+  }
   return {{"passed", true},
           {"cases", cases},
           {"gui_paint_verified", false},
@@ -771,6 +1304,194 @@ QJsonObject benchmark(const QString &directory) {
 int main(int argc, char **argv) {
   QCoreApplication app(argc, argv);
   try {
+    if ((argc == 2 || argc == 3) && app.arguments()[1] == "--stability-stress") {
+      QTemporaryDir dir;
+      require(dir.isValid(), "Create stability stress temp dir");
+      const auto makePng = [](const QString &path, int w, int h, int seed) {
+        QImage img(w, h, QImage::Format_RGBA8888);
+        for (int y = 0; y < h; ++y) {
+          auto *row = img.scanLine(y);
+          for (int x = 0; x < w; ++x) {
+            row[x * 4 + 0] = static_cast<uchar>((x + seed) & 255);
+            row[x * 4 + 1] = static_cast<uchar>((y + seed * 3) & 255);
+            row[x * 4 + 2] = static_cast<uchar>(((x ^ y) + seed) & 255);
+            row[x * 4 + 3] = static_cast<uchar>((x + y) % 19 == 0 ? 0 : 180);
+          }
+        }
+        require(img.save(path, "PNG", 90), "Save stress PNG");
+      };
+      QString png1024A = argc == 3 ? app.arguments()[2] : QString{};
+      if (png1024A.isEmpty() || !QFileInfo::exists(png1024A)) {
+        png1024A = dir.filePath("stress-1024-a.png");
+        makePng(png1024A, 1024, 1024, 11);
+      }
+      const QString png1024B = dir.filePath("stress-1024-b.png");
+      const QString largePng = dir.filePath("stress-large-3072.png");
+      const QString jpgFile = dir.filePath("stress-2560.jpg");
+      const QString gifFile = dir.filePath("stress-anim.gif");
+      const QString webpFile =
+          QFileInfo(QString::fromUtf8(__FILE__))
+              .dir()
+              .filePath("fixtures/preview-animation.webp");
+      makePng(png1024B, 1024, 1024, 77);
+      {
+        QImage base(png1024A);
+        require(!base.isNull() &&
+                    base.convertToFormat(QImage::Format_RGBA8888)
+                        .scaled(3072, 3072)
+                        .save(largePng, "PNG", 90),
+                "Prepare large stress PNG");
+        require(base.convertToFormat(QImage::Format_RGB888)
+                    .scaled(2560, 1920)
+                    .save(jpgFile, "JPEG", 80),
+                "Prepare stress JPEG");
+      }
+      {
+        QFile out(gifFile);
+        const auto gifBytes = QByteArray::fromBase64(QByteArrayLiteral(
+            "R0lGODlhBAADAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwECAAAh+QQEA"
+            "wAAACwAAAAABAADAAAICAABCBxIUGBAACH5BAUHAAAALAAAAAAEAAMAgQAAAAD/AA"
+            "AAAAAAAAgLAAEIFBggwECBAQEAIfkECQsAAAAsAAAAAAMAAgCBAAAAAAD/AAAAAAA"
+            "ACAcAAwAYODAgADs="));
+        require(out.open(QIODevice::WriteOnly) &&
+                    out.write(gifBytes) == gifBytes.size(),
+                "Write stress GIF");
+      }
+      const std::array<QString, 5> files{png1024A, png1024B, largePng, gifFile,
+                                         webpFile};
+      int totalSwitches = 0;
+      int totalSamples = 0;
+      ImageSession session;
+      bool reenterEnabled = false;
+      int reenterCount = 0;
+      QObject::connect(&session, &ImageSession::changed, &session, [&] {
+        if (reenterEnabled && !session.busy() && reenterCount < 40) {
+          ++reenterCount;
+          session.open(files[static_cast<std::size_t>(reenterCount) %
+                             files.size()]);
+          ++totalSwitches;
+        }
+      });
+      reenterEnabled = true;
+      for (int i = 0; i < 1500; ++i) {
+        if (i % 5 == 0)
+          session.open(png1024A);
+        else
+          session.open(files[static_cast<std::size_t>(i) % files.size()]);
+        ++totalSwitches;
+        if (i % 97 == 0)
+          session.clear();
+        if (i % 7 == 0)
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+      }
+      reenterEnabled = false;
+      session.open(png1024A);
+      ++totalSwitches;
+      waitFor(session);
+      require(session.error().isEmpty() && session.path() == png1024A,
+              "Stress phase A settled on 1024x1024 PNG");
+
+      for (int round = 0; round < 20; ++round) {
+        session.open(png1024A);
+        ++totalSwitches;
+        waitFor(session);
+        require(session.error().isEmpty(), "Stress 1024 PNG");
+        for (int i = 0; i < 80; ++i) {
+          session.sample((i * 13 + round) % 1024, (i * 17 + round) % 1024);
+          ++totalSamples;
+        }
+        session.open(largePng);
+        ++totalSwitches;
+        waitFor(session);
+        require(session.error().isEmpty(), "Stress large PNG");
+        for (int i = 0; i < 80; ++i) {
+          session.sample((i * 29 + round) % 3072, (i * 23 + round) % 3072);
+          ++totalSamples;
+          if (i == 20)
+            session.viewport(QRect(100, 100, 640, 640), QSize(640, 640));
+          if (i % 10 == 0)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+        }
+        session.open(round % 2 ? jpgFile : webpFile);
+        ++totalSwitches;
+        if (round % 3 == 0) {
+          session.sample(10, 10);
+          ++totalSamples;
+          session.open(gifFile);
+          ++totalSwitches;
+        }
+        if (round % 4 == 0) {
+          session.clear();
+          ++totalSwitches;
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+      }
+      for (int i = 0; i < 1500; ++i) {
+        session.open(files[static_cast<std::size_t>(i) % files.size()]);
+        ++totalSwitches;
+        session.sample(i % 1024, (i * 7) % 1024);
+        ++totalSamples;
+        if (i % 15 == 0)
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+      }
+      session.open(png1024A);
+      ++totalSwitches;
+      waitFor(session);
+      require(session.error().isEmpty() && session.path() == png1024A,
+              "Stress phase C settled cleanly");
+      for (int i = 0; i < 16; ++i) {
+        ImageSession transient;
+        transient.open(i % 2 ? largePng : png1024A);
+        if (i % 3 == 0)
+          waitFor(transient);
+        transient.sample(100 + i * 11, 200 + i * 13);
+        ++totalSamples;
+        if (i % 2 == 0)
+          transient.viewport(QRect(50, 50, 400, 400), QSize(400, 400));
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
+      }
+      std::cout << "Stability stress passed: switches=" << totalSwitches
+                << " samples=" << totalSamples << std::endl;
+      return 0;
+    }
+    if (argc == 3 && app.arguments()[1] == "--sample-stress") {
+      QTemporaryDir dir;
+      const QString original = app.arguments()[2];
+      const QString large = dir.filePath("large.png");
+      QImage image(original);
+      require(dir.isValid() && !image.isNull() && image.scaled(3072,3072).save(large), "Prepare large test");
+      ImageSession session;
+      for (int round = 0; round < 12; ++round) {
+        session.open(original);
+        waitFor(session);
+        require(session.error().isEmpty(), "Original load");
+        for (int i = 0; i < 500; ++i)
+          session.sample(i % image.width(), i % image.height());
+        session.open(large);
+        waitFor(session);
+        require(session.error().isEmpty(), "Large load");
+        for (int i = 0; i < 500; ++i) {
+          session.sample(i, 2500 + i);
+          QElapsedTimer elapsed;
+          elapsed.start();
+          do {
+            QCoreApplication::processEvents();
+          } while (elapsed.nsecsElapsed() < (i % 40 + 1) * 50000);
+        }
+        if (round % 2) {
+          QElapsedTimer elapsed;
+          elapsed.start();
+          while (!session.pixel().value("valid").toBool() && elapsed.elapsed() < 5000) {
+            QCoreApplication::processEvents();
+            QThread::msleep(1);
+          }
+          require(session.pixel().value("valid").toBool() && session.pixel().value("x").toInt() == 499, "Latest sample");
+        }
+        session.clear();
+        std::cout << "round " << round << std::endl;
+      }
+      return 0;
+    }
     if (argc == 4 && app.arguments()[1] == "--gif-preview-samples") {
       QJsonArray frames;
       for (const auto &file :

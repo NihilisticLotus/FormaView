@@ -144,7 +144,9 @@ std::vector<std::byte> encode_texture_crop(const ImageDocument &document,
     std::size_t entry, ImageWindow rect, ImageTarget target, Limits limits,
     std::stop_token stop) {
   const auto &description = document.description();
-  const auto full = description.subresources.at(entry).data_window;
+  if (entry >= description.subresources.size())
+    invalid("Crop subresource out of range");
+  const auto full = description.subresources[entry].data_window;
   if (rect.x < 0 || rect.y < 0 || !rect.width || !rect.height ||
       rect.width > full.width || rect.height > full.height ||
       static_cast<std::uint64_t>(rect.x) > full.width - rect.width ||

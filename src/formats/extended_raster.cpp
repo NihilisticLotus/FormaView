@@ -683,12 +683,14 @@ ExtendedRasterFile::decode_preview(std::size_t entry, const PreviewRequest &r,
             continue;
           previousX = tx;
           cancel(stop);
-          valid(TIFFReadTile(t.get(), tile.data(),
-                             static_cast<std::uint32_t>(tx),
-                             static_cast<std::uint32_t>(ty), 0,
-                             static_cast<std::uint16_t>(plane)) ==
-                    static_cast<tmsize_t>(bytes),
-                "Truncated TIFF tile");
+          const auto got = TIFFReadTile(t.get(), tile.data(),
+                                        static_cast<std::uint32_t>(tx),
+                                        static_cast<std::uint32_t>(ty), 0,
+                                        static_cast<std::uint16_t>(plane));
+          if (got != static_cast<tmsize_t>(bytes)) {
+            cancel(stop);
+            valid(false, "Truncated TIFF tile");
+          }
           for (std::uint64_t row = 0;
                row < std::min<std::uint64_t>(th, i.h - ty); ++row)
             copy(tile.data() + row * tw * samples * component, ty + row, tx, tw,
@@ -716,10 +718,12 @@ ExtendedRasterFile::decode_preview(std::size_t entry, const PreviewRequest &r,
         if (y / rowsPerStrip != sy / rowsPerStrip) {
           y = sy / rowsPerStrip * rowsPerStrip;
         }
-        valid(TIFFReadScanline(t.get(), row.data(),
-                               static_cast<std::uint32_t>(y),
-                               static_cast<std::uint16_t>(plane)) >= 0,
-              "Truncated TIFF scanline");
+        if (TIFFReadScanline(t.get(), row.data(),
+                             static_cast<std::uint32_t>(y),
+                             static_cast<std::uint16_t>(plane)) < 0) {
+          cancel(stop);
+          valid(false, "Truncated TIFF scanline");
+        }
         if (y == sy) {
           copy(row.data(), y, 0, i.w, plane);
           while (next + 1 < oh && r.sy(next + 1) == y)
