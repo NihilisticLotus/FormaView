@@ -1,5 +1,6 @@
 // QCoreApplication only: CPU/session measurements are not GPU or UI paint
 // timings.
+#include "formaview/gif_decoder.hpp"
 #include "formaview/image_batch.hpp"
 #include "formaview/image_preview.hpp"
 #include "image_session.hpp"
@@ -571,6 +572,21 @@ QJsonObject regression(const QString &directory) {
   const auto a = temp.filePath("A.tga"), b = temp.filePath("B.tga");
   writeTga(a, 99);
   writeTga(b, 201);
+  {
+    ImageSession switching;
+    bool switched = false;
+    QObject::connect(&switching, &ImageSession::changed, &switching, [&] {
+      if (!switched && !switching.busy() && switching.path() == a) {
+        switched = true;
+        switching.open(b);
+      }
+    });
+    switching.open(a);
+    waitFor(switching);
+    require(switched && switching.path() == b && switching.error().isEmpty(),
+            "An immediate open from a completion signal must keep the new job");
+    ++cases;
+  }
   const auto noFileId = [](HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD) -> BOOL {
     return FALSE;
   };
@@ -593,6 +609,33 @@ QJsonObject regression(const QString &directory) {
   require(first.lock() == session.pixels(),
           "4K A/B/A must reuse cached source");
   ++cases;
+  // The view uses sampleLocked() to ignore hover events, even before the
+  // requested source rectangle of a reduced preview has arrived.
+  const auto awaitSample = [&](auto completed) {
+    QElapsedTimer timer;
+    timer.start();
+    while (!completed() && timer.elapsed() < 10000) {
+      QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+      QThread::msleep(1);
+    }
+    require(completed(), "Timed out waiting for source sample");
+  };
+  session.sample(20, 30);
+  session.setSamplePinned(true);
+  require(session.sampleLocked() && !session.samplePinned(),
+          "A click locks its coordinates before asynchronous decoding completes");
+  session.setSampleSize(3);
+  awaitSample([&] { return session.samplePinned(); });
+  require(session.pixel()["x"].toInt() == 20 && session.pixel()["y"].toInt() == 30 &&
+              session.pixel()["region"].toMap()["requestedSize"].toInt() == 3,
+          "Resizing a pending locked sample preserves the clicked coordinates");
+  session.sample(10, 12);
+  session.setSamplePinned(true);
+  session.setSamplePinned(false);
+  require(!session.sampleLocked(), "Unlock immediately while a source read is pending");
+  awaitSample([&] { return session.pixel()["valid"].toBool(); });
+  require(!session.samplePinned(), "A late source read cannot reinstate a released lock");
+  ++cases;
   session.mapChannels({"B", "R", "G", ""});
   waitFor(session);
   require(session.error().isEmpty() &&
@@ -601,6 +644,12 @@ QJsonObject regression(const QString &directory) {
   ++cases;
   const auto oldTime = QFileInfo(a).lastModified();
   writeTga(a, 73);
+  session.sample(20, 30);
+  session.setSamplePinned(true);
+  require(session.sampleLocked(), "A source read is pending for the changed image");
+  awaitSample([&] { return !session.sampleLocked(); });
+  require(!session.pixel()["valid"].toBool(), "A failed source read releases the lock");
+  ++cases;
   {
     QFile file(a);
     require(file.open(QIODevice::ReadWrite), "Open modified fixture");
@@ -659,15 +708,6 @@ QJsonObject regression(const QString &directory) {
   ++cases;
   // Additional stability, reentrancy, cancellation, and lifecycle regressions.
   {
-    const auto awaitSample = [](auto &&predicate, int timeoutMs = 15000) {
-      QElapsedTimer clock;
-      clock.start();
-      while (!predicate() && clock.elapsed() < timeoutMs) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-        QThread::msleep(1);
-      }
-      require(predicate(), "Timed out waiting for async sample state");
-    };
     const auto writeBytes = [](const QString &path, const void *data,
                                std::size_t size) {
       QFile out(path);
@@ -824,6 +864,7 @@ QJsonObject regression(const QString &directory) {
     // 2. Reentrancy from changed, displayChanged, animationChanged, pixelChanged,
     //    including nested processEvents and synchronous destruction in a slot.
     {
+      // Multi-hop open inside changed + nested processEvents.
       ImageSession s;
       int stage = 0;
       QObject::connect(&s, &ImageSession::changed, &s, [&] {
@@ -845,6 +886,7 @@ QJsonObject regression(const QString &directory) {
       ++cases;
     }
     {
+      // Switch inside displayChanged.
       ImageSession s;
       bool switched = false;
       QObject::connect(&s, &ImageSession::displayChanged, &s, [&] {
@@ -860,6 +902,7 @@ QJsonObject regression(const QString &directory) {
       ++cases;
     }
     {
+      // Switch inside animationChanged (animated GIF -> PNG).
       ImageSession s;
       bool switched = false;
       QObject::connect(&s, &ImageSession::animationChanged, &s, [&] {
@@ -876,6 +919,7 @@ QJsonObject regression(const QString &directory) {
       ++cases;
     }
     {
+      // Reentrant viewport() and clear() from changed().
       ImageSession s;
       bool refined = false, cleared = false;
       QObject::connect(&s, &ImageSession::changed, &s, [&] {
@@ -902,6 +946,7 @@ QJsonObject regression(const QString &directory) {
       ++cases;
     }
     {
+      // Reentrant sample() from async pixelChanged must not reuse stale patch.
       ImageSession s;
       s.open(largePngA);
       waitFor(s);
@@ -929,6 +974,7 @@ QJsonObject regression(const QString &directory) {
       ++cases;
     }
     {
+      // Synchronous destruction of ImageSession inside changed() and pixelChanged().
       auto *victimA = new ImageSession();
       QPointer<ImageSession> guardA(victimA);
       QObject::connect(victimA, &ImageSession::changed, victimA, [&] {
@@ -970,9 +1016,12 @@ QJsonObject regression(const QString &directory) {
       waitFor(s);
       for (int i = 0; i < 150; ++i) {
         s.sample(10 + i * 17, 20 + i * 13);
+        if (i % 25 == 0)
+          s.setSampleSize((i / 25) % 3 == 0 ? 3 : (i / 25) % 3 == 1 ? 5 : 1);
         if (i % 10 == 0)
           QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
       }
+      s.setSampleSize(1);
       const int finalX = 2501, finalY = 1803;
       s.sample(finalX, finalY);
       awaitSample([&] {
@@ -1089,7 +1138,7 @@ QJsonObject regression(const QString &directory) {
       s.setSamplePinned(true);
       s.viewport(QRect(700, 500, 512, 512), QSize(512, 512));
       waitFor(s);
-      awaitSample([&] { return s.samplePinned(); });
+      awaitSample([&] { return s.sampleLocked(); });
       require(s.pixel().value("x").toInt() == 900 &&
                   s.pixel().value("y").toInt() == 700 &&
                   s.pixel().value("source").toList()[0].toMap().value("source").toInt() ==
@@ -1110,7 +1159,7 @@ QJsonObject regression(const QString &directory) {
         waitFor(s);
         // Drain one full event-loop cycle after FIFO viewport completion.
         QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
-        require(!s.samplePinned() && !s.pixel().value("valid").toBool(),
+        require(!s.sampleLocked() && !s.pixel().value("valid").toBool(),
                 "Replaced file during viewport invalidates stale sample");
       }
 
@@ -1132,7 +1181,7 @@ QJsonObject regression(const QString &directory) {
             break;
           QThread::msleep(1);
         }
-        require(!s.available() && !s.busy() && !s.samplePinned() &&
+        require(!s.available() && !s.busy() && !s.sampleLocked() &&
                     !s.pixel().value("valid").toBool(),
                 "clear() during sample discards late sample result");
       }
@@ -1202,6 +1251,7 @@ QJsonObject regression(const QString &directory) {
                   s.pixels()->previewFull == QSize(32, 32),
               "Rapid subresource switch settles on latest");
 
+      // Animated GIF & WebP rapid frame seeking + sampling.
       for (const QString &anim : {animGif, animWebp}) {
         s.open(anim);
         waitFor(s);
@@ -1258,6 +1308,8 @@ QJsonObject regression(const QString &directory) {
         }
         canceller.join();
       }
+      // Truncated PNG and JPEG must report structured InvalidArgument/Unsupported
+      // cleanly through setjmp/longjmp without crashing or leaking libpng/libjpeg.
       const QString badPng = temp.filePath("truncated.png");
       const QString badJpg = temp.filePath("truncated.jpg");
       {
@@ -1285,6 +1337,147 @@ QJsonObject regression(const QString &directory) {
         }
         require(rejected, "Truncated PNG/JPEG must reject cleanly");
       }
+      ++cases;
+    }
+
+    // 6. Lock-order regression: open() waiting on ImageAdmission must not hold
+    //    ImageReadLease (FILE_SHARE_READ only) blocking external writes for
+    //    either non-GIF PNG or GIF inputs.
+    {
+      const QString lockPng = temp.filePath("admission-lock-order.png");
+      const QString lockGif = temp.filePath("admission-lock-order.gif");
+      makeTransparentPng(lockPng, 1024, 1024, 42, 80, 140, 120);
+      writeBytes(lockGif, gifBytes.constData(),
+                 static_cast<std::size_t>(gifBytes.size()));
+
+      const auto awaitExclusiveWrite = [](const QString &target) {
+        const auto native = nativeImagePath(std::filesystem::path(target.toStdWString()));
+        QElapsedTimer retry;
+        retry.start();
+        while (retry.elapsed() < 2000) {
+          const HANDLE handle = CreateFileW(native.c_str(), GENERIC_WRITE, 0,
+                                            nullptr, OPEN_EXISTING, 0, nullptr);
+          if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+            return true;
+          }
+          const DWORD err = GetLastError();
+          if (err != ERROR_SHARING_VIOLATION)
+            return false;
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+          std::this_thread::yield();
+        }
+        return false;
+      };
+
+      // Non-GIF PNG branch.
+      {
+        ImageSession gatedPng;
+        auto writeGate = std::make_unique<ImageAdmission>(true);
+        gatedPng.open(lockPng);
+        // Let the worker enter load() and park on ImageAdmission before probing.
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 100)
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        require(gatedPng.busy(), "PNG load must remain blocked while ImageAdmission is held");
+        require(awaitExclusiveWrite(lockPng),
+                "PNG load waiting on ImageAdmission must not block external writers");
+        makeTransparentPng(lockPng, 1024, 1024, 212, 80, 140, 120);
+        require(gatedPng.busy(), "PNG load must stay blocked until ImageAdmission releases");
+        writeGate.reset();
+        waitFor(gatedPng);
+        require(gatedPng.error().isEmpty() && gatedPng.path() == lockPng &&
+                    gatedPng.pixels() &&
+                    std::to_integer<int>(
+                        gatedPng.pixels()->source.channels[0].samples.bytes[0]) == 212,
+                "PNG load must reopen and decode the updated file after admission");
+      }
+
+      // GIF branch.
+      {
+        ImageSession gatedGif;
+        auto writeGate = std::make_unique<ImageAdmission>(true);
+        gatedGif.open(lockGif);
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 100)
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        require(gatedGif.busy(), "GIF load must remain blocked while ImageAdmission is held");
+        require(awaitExclusiveWrite(lockGif),
+                "GIF load waiting on ImageAdmission must not block external writers");
+        writeBytes(lockGif, gifBytes.constData(),
+                   static_cast<std::size_t>(gifBytes.size()));
+        require(gatedGif.busy(), "GIF load must stay blocked until ImageAdmission releases");
+        writeGate.reset();
+        waitFor(gatedGif);
+        require(gatedGif.error().isEmpty() && gatedGif.path() == lockGif &&
+                    gatedGif.frameCount() == 3,
+                "GIF load must complete cleanly after external write and admission release");
+      }
+      ++cases;
+    }
+
+    // 7. Reentrancy in setSampleSize() and stepFrame(), plus GifDecoder bounds.
+    {
+      ImageSession reenterSize;
+      reenterSize.open(largePngA);
+      waitFor(reenterSize);
+      reenterSize.sample(100, 120);
+      awaitSample([&] {
+        return reenterSize.pixel().value("valid").toBool() &&
+               reenterSize.pixel().value("x").toInt() == 100;
+      });
+      bool clearedInSlot = false;
+      int pixelEmitsAfterClear = 0;
+      const auto pixelConn = QObject::connect(
+          &reenterSize, &ImageSession::pixelChanged, &reenterSize, [&] {
+            if (clearedInSlot)
+              ++pixelEmitsAfterClear;
+          });
+      const auto sizeConn = QObject::connect(
+          &reenterSize, &ImageSession::sampleSizeChanged, &reenterSize, [&] {
+            if (!clearedInSlot) {
+              reenterSize.clear();
+              clearedInSlot = true;
+            }
+          });
+      reenterSize.setSampleSize(3);
+      QObject::disconnect(sizeConn);
+      QObject::disconnect(pixelConn);
+      require(clearedInSlot && pixelEmitsAfterClear == 0 &&
+                  !reenterSize.available() && !reenterSize.busy() &&
+                  !reenterSize.sampleLocked() &&
+                  !reenterSize.pixel().contains("x"),
+              "setSampleSize() must not re-sample old coordinates after reentrant clear()");
+
+      ImageSession reenterStep;
+      reenterStep.open(animGif);
+      waitFor(reenterStep);
+      reenterStep.seekFrame(2);
+      waitFor(reenterStep);
+      require(reenterStep.frame() == 2 && reenterStep.error().isEmpty(),
+              "GIF seek to frame 2 before stepFrame() reentrancy test");
+      bool switchedInAnim = false;
+      const auto animConn = QObject::connect(
+          &reenterStep, &ImageSession::animationChanged, &reenterStep, [&] {
+            if (!switchedInAnim) {
+              switchedInAnim = true;
+              reenterStep.open(animWebp);
+            }
+          });
+      reenterStep.stepFrame(-1);
+      QObject::disconnect(animConn);
+      waitFor(reenterStep);
+      require(switchedInAnim && reenterStep.path() == animWebp &&
+                  reenterStep.error().isEmpty() && reenterStep.frame() == 0,
+              "stepFrame() must not seek a newly opened file to the old target frame");
+
+      require(!formaview::imaging::GifDecoder::canExportCanvas(QSize(0, 0)) &&
+                  !formaview::imaging::GifDecoder::canExportCanvas(QSize(0, 1)) &&
+                  !formaview::imaging::GifDecoder::canExportCanvas(QSize(1, 0)) &&
+                  formaview::imaging::GifDecoder::canExportCanvas(QSize(1, 1)),
+              "GifDecoder::canExportCanvas must reject zero dimensions");
       ++cases;
     }
   }
@@ -1475,6 +1668,8 @@ int main(int argc, char **argv) {
           ++totalSwitches;
         }
       });
+      // Phase A: 1,500+ rapid file switches including repeated 1024x1024 opens,
+      //          A/B/A, reentrant completion switches, and clear().
       reenterEnabled = true;
       for (int i = 0; i < 1500; ++i) {
         if (i % 5 == 0)
@@ -1494,6 +1689,9 @@ int main(int argc, char **argv) {
       require(session.error().isEmpty() && session.path() == png1024A,
               "Stress phase A settled on 1024x1024 PNG");
 
+      // Phase B: 2,500+ rapid samples across 1024x1024 PNG, large 3072x3072 PNG,
+      //          large JPEG, GIF, and animated WebP with interleaved open(),
+      //          viewport(), setSampleSize(), and clear().
       for (int round = 0; round < 20; ++round) {
         session.open(png1024A);
         ++totalSwitches;
@@ -1512,9 +1710,12 @@ int main(int argc, char **argv) {
           ++totalSamples;
           if (i == 20)
             session.viewport(QRect(100, 100, 640, 640), QSize(640, 640));
+          if (i == 40)
+            session.setSampleSize((round % 2) ? 3 : 5);
           if (i % 10 == 0)
             QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
         }
+        session.setSampleSize(1);
         session.open(round % 2 ? jpgFile : webpFile);
         ++totalSwitches;
         if (round % 3 == 0) {
@@ -1529,6 +1730,8 @@ int main(int argc, char **argv) {
         }
         QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
       }
+      // Phase C: 1,500 more ultra-fast unwaited switches & samples + mid-flight
+      //          session destructions.
       for (int i = 0; i < 1500; ++i) {
         session.open(files[static_cast<std::size_t>(i) % files.size()]);
         ++totalSwitches;

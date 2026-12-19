@@ -1,5 +1,6 @@
 #include "scene_sdk.hpp"
 #include "fbx_selection.hpp"
+#include "formaview/image_path.hpp"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
@@ -691,7 +692,8 @@ QJsonObject execute(const QJsonObject &request, const AccessScope &scope,
       throw sk::Failure(ErrorCode::ResourceLimit,
                         "Scene input byte budget exceeded");
     total += snapshot_value.size_bytes;
-    QFile file(QString::fromStdWString(snapshot_value.resolved_path.wstring()));
+    QFile file(QString::fromStdWString(
+        imaging::nativeImagePath(snapshot_value.resolved_path).wstring()));
     if (!file.open(QIODevice::ReadOnly))
       throw sk::Failure(ErrorCode::Io, "Cannot read scene input");
     const auto data = file.readAll();

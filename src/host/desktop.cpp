@@ -381,7 +381,7 @@ void Desktop::preference(const QString &key, const QVariant &value) {
     }
     return;
   }
-  if (!QStringList{"fileWidth", "thumbnails", "fileViewMode", "filesVisible", "mcpInputRoot",
+  if (!QStringList{"fileWidth", "thumbnails", "fileViewMode", "filesVisible", "imageCanvasInfo", "mcpInputRoot",
                    "mcpOutputRoot", "mcpPython", "mcpAdapter", "density", "appearance", "defaultImageTarget", "defaultAxes", "defaultUnit", "reduceMotion",
                    "restoreLayout", "defaultFilesVisible", "inspectorMode"}
            .contains(key))
@@ -1136,6 +1136,20 @@ void Desktop::openPath(const QString &input) {
           return formaview::TaskResult{};
         });
 }
+QString Desktop::adjacentImage(int direction) const {
+  if (busy() || asset_.value("kind") != "image" || asset_.contains("archive"))
+    return {};
+  const auto path = asset_.value("path").toString();
+  const auto *current = files_.at(current_);
+  const int anchor = current && current->path == path ? current_ : files_.indexOf(path);
+  if (anchor < 0)
+    return {};
+  for (int row = anchor + direction; const auto *entry = files_.at(row); row += direction) {
+    if (!entry->directory && entry->kind == "image")
+      return entry->path;
+  }
+  return {};
+}
 void Desktop::adjacentVideo(int direction) {
   const int current = videos_.indexOf(asset_.value("path").toString());
   if (current < 0 || (direction != 1 && direction != -1))
@@ -1258,6 +1272,20 @@ QStringList Desktop::selectedImages() const {
   if (result.isEmpty() && asset_.value("kind") == "image")
     result.push_back(asset_.value("path").toString());
   return result;
+}
+QString Desktop::selectedComparisonImage() const {
+  const auto &selection = files_.selection();
+  const QString path = asset_.value("path").toString();
+  if (asset_.value("kind") != "image" || selection.size() != 2 || !selection.contains(path))
+    return {};
+  for (const auto &selected : selection) {
+    if (selected != path) {
+      const auto *entry = files_.at(files_.indexOf(selected));
+      if (entry && !entry->directory && entry->kind == "image")
+        return selected;
+    }
+  }
+  return {};
 }
 QStringList Desktop::selectedModels() const {
   QStringList result;

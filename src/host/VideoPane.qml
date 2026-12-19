@@ -18,6 +18,9 @@ FocusScope {
     readonly property alias player: video
     readonly property alias playlistPanel: playlist
     readonly property var stateMap: video.status
+    function chapterName(entry, index): string {
+        return String(entry.title ?? "").trim() || Theme.t("章节 %1", "Chapter %1", "章節 %1").arg(index + 1)
+    }
     readonly property real position: Number(stateMap["visible-time"] ?? stateMap["time-pos"] ?? 0)
     readonly property real duration: Number(stateMap.duration || 0)
     readonly property real speed: Number(stateMap.speed || 1)
@@ -247,8 +250,16 @@ FocusScope {
         b = -1;
         notice = "";
     }
-    Component.onDestruction: if (mode !== "normal")
-        changeMode("normal")
+    Component.onDestruction: {
+        if (mode === "hdr") {
+            const previousMode = modeBeforeHdr
+            mode = previousMode
+            if (hdrHost) hdrHost.hide()
+            if (previousMode !== "normal") changeMode("normal")
+        } else if (mode !== "normal") {
+            changeMode("normal")
+        }
+    }
     Connections {
         target:root.hdrHost||null
         function onClosing(close){if(root.mode==="hdr"){close.accepted=false;root.changeMode("normal")}}
@@ -440,7 +451,7 @@ FocusScope {
         layer.enabled: root.mode !== "normal" && (settings.visible || jump.visible || subDialog.visible || clipDialog.visible || folder.visible)
         layer.effect: FrostEffect {}
         objectName: "videoViewport"
-        parent: root.mode==="hdr" ? root.hdrHost.contentItem : root.mode === "normal" ? root : root.host.contentItem
+        parent: root.mode==="hdr" ? (root.hdrHost ? root.hdrHost.contentItem : root) : root.mode === "normal" ? root : (root.host ? root.host.contentItem : root)
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         anchors.left: parent.left
@@ -470,8 +481,12 @@ FocusScope {
             playbackBindings: {
                 const bindings = KeyBindings.mapping("video")
                 if (!root.canSwitchControls) delete bindings[KeyBindings.binding("simpleControls")]
+                if (!video.chapters.length) {
+                    delete bindings[KeyBindings.binding("prevChapter")]
+                    delete bindings[KeyBindings.binding("nextChapter")]
+                }
                 if (playlist.listFocused) {
-                    for (const key of ["Up", "Down", "Del", "Return", "Enter"]) delete bindings[key]
+                    for (const key of ["Up", "Down", "PgUp", "PgDown", "Del", "Return", "Enter"]) delete bindings[key]
                 }
                 if (KeyBindings.binding("info") === "Tab" && ((root.mode === "normal" && !surface.activeFocus) || bar.keyboardFocus))
                     delete bindings[KeyBindings.binding("info")]
@@ -486,6 +501,8 @@ FocusScope {
                 case "volumeDown": root.volume(-5); break
                 case "seekBack": video.seek(-VideoPreferences.backward, true); break
                 case "seekForward": video.seek(VideoPreferences.forward, true); break
+                case "prevChapter": video.seekChapter(-1, true); return
+                case "nextChapter": video.seekChapter(1, true); return
                 case "prevFrame": video.step(false); return
                 case "nextFrame": video.step(true); return
                 case "slower": root.rate(-0.1); break
@@ -513,8 +530,12 @@ FocusScope {
                                   && !jump.visible && !folder.visible && !subDialog.visible && !clipDialog.visible
             onSourceChanged: {
                 if (root.mode === "hdr") {
-                    root.mode = root.modeBeforeHdr;
-                    root.changeMode("normal");
+                    Qt.callLater(() => {
+                        if (root && root.mode === "hdr") {
+                            root.mode = root.modeBeforeHdr
+                            root.changeMode("normal")
+                        }
+                    })
                 }
             }
             anchors.fill: parent
@@ -586,12 +607,12 @@ FocusScope {
             property string targetPath
             AppMenuItem {
                 text: Theme.t("打开所在位置", "Show location", "開啟所在位置")
-                onTriggered: root.playlistController.reveal(videoFileMenu.targetPath)
+                onTriggered: if (root.playlistController) root.playlistController.reveal(videoFileMenu.targetPath)
             }
             AppMenuItem {
                 objectName: "videoTrashFile"
                 text: Theme.t("移到回收站", "Move to Recycle Bin", "移至資源回收筒") + KeyBindings.hint("trashFile")
-                enabled: videoFileMenu.visible && root.playlistController.canManageSourceFile(videoFileMenu.targetPath)
+                enabled: videoFileMenu.visible && !!root.playlistController && root.playlistController.canManageSourceFile(videoFileMenu.targetPath)
                 onTriggered: root.trashFileRequested(videoFileMenu.targetPath)
             }
         }
@@ -705,6 +726,9 @@ FocusScope {
                     position: root.position
                     pointA: root.a
                     pointB: root.b
+                    chapters: video.chapters
+                    chapterAt: seconds => video.chapterAt(seconds)
+                    chapterName: (entry, index) => root.chapterName(entry, index)
                     formatTime: seconds => root.format(seconds)
                     onSeekRequested: seconds => video.seek(seconds, false)
                     onEndpointMoved: (point, seconds) => root.setEndpoint(point, seconds)
@@ -943,38 +967,120 @@ FocusScope {
                 }
             }
         }
-        component TrackMenu: PlaybackMenu {
+        component TrackMenu: Popup {
             id: trackMenu
+            required property Item dock
+            required property Item trigger
             required property var labels
+            required property var tracks
+            readonly property bool searchable: tracks.length >= 8
+            readonly property var matches: {
+                const words = search.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
+                return labels.map((label, index) => {
+                    const track = tracks[index - 1]
+                    const description = [label, track?.codec, track?.lang, track?.title].join(" ").toLowerCase()
+                    return words.every(word => description.includes(word)) ? index : -1
+                }).filter(index => index >= 0)
+            }
             required property int selectedIndex
             required property string rowPrefix
             signal chosen(int index)
-            menuWidth: 300
-            height: Math.min(implicitHeight, 320, Math.max(80, dock.y - 16))
-            onOpened: {
-                currentIndex = selectedIndex
-                contentItem.positionViewAtIndex(currentIndex, ListView.Contain)
-            }
-            Instantiator {
-                model: trackMenu.labels.length
-                delegate: PlaybackMenuItem {
-                    required property int index
-                    height: implicitHeight
-                    objectName: trackMenu.rowPrefix + index
-                    text: (index === trackMenu.selectedIndex ? "✓   " : "     ") + trackMenu.labels[index]
-                    Accessible.name: trackMenu.labels[index]
-                    Accessible.checkable: true
-                    Accessible.checked: index === trackMenu.selectedIndex
-                    onTriggered: trackMenu.chosen(index)
+            parent: dock
+            popupType: Popup.Item
+            focus: true
+            padding: 6
+            width: Math.min(300, dock.width)
+            height: Math.min(320, Math.max(80, dock.y - 16),
+                             2 * padding + (searchable ? search.implicitHeight + 6 : 0) + 32 * Math.max(1, matches.length))
+            y: -height - 6
+            background: PlaybackMenuSurface {}
+            onAboutToShow: root.alignPlayerMenu(trackMenu)
+            Connections {
+                target: trackMenu.dock
+                function onWidthChanged() {
+                    if (trackMenu.visible) Qt.callLater(root.alignPlayerMenu, trackMenu)
                 }
-                onObjectAdded: (index, row) => trackMenu.insertItem(index, row)
-                onObjectRemoved: (index, row) => trackMenu.removeItem(row)
+            }
+            function chooseRow(row) {
+                if (row < 0 || row >= matches.length) return
+                chosen(matches[row])
+                close()
+            }
+            onOpened: {
+                list.currentIndex = matches.indexOf(selectedIndex)
+                if (list.currentIndex >= 0) list.positionViewAtIndex(list.currentIndex, ListView.Contain)
+                if (searchable) search.forceActiveFocus()
+                else list.forceActiveFocus()
+            }
+            onClosed: search.clear()
+            contentItem: ColumnLayout {
+                spacing: 6
+                Label {
+                    objectName: trackMenu.rowPrefix + "NoMatches"
+                    Layout.fillHeight: true
+                    Layout.leftMargin: 8
+                    verticalAlignment: Text.AlignTop
+                    visible: !trackMenu.matches.length
+                    color: "#b7bac4"
+                    text: Theme.t("没有匹配的轨道", "No matching tracks", "沒有相符的軌道")
+                }
+                ListView {
+                    id: list
+                    objectName: trackMenu.rowPrefix + "List"
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    visible: count > 0
+                    clip: true
+                    model: trackMenu.matches
+                    keyNavigationEnabled: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    Keys.onReturnPressed: trackMenu.chooseRow(currentIndex)
+                    Keys.onEnterPressed: trackMenu.chooseRow(currentIndex)
+                    Keys.onDownPressed: event => {
+                        if (currentIndex === count - 1 && trackMenu.searchable) search.forceActiveFocus()
+                        else event.accepted = false
+                    }
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: PlaybackMenuItem {
+                        required property int modelData
+                        required property int index
+                        width: ListView.view.width
+                        objectName: trackMenu.rowPrefix + modelData
+                        text: (modelData === trackMenu.selectedIndex ? "✓   " : "     ") + trackMenu.labels[modelData]
+                        Accessible.name: trackMenu.labels[modelData]
+                        Accessible.checkable: true
+                        Accessible.checked: modelData === trackMenu.selectedIndex
+                        highlighted: hovered || (list.activeFocus && ListView.isCurrentItem)
+                        focusPolicy: Qt.NoFocus
+                        onClicked: trackMenu.chooseRow(index)
+                    }
+                }
+                Field {
+                    id: search
+                    objectName: trackMenu.rowPrefix + "Search"
+                    visible: trackMenu.searchable
+                    Layout.fillWidth: true
+                    placeholderText: Theme.t("搜索语言、轨道名或编码", "Search language, track or codec", "搜尋語言、軌道名稱或編碼")
+                    Accessible.name: placeholderText
+                    function focusResult(row) {
+                        if (!list.count) return
+                        list.currentIndex = row
+                        list.forceActiveFocus()
+                    }
+                    onAccepted: {
+                        if (text.trim().length) trackMenu.chooseRow(0)
+                        else trackMenu.close()
+                    }
+                    Keys.onDownPressed: focusResult(0)
+                    Keys.onUpPressed: focusResult(list.count - 1)
+                }
             }
         }
         TrackMenu {
             id: subtitleMenu
             dock: bar
             trigger: root.simple ? (simpleSub.visible ? simpleSub : simpleMore) : subtitleButton.visible ? subtitleButton : menuButton
+            tracks: root.subtitles
             labels: root.subtitleLabels
             selectedIndex: root.subtitleIndex
             rowPrefix: "videoSubtitleRow"
@@ -984,6 +1090,7 @@ FocusScope {
             id: audioMenu
             dock: bar
             trigger: root.simple ? (simpleAudio.visible ? simpleAudio : simpleMore) : audioButton.visible ? audioButton : menuButton
+            tracks: root.audioTracks
             labels: root.audioLabels
             selectedIndex: root.audioIndex
             rowPrefix: "videoAudioRow"
@@ -1106,9 +1213,9 @@ FocusScope {
                     Choice {
                         visible: count > 0
                         Layout.fillWidth: true
-                        model: (root.stateMap["chapter-list"] || []).map((c, i) => c.title || qsTr("章节 ") + (i + 1))
-                        currentIndex: Number(root.stateMap.chapter ?? -1)
-                        onActivated: i => video.setOption("chapter", i)
+                        model: video.chapters.map((c, i) => root.chapterName(c, i))
+                        currentIndex: settings.visible && video.chapters.length ? video.chapterAt(root.position) : -1
+                        onActivated: i => video.seekChapter(i)
                     }
                     Label {
                         text: qsTr("音轨")
@@ -1119,6 +1226,19 @@ FocusScope {
                         enabled: root.audioTracks.length > 0
                         currentIndex: root.audioIndex
                         onActivated: i => root.chooseAudio(i)
+                    }
+                    RowLayout {
+                        Label { text: Theme.t("音频延迟（毫秒）", "Audio delay (ms)", "音訊延遲（毫秒）") }
+                        NumberField {
+                            objectName: "videoAudioDelay"
+                            enabled: root.audioTracks.length > 0
+                            from: -60000
+                            to: 60000
+                            stepSize: 50
+                            editable: true
+                            value: Math.round(Number(root.stateMap["audio-delay"] || 0) * 1000)
+                            onValueModified: video.setOption("audio-delay", value / 1000)
+                        }
                     }
                     Label {
                         text: qsTr("字幕")

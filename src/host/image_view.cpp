@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <rhi/qrhi.h>
 
 namespace {
@@ -36,6 +37,8 @@ public:
     }
   }
   void render(QRhiCommandBuffer *cb) override {
+    if (!rhi() || rhi()->isDeviceLost())
+      return;
     if (!pixels_) {
       release();
       cb->beginPass(renderTarget(), QColor(34, 35, 38), {1, 0});
@@ -43,6 +46,36 @@ public:
       return;
     }
     auto *updates = rhi()->nextResourceUpdateBatch();
+    const int maxTex = rhi()->resourceLimit(QRhi::TextureSizeMax);
+    const auto validUpload = [&](const std::shared_ptr<const ImagePixels> &img) {
+      if (!img || maxTex <= 0)
+        return false;
+      const auto w = img->source.data_window.width;
+      const auto h = img->source.data_window.height;
+      if (w == 0 || h == 0 || w > static_cast<std::uint64_t>(maxTex) ||
+          h > static_cast<std::uint64_t>(maxTex))
+        return false;
+      const std::uint64_t bpp = img->byteUpload() ? 4ULL : 16ULL;
+      if (w > std::numeric_limits<quint32>::max() / bpp / h)
+        return false;
+      return img->uploadData() != nullptr &&
+             img->uploadBytes() == static_cast<std::size_t>(w * h * bpp);
+    };
+    if (!validUpload(pixels_) || !validUpload(overview_)) {
+      updates->release();
+      failed(cb, "gpu_texture_limits_or_upload_invalid");
+      return;
+    }
+    if (auto *rt = renderTarget()) {
+      const int sc = rt->sampleCount();
+      auto *rp = rt->renderPassDescriptor();
+      if (lastRenderPass_ != rp || lastSampleCount_ != sc) {
+        if (lastRenderPass_ != nullptr || lastSampleCount_ != 0)
+          pipeline_.reset();
+        lastRenderPass_ = rp;
+        lastSampleCount_ = sc;
+      }
+    }
     const QSize dimensions(
         static_cast<int>(pixels_->source.data_window.width),
         static_cast<int>(pixels_->source.data_window.height));
@@ -161,7 +194,7 @@ public:
                        std::max(1., size_.width()) > baseDimensions.width()
                    ? 1.F : 0.F;
     data[34] = data[35] = 1.F;
-    if (!pixels_->previewFull.isEmpty()) {
+    if (!pixels_->previewFull.isEmpty() && !pixels_->previewRegion.isEmpty()) {
       const auto &r = pixels_->previewRegion;
       data[32] = float(r.x()) / pixels_->previewFull.width();
       data[33] = float(r.y()) / pixels_->previewFull.height();
@@ -190,6 +223,8 @@ private:
     uniform_.reset();
     uploaded_.reset();
     baseUploaded_.reset();
+    lastRenderPass_ = nullptr;
+    lastSampleCount_ = 0;
   }
   void report(const QString &message) {
     if (status_ == message && reportedPixels_.lock() == pixels_)
@@ -226,6 +261,8 @@ private:
   std::unique_ptr<QRhiSampler> sampler_;
   std::unique_ptr<QRhiShaderResourceBindings> bindings_;
   std::unique_ptr<QRhiGraphicsPipeline> pipeline_;
+  QRhiRenderPassDescriptor *lastRenderPass_{};
+  int lastSampleCount_{};
 };
 } // namespace
 ImageView::ImageView(QQuickItem *parent) : QQuickRhiItem(parent) {
@@ -237,7 +274,8 @@ ImageView::ImageView(QQuickItem *parent) : QQuickRhiItem(parent) {
           [this] { previewTimer_.start(); });
 }
 void ImageView::requestPreview() {
-  if (!previous_ || previous_->previewFull.isEmpty() || !session_)
+  if (!previous_ || previous_->previewFull.isEmpty() || !session_ ||
+      width() <= 0 || height() <= 0)
     return;
   if (session_->busy() || session_->refining()) {
     previewTimer_.start();
@@ -347,18 +385,18 @@ void ImageView::fit() {
   fit_ = true;
   actual_ = false;
   pan_ = {};
-  if (previous_ && session_) {
-    const auto display = session_->display()["displayWindow"].toBool();
+  if (previous_) {
+    const auto display =
+        session_ && session_->display()["displayWindow"].toBool();
     const auto w = !previous_->previewFull.isEmpty()
                        ? (display ? previous_->previewDisplayWindow
                                   : previous_->logicalWindow())
                    : display ? previous_->source.display_window
                              : previous_->source.data_window;
-    if (w.width > 0 && w.height > 0) {
+    if (w.width > 0 && w.height > 0)
       zoom_ = std::max(.0001, std::min(width() / static_cast<double>(w.width),
                                        height() / static_cast<double>(w.height)) *
                                   .92);
-    }
   }
   update();
   emit viewChanged();
@@ -368,6 +406,52 @@ void ImageView::actual() {
   actual_ = true;
   pan_ = {};
   zoom_ = 1. / (window() ? window()->effectiveDevicePixelRatio() : 1.);
+  update();
+  emit viewChanged();
+}
+void ImageView::alignWith(ImageView *other) {
+  if (!other || other == this || !previous_)
+    return;
+  const QRectF source = other->imageRect();
+  if (!std::isfinite(source.x()) || !std::isfinite(source.y()) ||
+      !std::isfinite(source.width()) || !std::isfinite(source.height()) ||
+      source.isEmpty())
+    return;
+  if (other->fitMode()) {
+    fit();
+    return;
+  }
+  const double otherZoom = other->zoom();
+  if (!std::isfinite(otherZoom) || otherZoom <= 0)
+    return;
+  // Different image sizes share the same relative point at the viewport centre.
+  const auto offset = other->boundingRect().center() - source.topLeft();
+  const QPointF fraction(offset.x() / source.width(), offset.y() / source.height());
+  const bool savedFit = fit_;
+  const bool savedActual = actual_;
+  const double savedZoom = zoom_;
+  fit_ = false;
+  actual_ = other->actual_;
+  zoom_ = otherZoom;
+  const auto target = imageRect();
+  if (!std::isfinite(target.x()) || !std::isfinite(target.y()) ||
+      !std::isfinite(target.width()) || !std::isfinite(target.height()) ||
+      target.isEmpty()) {
+    fit_ = savedFit;
+    actual_ = savedActual;
+    zoom_ = savedZoom;
+    return;
+  }
+  const QPointF anchor(target.left() + fraction.x() * target.width(),
+                       target.top() + fraction.y() * target.height());
+  const QPointF nextPan = pan_ + boundingRect().center() - anchor;
+  if (!std::isfinite(nextPan.x()) || !std::isfinite(nextPan.y())) {
+    fit_ = savedFit;
+    actual_ = savedActual;
+    zoom_ = savedZoom;
+    return;
+  }
+  pan_ = nextPan;
   update();
   emit viewChanged();
 }
@@ -389,7 +473,8 @@ void ImageView::setPan(QPointF p) {
   emit viewChanged();
 }
 void ImageView::zoomAt(double factor, double x, double y) {
-  if (!std::isfinite(factor) || factor <= 0)
+  if (!std::isfinite(factor) || factor <= 0 ||
+      !std::isfinite(x) || !std::isfinite(y))
     return;
   const QPointer<ImageView> self(this);
   const auto old = zoom_;
@@ -397,15 +482,18 @@ void ImageView::zoomAt(double factor, double x, double y) {
   if (!self)
     return;
   const QPointF centre(width() / 2, height() / 2), cursor(x, y);
-  pan_ = cursor - centre - (cursor - centre - pan_) * (zoom_ / old);
+  const QPointF nextPan = cursor - centre - (cursor - centre - pan_) * (zoom_ / old);
+  if (std::isfinite(nextPan.x()) && std::isfinite(nextPan.y()))
+    pan_ = nextPan;
   update();
   emit viewChanged();
 }
 QRectF ImageView::imageRect() const {
-  if (!previous_ || !session_)
+  if (!previous_)
     return {};
   const auto data = previous_->logicalWindow();
-  const auto useDisplay = session_->display()["displayWindow"].toBool();
+  const auto useDisplay =
+      session_ && session_->display()["displayWindow"].toBool();
   const auto w = !previous_->previewFull.isEmpty()
                      ? (useDisplay ? previous_->previewDisplayWindow : data)
                  : useDisplay ? previous_->source.display_window
@@ -423,7 +511,7 @@ QRectF ImageView::imageRect() const {
 bool ImageView::pick(double x, double y) {
   // The sample and its lock share a session lifetime. Hover events from a
   // replacement pane or a window resize cannot overwrite a pinned sample.
-  if (session_ && session_->samplePinned())
+  if (session_ && session_->sampleLocked())
     return false;
   return pickAt(x, y, false);
 }
@@ -431,8 +519,8 @@ bool ImageView::pinAt(double x, double y) { return pickAt(x, y, true); }
 bool ImageView::pickAt(double x, double y, bool pin) {
   if (!previous_ || !session_ || session_->busy() ||
       !session_->error().isEmpty() || !std::isfinite(x) || !std::isfinite(y) ||
-      !std::isfinite(zoom_) || zoom_ <= 0 ||
-      x < 0 || y < 0 || x >= width() || y >= height())
+      !std::isfinite(zoom_) || zoom_ <= 0 || x < 0 || y < 0 || x >= width() ||
+      y >= height())
     return false;
   const auto r = imageRect();
   const auto w = previous_->logicalWindow();
@@ -451,14 +539,15 @@ bool ImageView::pickAt(double x, double y, bool pin) {
   if (px < 0 || py < 0 || px >= static_cast<double>(w.width) ||
       py >= static_cast<double>(w.height))
     return false;
+  const QPointer<ImageView> self(this);
   const QPointer<ImageSession> session = session_;
   session->sample(std::floor(px) + static_cast<double>(w.x),
                   std::floor(py) + static_cast<double>(w.y), tx, ty);
-  if (!session)
+  if (!self || !session)
     return false;
   if (pin) {
     session->setSamplePinned(true);
-    if (!session)
+    if (!self || !session)
       return false;
   }
   return session->pixel().value("valid").toBool();
@@ -477,8 +566,8 @@ void ImageView::itemChange(ItemChange change, const ItemChangeData &data) {
   if (change == ItemDevicePixelRatioHasChanged || change == ItemSceneChange) {
     if (actual_)
       zoom_ = 1. / (window() ? window()->effectiveDevicePixelRatio() : 1.);
-    emit viewChanged();
     update();
+    emit viewChanged();
   }
 }
 void ImageView::reportRenderError(

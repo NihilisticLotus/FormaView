@@ -329,7 +329,7 @@ Rectangle {
                     objectName: "modelDisplayMenu"
                     y: -height - 2
                     width: 206
-                    onOpened: itemAt(root.shadingOrder.indexOf(root.previewMode)).forceActiveFocus(Qt.PopupFocusReason)
+                    onOpened: { const target = itemAt(root.shadingOrder.indexOf(root.previewMode)); if (target) target.forceActiveFocus(Qt.PopupFocusReason) }
                     onClosed: modeButton.forceActiveFocus(Qt.PopupFocusReason)
                     component DisplayOption: AppMenuItem {
                         id: option

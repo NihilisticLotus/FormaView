@@ -690,7 +690,13 @@ void ImageJobs::prepare(const QStringList &inputs, const QVariantMap &scope,
                 receiver->finishDesktopMcpStart();
             }
             receiver->poll();
-            if (direct) emit receiver->directExportFinished(response["job_id"].toString());
+            if (!receiver)
+              return;
+            if (direct) {
+              emit receiver->directExportFinished(response["job_id"].toString());
+              if (!receiver)
+                return;
+            }
             emit receiver->changed();
           },
           Qt::QueuedConnection);
@@ -760,11 +766,17 @@ void ImageJobs::inspectModelInputs(const QStringList &inputs, const QVariantMap 
 void ImageJobs::invalidatePlan() {
   ++revision_;
   error_.clear();
-  if (service_ && !planId_.isEmpty() && active(plan_["state"].toString()))
-    cancel("plan", planId_);
-  planId_.clear();
+  const auto oldPlanId = std::exchange(planId_, {});
+  const bool cancelPlan =
+      service_ && !oldPlanId.isEmpty() && active(plan_["state"].toString());
   plan_.clear();
   idempotency_.clear();
+  QPointer<ImageJobs> self(this);
+  if (cancelPlan) {
+    cancel("plan", oldPlanId);
+    if (!self)
+      return;
+  }
   emit changed();
 }
 void ImageJobs::cancelPreparation() {
@@ -815,8 +827,13 @@ void ImageJobs::dispatch(QJsonObject q) {
               receiver->discoveryOffset_ = 0;
             }
             receiver->poll();
-            if (q["operation"] == "submit")
+            if (!receiver)
+              return;
+            if (q["operation"] == "submit") {
               emit receiver->submissionFinished(q["plan_id"].toString(), response["job_id"].toString());
+              if (!receiver)
+                return;
+            }
             emit receiver->changed();
           },
           Qt::QueuedConnection);
@@ -846,12 +863,14 @@ void ImageJobs::submit(bool acknowledge) {
 void ImageJobs::cancel(const QString &kind, const QString &id) {
   if (!service_)
     return;
+  QPointer<ImageJobs> self(this);
   auto q = request("cancel");
   q["kind"] = kind;
   q["id"] = id;
   error_ = errorText(groups_ && groups_->contains(id) ? groups_->request(q) : service_->request(q));
   poll();
-  emit changed();
+  if (self)
+    emit changed();
 }
 void ImageJobs::retry(const QString &id) {
   if (busy_) return;
@@ -916,7 +935,11 @@ void ImageJobs::removeJob(const QString &id) {
     jobId_.clear(); job_.clear(); polledJob_ = {};
     if (!jobs_.isEmpty()) { job_ = jobs_.first().toMap(); jobId_ = job_.value("id").toString(); }
   }
-  saveHistory(); poll(); emit changed();
+  QPointer<ImageJobs> self(this);
+  saveHistory();
+  if (!self) return;
+  poll();
+  if (self) emit changed();
 }
 QVariantMap ImageJobs::jobSnapshot(const QString &id) const {
   if (id.isEmpty()) return {};
@@ -947,115 +970,151 @@ void ImageJobs::selectJob(const QString &id) {
   if (!service_ && archivedJobs_.contains(id)) { job_ = archivedJobs_.value(id).toMap(); emit changed(); return; }
   poll();
 }
+namespace {
+struct ImageJobsPollScope {
+  const void *owner{};
+  bool active{};
+  static QSet<const void *> &set() {
+    thread_local QSet<const void *> instances;
+    return instances;
+  }
+  explicit ImageJobsPollScope(const void *instance) : owner(instance) {
+    if (!set().contains(owner)) {
+      set().insert(owner);
+      active = true;
+    }
+  }
+  ~ImageJobsPollScope() {
+    if (active)
+      set().remove(owner);
+  }
+};
+} // namespace
 void ImageJobs::poll() {
-  pollHistory();
-  std::erase_if(retiredEndpoints_, [](const auto &e) { return e->idle(); });
-  if (busy_ && preparation_) {
-    const auto state = preparation_->snapshot();
-    if (state.result && state.result->error) {
-      busy_ = false;
-      finishPreparation();
-      if (mcpStarting_) releaseDesktopMcp();
-      error_ = QString::fromStdString(state.result->error->message);
-      emit changed();
+  QPointer<ImageJobs> self(this);
+  bool emitChanged = false;
+  {
+    ImageJobsPollScope pollScope(this);
+    if (!pollScope.active)
+      return;
+    pollHistory();
+    if (!self)
+      return;
+    std::erase_if(retiredEndpoints_, [](const auto &e) { return e->idle(); });
+    if (busy_ && preparation_) {
+      const auto state = preparation_->snapshot();
+      if (state.result && state.result->error) {
+        busy_ = false;
+        finishPreparation();
+        if (mcpStarting_) releaseDesktopMcp();
+        error_ = QString::fromStdString(state.result->error->message);
+        emitChanged = true;
+      }
+    }
+    if (busy_ && preparationState_) {
+      QVariantMap status;
+      { const std::lock_guard lock(preparationState_->mutex); status = preparationState_->status; }
+      status["active"] = true;
+      status["elapsed_ms"] = preparationClock_.elapsed();
+      status["cancellation_requested"] = preparationStatus_.value("cancellation_requested");
+      preparationStatus_ = std::move(status);
+      emitChanged = true;
+    }
+    if (!service_) {
+      if (!busy_ && retiredEndpoints_.empty() && !historyTask_ && !historyDirty_) timer_.stop();
+    } else {
+      bool summaryFailed = false;
+      QVariantList rows;
+      try { rows = service_->job_summaries().toVariantList(); }
+      catch (const std::exception &error) {
+        error_ = QString::fromUtf8(error.what());
+        emitChanged = true;
+        summaryFailed = true;
+      }
+      if (!summaryFailed) {
+        if (groups_) rows.append(groups_->request(request("list_jobs"))["items"].toArray().toVariantList());
+        rows.removeIf([&](const auto &v) { return archivedJobs_.value(v.toMap().value("id").toString()).toMap().value("deleted").toBool(); });
+        auto get = [&](const char *operation, const QString &id, bool useCache = true) {
+          if (QByteArrayView(operation) == "get_job" && archivedJobs_.contains(id) &&
+              std::none_of(rows.cbegin(), rows.cend(), [&](const auto &v) { return v.toMap().value("id") == id; }))
+            return archivedJobs_.value(id).toMap();
+          auto q = request(operation);
+          q["id"] = id;
+          q["limit"] = 100;
+          const bool grouped = groups_ && groups_->contains(id);
+          auto result = grouped ? groups_->request(q) : service_->request(q);
+          auto items = result["items"].toArray();
+          while (!grouped && !result["next_offset"].isNull() && !result.contains("error")) {
+            q["offset"] = result["next_offset"];
+            const auto page = service_->request(q);
+            for (const auto &item : page["items"].toArray()) items.append(item);
+            result["next_offset"] = page["next_offset"];
+            if (page.contains("error")) break;
+          }
+          result["items"] = items;
+          const bool isPlan = QByteArrayView(operation) == "get_plan";
+          auto &cached = isPlan ? polledPlan_ : polledJob_;
+          if (useCache && result == cached) return isPlan ? plan_ : job_;
+          if (useCache) cached = result;
+          return result.toVariantMap();
+        };
+        const auto plan =
+            planId_.isEmpty() ? QVariantMap{} : get("get_plan", planId_);
+        const auto job = jobId_.isEmpty() ? QVariantMap{} : get("get_job", jobId_);
+        bool historyChanged = false;
+        QSet<QString> liveIds;
+        for (const auto &row : rows) {
+          const auto summary = row.toMap();
+          const auto id = summary.value("id").toString();
+          liveIds.insert(id);
+          if (active(summary.value("state").toString()) || archivedJobs_.contains(id)) continue;
+          auto completed = get("get_job", id, false);
+          // Failed jobs can legitimately carry a top-level error. Only reject an
+          // error response that is not the requested job snapshot.
+          if (completed.value("id").toString() != id ||
+              completed.value("kind").toString() != "job") continue;
+          completed["archived"] = true;
+          completed["scope"] = scope_;
+          archivedJobs_[id] = completed;
+          historyChanged = true;
+        }
+        if (historyChanged) saveHistory();
+        if (!self)
+          return;
+        for (auto it = archivedJobs_.cbegin(); it != archivedJobs_.cend(); ++it)
+          if (!liveIds.contains(it.key()) && !it.value().toMap().value("deleted").toBool()) rows.append(it.value());
+        QVariantMap discovery;
+        if (!discoveryId_.isEmpty()) {
+          auto q = request("get_discovery");
+          q["id"] = discoveryId_;
+          q["offset"] = discoveryOffset_;
+          q["limit"] = 100;
+          discovery = service_->request(q).toVariantMap();
+        }
+        if (rows != jobs_ || plan != plan_ || job != job_ ||
+            discovery != discovery_) {
+          jobs_ = rows;
+          plan_ = plan;
+          job_ = job;
+          discovery_ = discovery;
+          emitChanged = true;
+        }
+        // Idle polling burns GUI-thread wakeups at 10 Hz: once nothing is in
+        // flight, stop; every action (preflight/dispatch/endpoint change) restarts.
+        const auto watching =
+            busy_ || historyTask_ || historyDirty_ || !retiredEndpoints_.empty() || !discoveryId_.isEmpty() ||
+            active(plan_.value("state").toString()) ||
+            active(job_.value("state").toString()) ||
+            std::any_of(rows.cbegin(), rows.cend(), [](const auto &v) {
+              return active(v.toMap().value("state").toString());
+            });
+        if (!watching && timer_.isActive())
+          timer_.stop();
+      }
     }
   }
-  if (busy_ && preparationState_) {
-    QVariantMap status;
-    { const std::lock_guard lock(preparationState_->mutex); status = preparationState_->status; }
-    status["active"] = true;
-    status["elapsed_ms"] = preparationClock_.elapsed();
-    status["cancellation_requested"] = preparationStatus_.value("cancellation_requested");
-    preparationStatus_ = std::move(status);
+  if (emitChanged && self)
     emit changed();
-  }
-  if (!service_) {
-    if (!busy_ && retiredEndpoints_.empty() && !historyTask_ && !historyDirty_) timer_.stop();
-    return;
-  }
-  QVariantList rows;
-  try { rows = service_->job_summaries().toVariantList(); }
-  catch (const std::exception &error) {
-    error_ = QString::fromUtf8(error.what());
-    emit changed();
-    return;
-  }
-  if (groups_) rows.append(groups_->request(request("list_jobs"))["items"].toArray().toVariantList());
-  rows.removeIf([&](const auto &v) { return archivedJobs_.value(v.toMap().value("id").toString()).toMap().value("deleted").toBool(); });
-  auto get = [&](const char *operation, const QString &id, bool useCache = true) {
-    if (QByteArrayView(operation) == "get_job" && archivedJobs_.contains(id) &&
-        std::none_of(rows.cbegin(), rows.cend(), [&](const auto &v) { return v.toMap().value("id") == id; }))
-      return archivedJobs_.value(id).toMap();
-    auto q = request(operation);
-    q["id"] = id;
-    q["limit"] = 100;
-    const bool grouped = groups_ && groups_->contains(id);
-    auto result = grouped ? groups_->request(q) : service_->request(q);
-    auto items = result["items"].toArray();
-    while (!grouped && !result["next_offset"].isNull() && !result.contains("error")) {
-      q["offset"] = result["next_offset"];
-      const auto page = service_->request(q);
-      for (const auto &item : page["items"].toArray()) items.append(item);
-      result["next_offset"] = page["next_offset"];
-      if (page.contains("error")) break;
-    }
-    result["items"] = items;
-    const bool isPlan = QByteArrayView(operation) == "get_plan";
-    auto &cached = isPlan ? polledPlan_ : polledJob_;
-    if (useCache && result == cached) return isPlan ? plan_ : job_;
-    if (useCache) cached = result;
-    return result.toVariantMap();
-  };
-  const auto plan =
-      planId_.isEmpty() ? QVariantMap{} : get("get_plan", planId_);
-  const auto job = jobId_.isEmpty() ? QVariantMap{} : get("get_job", jobId_);
-  bool historyChanged = false;
-  QSet<QString> liveIds;
-  for (const auto &row : rows) {
-    const auto summary = row.toMap();
-    const auto id = summary.value("id").toString();
-    liveIds.insert(id);
-    if (active(summary.value("state").toString()) || archivedJobs_.contains(id)) continue;
-    auto completed = get("get_job", id, false);
-    // Failed jobs can legitimately carry a top-level error. Only reject an
-    // error response that is not the requested job snapshot.
-    if (completed.value("id").toString() != id ||
-        completed.value("kind").toString() != "job") continue;
-    completed["archived"] = true;
-    completed["scope"] = scope_;
-    archivedJobs_[id] = completed;
-    historyChanged = true;
-  }
-  if (historyChanged) saveHistory();
-  for (auto it = archivedJobs_.cbegin(); it != archivedJobs_.cend(); ++it)
-    if (!liveIds.contains(it.key()) && !it.value().toMap().value("deleted").toBool()) rows.append(it.value());
-  QVariantMap discovery;
-  if (!discoveryId_.isEmpty()) {
-    auto q = request("get_discovery");
-    q["id"] = discoveryId_;
-    q["offset"] = discoveryOffset_;
-    q["limit"] = 100;
-    discovery = service_->request(q).toVariantMap();
-  }
-  if (rows != jobs_ || plan != plan_ || job != job_ ||
-      discovery != discovery_) {
-    jobs_ = rows;
-    plan_ = plan;
-    job_ = job;
-    discovery_ = discovery;
-    emit changed();
-  }
-  // Idle polling burns GUI-thread wakeups at 10 Hz: once nothing is in
-  // flight, stop; every action (preflight/dispatch/endpoint change) restarts.
-  const auto watching =
-      busy_ || historyTask_ || historyDirty_ || !retiredEndpoints_.empty() || !discoveryId_.isEmpty() ||
-      active(plan_.value("state").toString()) ||
-      active(job_.value("state").toString()) ||
-      std::any_of(rows.cbegin(), rows.cend(), [](const auto &v) {
-        return active(v.toMap().value("state").toString());
-      });
-  if (!watching && timer_.isActive())
-    timer_.stop();
 }
 void ImageJobs::configureScope(const QVariantMap &scope) {
   preflight({}, scope, {}, {}, "skip");
@@ -1183,8 +1242,8 @@ void ImageJobs::setMcpEnabled(bool enabled) {
     endpointName_ = "formaview-" +
                     QString::number(QCoreApplication::applicationPid()) + '-' +
                     QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QPointer<ImageJobs> self(this);
     endpoint_ = std::make_unique<ImageEndpoint>(service_, endpointName_, nullptr, groups_);
-    emit endpointEnabled(endpoint_.get());
     endpoint_->workChanged = [this] {
       // Observe on the next event-loop turn: poll() may retire this endpoint.
       // Do not erase the callback owner inside its own completion event.
@@ -1197,6 +1256,9 @@ void ImageJobs::setMcpEnabled(bool enabled) {
       emit changed();
     };
     error_.clear();
+    emit endpointEnabled(endpoint_.get());
+    if (!self)
+      return;
   } catch (const std::exception &e) {
     error_ = QString::fromUtf8(e.what());
     endpointName_.clear();

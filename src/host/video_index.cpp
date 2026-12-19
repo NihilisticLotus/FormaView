@@ -274,12 +274,18 @@ void VideoStream::prepareFlvIndex() {
   }).share();
 }
 QByteArray VideoStream::flvMetadata() const {
+  if (!flvIndex_.valid())
+    return {};
   // A slow disk must still start playing. The worker can finish caching the
   // index during playback for the next open. Closing cancels both waits.
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (!cancelled && std::chrono::steady_clock::now() < deadline) {
-    if (flvIndex_.wait_for(std::chrono::milliseconds(25)) == std::future_status::ready)
-      return flvIndex_.get();
+  try {
+    while (!cancelled && std::chrono::steady_clock::now() < deadline) {
+      if (flvIndex_.wait_for(std::chrono::milliseconds(25)) == std::future_status::ready)
+        return flvIndex_.get();
+    }
+  } catch (...) {
+    return {};
   }
   return {};
 }

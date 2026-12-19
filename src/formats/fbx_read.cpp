@@ -1,5 +1,6 @@
 #include "formaview/fbx.hpp"
 #include "formaview/file_access.hpp"
+#include "formaview/image_path.hpp"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -245,11 +246,12 @@ bool open_material(void *user, ufbx_stream *stream, const char *name,
       throw Failure(ErrorCode::OutOfScope, "Absolute material library references are not permitted");
     auto lease =
         InputLease::open(context.scope, path, 64ULL * 1024 * 1024, context.stop);
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(imaging::nativeImagePath(path), std::ios::binary);
     std::vector<std::byte> bytes(
         static_cast<std::size_t>(lease.snapshot().size_bytes));
-    if (!input.read(reinterpret_cast<char *>(bytes.data()),
-                    static_cast<std::streamsize>(bytes.size())))
+    if (!input || (!bytes.empty() &&
+                   !input.read(reinterpret_cast<char *>(bytes.data()),
+                               static_cast<std::streamsize>(bytes.size()))))
       throw Failure(ErrorCode::Io, "Cannot read material library");
     ufbx_error error{};
     if (!ufbx_open_memory_ctx(stream, info->context, bytes.data(), bytes.size(),
@@ -400,7 +402,7 @@ FbxDocument FbxDocument::read_obj(const std::filesystem::path &path,
 FbxDocument FbxDocument::read_impl(const std::filesystem::path &path,
                                    const ReadOptions &options, bool obj) {
   cancelled(options.stop);
-  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  std::ifstream f(imaging::nativeImagePath(path), std::ios::binary | std::ios::ate);
   if (!f)
     throw Failure(ErrorCode::Io, "Cannot open FBX");
   const auto end = f.tellg();
@@ -573,8 +575,8 @@ FbxDocument FbxDocument::read_impl(const std::filesystem::path &path,
     for (std::size_t i = 0; i < m->faces.count; ++i) {
       const auto face = m->faces[i];
       g.face_sizes.push_back(face.num_indices);
-      out.face_materials.push_back(m->face_material.count ? m->face_material[i]
-                                                          : 0);
+      out.face_materials.push_back(i < m->face_material.count ? m->face_material[i]
+                                                              : 0);
       for (std::uint32_t k = 0; k < face.num_indices; ++k) {
         const auto corner = face.index_begin + k;
         const auto point = m->vertex_indices[corner];

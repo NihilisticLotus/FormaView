@@ -73,7 +73,8 @@ tmsize_t read_mem(thandle_t h, void *out, tmsize_t size) {
     return -1;
   const auto n = std::min<std::uint64_t>(static_cast<std::uint64_t>(size),
                                          m.input.size() - m.position);
-  std::memcpy(out, m.input.data() + m.position, static_cast<std::size_t>(n));
+  if (n)
+    std::memcpy(out, m.input.data() + m.position, static_cast<std::size_t>(n));
   m.position += n;
   return static_cast<tmsize_t>(n);
 }
@@ -191,7 +192,7 @@ TiffInfo tiff_info(TIFF *t, Limits limits) {
   const auto base = i.photo == PHOTOMETRIC_RGB ? 3U : 1U;
   valid(i.count >= base, "Missing TIFF colour samples");
   std::uint16_t count = 0, *extras = nullptr;
-  if (TIFFGetField(t, TIFFTAG_EXTRASAMPLES, &count, &extras))
+  if (TIFFGetField(t, TIFFTAG_EXTRASAMPLES, &count, &extras) && count && extras)
     i.extras.assign(extras, extras + count);
   valid(i.extras.size() <= i.count - base, "Invalid TIFF extra sample count");
   for (auto e : i.extras)
@@ -355,7 +356,7 @@ ExtendedRasterFile ExtendedRasterFile::open(const std::filesystem::path &path,
     for (std::size_t offset = 0; offset < p->bytes.size();) {
       cancel(stop);
       auto n = std::min<std::size_t>(1024 * 1024, p->bytes.size() - offset);
-      if (!file.read(reinterpret_cast<char *>(p->bytes.data() + offset),
+      if (!file.read(reinterpret_cast<char *>(p->bytes.writable_data() + offset),
                      static_cast<std::streamsize>(n)))
         fail("Short image read", ErrorCode::Io);
       offset += n;
@@ -452,7 +453,7 @@ ExtendedRasterFile ExtendedRasterFile::open(const std::filesystem::path &path,
       props[key + "layout"] = TIFFIsTiled(t.get()) ? "tiled" : "strip";
       std::uint32_t n = 0;
       void *icc = nullptr;
-      if (TIFFGetField(t.get(), TIFFTAG_ICCPROFILE, &n, &icc)) {
+      if (TIFFGetField(t.get(), TIFFTAG_ICCPROFILE, &n, &icc) && n && icc) {
         budget(n <= 1024 * 1024);
         props[key + "icc_hex"] = hex({static_cast<const std::byte *>(icc), n});
       }

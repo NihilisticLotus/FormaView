@@ -1,13 +1,112 @@
 """Packaged localhost walkthrough. No desktop input or window captures."""
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import time
 import sys
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from desktop_mcp_tests import window_count
+
+
+async def verify_contact_sheets(call, source, frames):
+    # Portrait source with a different solid colour every four seconds.
+    args = ['ffmpeg', '-v', 'error']
+    for color in ('red', 'lime', 'blue'):
+        args += ['-f', 'lavfi', '-i', f'color={color}:s=96x160:r=5:d=4']
+    subprocess.run(args + ['-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1:a=0',
+                           '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(source)], check=True)
+    asset_id = (await call('open_asset', path=str(source)))['asset_id']
+    async def invoke(name, **kwargs):
+        return await call(name, asset_id=asset_id, **kwargs)
+    await invoke('control_video', action='pause')
+    position = (await invoke('control_video', action='seek', value=6))['position']
+    output = frames / '三段场景.png'
+    times = [9.2, 1.2, 5.2]
+    result = await invoke('export_video_contact_sheet', output=str(output), times=times, columns=2)
+    assert (result['width'], result['height'], result['columns']) == (640, 416, 2)
+    assert result['bytes'] == output.stat().st_size
+    assert hashlib.sha256(output.read_bytes()).hexdigest() == result['output_sha256']
+    assert [f['requested_seconds'] for f in result['frames']] == times
+    assert all(abs(f['player_position'] - t) < .21 for f, t in zip(result['frames'], times, strict=True))
+    rgb = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(output), '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+    def pixel(x, y):
+        p = (y * result['width'] + x) * 3
+        return rgb[p:p+3]
+    for i, primary in enumerate((2, 0, 1)):
+        x, y = (i % 2) * 320, (i // 2) * 208
+        center = pixel(x + 160, y + 90)
+        assert center[primary] > 170 and sum(center) - center[primary] < 50, center
+        assert max(pixel(x + 10, y + 90)) < 8  # Black letterbox beside a portrait frame.
+        assert any(min(pixel(xx, yy)) > 200 for yy in range(y + 180, y + 208) for xx in range(x, x+320))
+    still = await invoke('get_playback_state')
+    assert still['paused'] and still['position'] == position
+    for kwargs in ({'sample_count': 0}, {'sample_count': 17}, {'times': []}, {'times': [-1]},
+                   {'times': [12]}, {'times': [0], 'sample_count': 1}, {'columns': 0}):
+        await invoke('export_video_contact_sheet', output=str(frames/'invalid-sheet.png'), error='invalid_argument', **kwargs)
+    assert not (frames/'invalid-sheet.png').exists()
+    await invoke('export_video_contact_sheet', output=str(source.parent/'outside.png'), error='out_of_scope')
+    await invoke('export_video_contact_sheet', output=str(output), error='conflict')
+    assert hashlib.sha256(output.read_bytes()).hexdigest() == result['output_sha256']
+    await invoke('control_video', action='play')
+    started = time.monotonic()
+    default = await invoke('export_video_contact_sheet', output=str(frames/'default-sheet.png'))
+    running = await invoke('get_playback_state')
+    assert not running['paused'] and position < running['position'] <= position + time.monotonic() - started + .4
+    assert (default['width'], default['height']) == (960, 624)
+    assert len(default['frames']) == 9
+    assert all(abs(f['requested_seconds'] - (i + .5) * 12 / 9) < .001 for i, f in enumerate(default['frames']))
+
+    # Rotated, non-square pixels need both orientation and display-aspect correction.
+    wide = source.with_name('wide.mp4')
+    rotated = source.with_name('rotated.mp4')
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=lime:s=160x96:r=5:d=2',
+                    '-vf', 'drawbox=x=0:y=0:w=40:h=96:c=red:t=fill,setsar=2/1',
+                    '-c:v', 'libx264', str(wide)], check=True)
+    subprocess.run(['ffmpeg', '-v', 'error', '-display_rotation', '90', '-i', str(wide),
+                    '-c', 'copy', str(rotated)], check=True)
+    rotation = subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'stream_side_data=rotation',
+                                        '-of', 'csv=p=0', str(rotated)])
+    assert rotation.strip().strip(b',').strip() == b'90', rotation
+    previous = asset_id
+    asset_id = (await call('open_asset', path=str(rotated)))['asset_id']
+    await call('export_video_contact_sheet', asset_id=previous, output=str(frames/'stale.png'), error='input_changed')
+    assert not (frames/'stale.png').exists()
+    sheet = frames/'rotated.png'
+    await invoke('export_video_contact_sheet', output=str(sheet), times=[1])
+    def raster(path, filters):
+        return subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(path), '-frames:v', '1',
+                                        '-vf', filters, '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
+    expected = raster(rotated, 'scale=54:180,pad=320:180:(ow-iw)/2:0')
+    actual = raster(sheet, 'crop=320:180:0:0')
+    deviation = sum(abs(a-b) for a,b in zip(actual, expected, strict=True)) / len(actual)
+    assert deviation < 2, ('rotated anamorphic frame', deviation)
+
+    # A legal input component can exceed the limit once a screenshot suffix is
+    # appended. The emoji also straddles the screenshot stem's UTF-8 byte budget.
+    long_source = source.with_name('x' * 221 + '🎞' + 'y' * 12 + source.suffix)
+    long_source.write_bytes(source.read_bytes())
+    deep_output = frames
+    while len(str(deep_output)) < 260:
+        deep_output /= 'segment-' + 'x' * 40
+    deep_output.mkdir(parents=True, exist_ok=True)
+    # Capture immediately after open returns. The previous source is green
+    # while this source starts red, so this also checks the new source is ready.
+    asset_id = (await call('open_asset', path=str(long_source)))['asset_id']
+    for tool, dest, args, dimensions in [
+        ('capture_video_frame', deep_output / 'long-source-frame.png', {'subtitles': False}, (96, 160)),
+        ('export_video_contact_sheet', frames / 'long-source-sheet.png', {'times': [1], 'columns': 1}, (320, 208)),
+    ]:
+        capture = await invoke(tool, output=str(dest), **args)
+        assert (capture['width'], capture['height']) == dimensions
+        assert dest.samefile(capture['output'])
+        assert hashlib.sha256(dest.read_bytes()).hexdigest() == capture['output_sha256']
+        if tool == 'capture_video_frame':
+            red, green, blue = raster(dest, 'scale=1:1')
+            assert red > 200 and green + blue < 50, (red, green, blue)
 
 
 async def run(runtime, clip, out, window=False):
@@ -20,8 +119,9 @@ async def run(runtime, clip, out, window=False):
     subtitle.write_text('1\n00:00:50,000 --> 00:01:20,000\nFormaView MCP subtitle test\n', 'utf8')
     dual = fixtures / 'dual.mkv'
     chapters = fixtures / 'chapters.txt'
-    chapters.write_text(';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n'
-                        '[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n', 'utf8')
+    chapters.write_text(';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2031\ntitle=One\n'
+                        '[CHAPTER]\nTIMEBASE=1/1000\nSTART=2031\nEND=2032\ntitle=Cue\n'
+                        '[CHAPTER]\nTIMEBASE=1/1000\nSTART=2032\nEND=4000\ntitle=Two\n', 'utf8')
     subprocess.run(['ffmpeg','-v','error','-i',str(clip),'-i',str(chapters),'-map_chapters','1','-t','4','-map','0:v:0','-map','0:a:0',
         '-map','0:a:0','-c','copy',str(dual)],check=True)
     scope = out/'scope.json'
@@ -76,10 +176,13 @@ async def run(runtime, clip, out, window=False):
                     changed = await call('set_video_toggle', name=name, enabled=enabled)
                     assert changed[field] == enabled and changed['subtitle_id'] == original['subtitle_id']
                     assert changed['volume'] == original['volume']
-            for delay in (-350, 1250, 0):
-                changed = await call('control_video', action='subtitle_delay_ms', value=delay)
-                assert changed['subtitle_delay_ms'] == delay
-            await call('control_video', action='subtitle_delay_ms', value=60001, error='invalid_argument')
+            for action, other in [('audio_delay_ms', 'subtitle_delay_ms'), ('subtitle_delay_ms', 'audio_delay_ms')]:
+                for delay in (-350, 1250, 0):
+                    changed = await call('control_video', action=action, value=delay)
+                    assert changed[action] == delay and changed[other] == original[other]
+                    assert changed['paused'] and (await call('get_playback_state'))[action] == delay
+                for bad in (60001, -60001, .5):
+                    await call('control_video', action=action, value=bad, error='invalid_argument')
             await call('control_video', action='seek', value=6)
             for delta, expected in [(4,10),(-6,4)]:
                 changed = await call('control_video', action='seek_relative', value=delta)
@@ -87,11 +190,20 @@ async def run(runtime, clip, out, window=False):
             await call('control_video', action='seek_relative', value=-20, error='invalid_argument')
             for rate in (8, 1):
                 assert (await call('control_video',action='speed',value=rate))['speed'] == rate
-            await call('video_chapters')
+            listing = await call('video_chapters')
+            state = await call('get_playback_state')
+            assert state['chapter_count'] == len(listing['chapters']) and state['chapter'] == listing['current']
+            if not listing['chapters']:
+                assert state['chapter'] == -1 and state['chapter_title'] is None and state['chapter_start'] is None
             await call('video_playlist',action='previous',error='invalid_argument')
             tracks = (await call('list_video_tracks'))['tracks']
+            assert (await call('list_video_tracks', query='absent-track-zzz'))['tracks'] == []
             for kind in ('audio','sub'):
                 track = next(t for t in tracks if t['type']==kind)
+                assert (await call('list_video_tracks', type=kind))['tracks'] == [t for t in tracks if t['type']==kind]
+                query = (track['codec'] + ' ' + str(track['id'])).upper()
+                found = (await call('list_video_tracks', type=kind, query=query))['tracks']
+                assert track in found and all(t['type'] == kind for t in found)
                 await call('select_video_track',type=kind,id=0)
                 await call('select_video_track',type=kind,id=track['id'])
             await call('select_video_track',type='audio',id=4000,error='invalid_argument')
@@ -145,14 +257,28 @@ async def run(runtime, clip, out, window=False):
             await call('video_ab_loop',action='clear')
             await asyncio.sleep(.85)
             assert (await call('control_video',action='pause'))['position']>60.6
+            await call('control_video', action='play')
+            adjusted = await call('control_video', action='audio_delay_ms', value=150)
+            assert not adjusted['paused'] and adjusted['audio_delay_ms'] == 150
+            await asyncio.sleep(.25)
+            assert (await call('get_playback_state'))['position'] > adjusted['position']
             asset=(await call('open_asset',path=str(dual)))['asset_id']
-            await call('control_video',action='pause')
+            assert (await call('control_video',action='pause'))['audio_delay_ms'] == 0
             entries = await call('video_chapters')
-            assert [ch['title'] for ch in entries['chapters']] == ['One','Two']
-            for index in (1,0):
+            assert [ch['title'] for ch in entries['chapters']] == ['One','Cue','Two']
+            for index in (2,0):
                 changed = await call('video_chapters',action='select',index=index)
                 assert changed['chapter'] == index and abs(changed['position'] - entries['chapters'][index]['time']) < .05
-            await call('video_chapters',action='select',index=2,error='invalid_argument')
+                entry = entries['chapters'][index]
+                for state in (changed, await call('get_playback_state')):
+                    assert state['chapter_count'] == 3 and state['chapter_title'] == entry['title']
+                    assert state['chapter_start'] == entry['time'] and state['paused']
+            # A valid chapter may fit entirely between two presented frames.
+            cue = await call('video_chapters', action='select', index=1)
+            current = max(i for i, ch in enumerate(entries['chapters']) if ch['time'] <= cue['position'])
+            assert cue['paused'] and abs(cue['position'] - entries['chapters'][1]['time']) < .05
+            assert cue['chapter'] == current and cue['chapter_title'] == entries['chapters'][current]['title']
+            await call('video_chapters',action='select',index=3,error='invalid_argument')
             await call('set_video_toggle',name='loop-file',enabled=True)
             await call('control_video',action='seek',value=3.6)
             await call('control_video',action='play')
@@ -166,8 +292,15 @@ async def run(runtime, clip, out, window=False):
             await call('set_video_toggle',name='loop-file',enabled=False)
             ids=[t['id'] for t in (await call('list_video_tracks'))['tracks'] if t['type']=='audio']
             assert len(ids)==2
+            await call('control_video',action='seek',value=.5)
+            await call('control_video',action='play')
             for i in reversed(ids):
-                assert (await call('select_video_track',type='audio',id=i))['audio_id']==i
+                changed = await call('select_video_track',type='audio',id=i)
+                assert changed['audio_id'] == i and not changed['paused']
+                await asyncio.sleep(.15)
+                assert (await call('get_playback_state'))['position'] > changed['position']
+            await call('control_video',action='pause')
+            await verify_contact_sheets(call, fixtures / '三段场景.mp4', frames)
             report['passed']=True
     finally:
         if host and host.returncode is None:

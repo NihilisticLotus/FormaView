@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <list>
@@ -32,10 +33,12 @@ QShader shader(const char *name) {
   return s;
 }
 std::uint64_t gpu_usage(QRhi *rhi) {
-  if (rhi->backend() != QRhi::D3D11)
+  if (!rhi || rhi->backend() != QRhi::D3D11)
     return 0;
   const auto *handles =
       static_cast<const QRhiD3D11NativeHandles *>(rhi->nativeHandles());
+  if (!handles || !handles->dev)
+    return 0;
   Microsoft::WRL::ComPtr<IDXGIDevice> device;
   Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
   Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
@@ -52,10 +55,16 @@ std::uint64_t gpu_usage(QRhi *rhi) {
 class Renderer final : public QQuickRhiItemRenderer {
 public:
   ~Renderer() override {
+    if (readbackState) {
+      readbackState->alive = false;
+      readbackState->callback = {};
+      readbackState.reset();
+    }
     residentCache.clear();
     floorPipeline.reset(); guidePipeline.reset();
     selectionPipeline.reset();
     guideVertices.reset();
+    deformationBuffer.reset();
     retiredBuffers.clear();
     extraTextures.clear();
     pipeline.reset();
@@ -67,8 +76,14 @@ public:
     sampler.reset();
     vertices.reset();
     uniform.reset();
+    skinRanges.reset();
+    morphRanges.reset();
+    influenceTexture.reset();
+    paletteTexture.reset();
+    morphTexture.reset();
+    skinSampler.reset();
     if (observe)
-      observe({0, 0, 0, 0, owner ? gpu_usage(owner) : 0, true});
+      observe({0, 0, 0, 0, owner && !owner->isDeviceLost() ? gpu_usage(owner) : 0, true});
   }
   void synchronize(QQuickRhiItem *item) override {
     const auto *source = static_cast<Item *>(item);
@@ -102,6 +117,11 @@ public:
       retiredBuffers.clear();
       deformationBuffer.reset(); deformationBytes=0; deformationFrame.reset();
       if (!readbackCompleted) {
+        if (readbackState) {
+          readbackState->alive = false;
+          readbackState->callback = {};
+          readbackState.reset();
+        }
         readback_started = false;
         readbackPasses = 0;
       }
@@ -121,8 +141,9 @@ public:
       sampler.reset();
       vertices.reset();
       uniform.reset();
-      skinSource.reset(); skinRanges.reset(); morphRanges.reset(); influenceTexture.reset(); paletteTexture.reset(); morphTexture.reset();
-      skinBytes=0; poseRevision=~std::uint64_t{}; guidePoseRevision=~std::uint64_t{};
+      skinSource.reset(); skinRanges.reset(); morphRanges.reset(); influenceTexture.reset(); paletteTexture.reset(); morphTexture.reset(); skinSampler.reset();
+      skinBytes=0; skinFailed=false; poseRevision=~std::uint64_t{}; guidePoseRevision=~std::uint64_t{};
+      lastRenderPass = nullptr; lastSampleCount = 0;
       owner = rhi();
       revision = ~std::uint64_t{};
     }
@@ -136,10 +157,28 @@ public:
     }
   }
   void render(QRhiCommandBuffer *cb) override {
+    if (!rhi() || rhi()->isDeviceLost())
+      return;
     if (!frameFailed && owner != rhi()) initialize(nullptr);
     if (frameFailed) {
       cb->beginPass(renderTarget(), sceneBackground, {1, 0}); cb->endPass();
       return;
+    }
+    if (auto *rt = renderTarget()) {
+      const int sc = rt->sampleCount();
+      auto *rp = rt->renderPassDescriptor();
+      if (lastRenderPass != rp || lastSampleCount != sc) {
+        if (lastRenderPass != nullptr || lastSampleCount != 0) {
+          residentCache.clear();
+          floorPipeline.reset(); guidePipeline.reset();
+          selectionPipeline.reset();
+          pipeline.reset();
+          blendedPipeline.reset();
+          uvBackgroundPipeline.reset();
+        }
+        lastRenderPass = rp;
+        lastSampleCount = sc;
+      }
     }
     // The previous frame has been submitted: buffers replaced during it can go now.
     retiredBuffers.clear();
@@ -160,7 +199,7 @@ public:
       sampler.reset();
       vertices.reset();
       extraTextures.clear();
-      skinSource.reset(); skinRanges.reset(); morphRanges.reset(); influenceTexture.reset(); paletteTexture.reset(); morphTexture.reset(); skinBytes=0;
+      skinSource.reset(); skinRanges.reset(); morphRanges.reset(); influenceTexture.reset(); paletteTexture.reset(); morphTexture.reset(); skinSampler.reset(); skinBytes=0;
       revision = ~std::uint64_t{};
       cb->beginPass(renderTarget(), sceneBackground, {1, 0});
       cb->endPass();
@@ -177,7 +216,7 @@ public:
       pipeline.reset(); blendedPipeline.reset(); floorPipeline.reset(); guidePipeline.reset(); selectionPipeline.reset(); uvBackgroundPipeline.reset();
       guideBindings.reset();
     bindings.reset(); guideBindings.reset(); extraTextures.clear(); texture.reset(); vertices.reset(); guideVertices.reset();
-      skinRanges.reset(); morphRanges.reset(); influenceTexture.reset(); paletteTexture.reset(); morphTexture.reset();
+      skinRanges.reset(); morphRanges.reset(); influenceTexture.reset(); paletteTexture.reset(); morphTexture.reset(); skinSampler.reset();
       skinSource=data->skin; uploadedFrame.reset(); activeBytes=0; revision=~std::uint64_t{};
       poseRevision=~std::uint64_t{}; guidePoseRevision=~std::uint64_t{}; skinFailed=false;
     }
@@ -185,6 +224,9 @@ public:
     std::uint64_t uploadedBytes = 0;
     bool residentHit = false;
     auto *updates = rhi()->nextResourceUpdateBatch();
+    if (data->vertices.size() > vertex_upload_budget / sizeof(Vertex)) {
+      rejectFrame(cb, updates, "Render upload budget/shape rejected"); return;
+    }
     if (skinSource && !prepareSkin(updates, uploadedBytes)) {
       updates->release();
       cb->beginPass(renderTarget(), sceneBackground, {1,0}); cb->endPass();
@@ -241,7 +283,7 @@ public:
                                         QRhiBuffer::VertexBuffer,
                                         static_cast<quint32>(bytes)));
         if (!vertices->create()) {
-          if(skinSource){rejectSkin("Vertex allocation failed");updates->release();return;}
+          if(skinSource){failSkin(cb, updates, "Vertex allocation failed");return;}
           rejectFrame(cb, updates, "Vertex allocation failed"); return;
           }
       }
@@ -274,7 +316,7 @@ public:
               rhi()->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer,
                                static_cast<quint32>(guideBytes)));
           if (!guideVertices->create()) {
-            if(skinSource){rejectSkin("Guide allocation failed");updates->release();return;}
+            if(skinSource){failSkin(cb, updates, "Guide allocation failed");return;}
             rejectFrame(cb, updates, "Guide allocation failed"); return;
             }
         }
@@ -294,7 +336,7 @@ public:
     bindings.reset();
         texture.reset(rhi()->newTexture(QRhiTexture::RGBA32F, size));
         if (!texture->create()) {
-          if(skinSource){rejectSkin("Float texture unavailable");updates->release();return;}
+          if(skinSource){failSkin(cb, updates, "Float texture unavailable");return;}
           rejectFrame(cb, updates, "Float texture unavailable"); return;
           }
         if (!sampler) {
@@ -302,14 +344,14 @@ public:
               QRhiSampler::Nearest, QRhiSampler::Nearest, QRhiSampler::None,
               QRhiSampler::Repeat, QRhiSampler::Repeat));
           if (!sampler->create()) {
-            if(skinSource){rejectSkin("Sampler failed");updates->release();return;}
+            if(skinSource){failSkin(cb, updates, "Sampler failed");return;}
             rejectFrame(cb, updates, "Sampler failed"); return;
             }
         }
         bindings.reset(rhi()->newShaderResourceBindings());
         configureBindings(bindings.get(), texture.get(), sampler.get());
         if (!bindings->create()) {
-          if(skinSource){rejectSkin("Bindings failed");updates->release();return;}
+          if(skinSource){failSkin(cb, updates, "Bindings failed");return;}
           rejectFrame(cb, updates, "Bindings failed"); return;
           }
       }
@@ -324,13 +366,24 @@ public:
                      [](const auto &gpu, const auto &cpu) { return gpu->source == cpu; });
       if (!reuseTextures) {
         extraTextures.clear();
+        const int maxTextureSize = rhi()->resourceLimit(QRhi::TextureSizeMax);
+        constexpr std::uint64_t maxExtraBytes = 2048ULL * 1024 * 1024;
+        std::uint64_t totalExtraBytes = 0;
         for (const auto &src : data->textures) {
           if (!src || src->width <= 0 || src->height <= 0 ||
+              maxTextureSize <= 0 || src->width > maxTextureSize ||
+              src->height > maxTextureSize ||
               src->rgba.size() != static_cast<std::size_t>(src->width) *
-                                      static_cast<std::size_t>(src->height) * 4) {
+                                      static_cast<std::size_t>(src->height) * 4 ||
+              src->rgba.size() > std::numeric_limits<quint32>::max() / sizeof(float)) {
             rejectFrame(cb, updates, "Model texture shape rejected"); return;
           }
-          uploadedBytes += src->rgba.size() * sizeof(float);
+          const auto texBytes = static_cast<std::uint64_t>(src->rgba.size()) * sizeof(float);
+          if (texBytes > maxExtraBytes - totalExtraBytes) {
+            rejectFrame(cb, updates, "Model texture budget rejected"); return;
+          }
+          totalExtraBytes += texBytes;
+          uploadedBytes += texBytes;
           auto extra = std::make_unique<ExtraTexture>();
           extra->source = src;
           extra->texture.reset(rhi()->newTexture(
@@ -339,7 +392,7 @@ public:
                   ? QRhiTexture::MipMapped | QRhiTexture::UsedWithGenerateMips
                   : QRhiTexture::Flags{}));
           if (!extra->texture->create()) {
-            if(skinSource){rejectSkin("Model texture allocation failed");updates->release();return;}
+            if(skinSource){failSkin(cb, updates, "Model texture allocation failed");return;}
             rejectFrame(cb, updates, "Model texture allocation failed"); return;
             }
           const auto wrap = [](int mode) {
@@ -355,13 +408,13 @@ public:
                   : QRhiSampler::None,
               wrap(src->wrapU), wrap(src->wrapV)));
           if (!extra->sampler->create()) {
-            if(skinSource){rejectSkin("Model sampler allocation failed");updates->release();return;}
+            if(skinSource){failSkin(cb, updates, "Model sampler allocation failed");return;}
             rejectFrame(cb, updates, "Model sampler allocation failed"); return;
             }
           extra->bindings.reset(rhi()->newShaderResourceBindings());
           configureBindings(extra->bindings.get(), extra->texture.get(), extra->sampler.get());
           if (!extra->bindings->create()) {
-            if(skinSource){rejectSkin("Model texture bindings failed");updates->release();return;}
+            if(skinSource){failSkin(cb, updates, "Model texture bindings failed");return;}
             rejectFrame(cb, updates, "Model texture bindings failed"); return;
             }
           QRhiTextureSubresourceUploadDescription pixels(
@@ -409,12 +462,24 @@ public:
       }
     }
     if (skinSource && payload->selectionVertices && payload->revision!=guidePoseRevision) {
+      constexpr std::size_t maxAnimatedGuideBytes = 16ULL * 1024 * 1024;
+      if (payload->guides.empty() ||
+          payload->guides.size() > maxAnimatedGuideBytes / sizeof(Vertex) ||
+          payload->gridVertices +
+                  static_cast<std::uint64_t>(payload->selectionVertices) +
+                  payload->directionVertices >
+              payload->guides.size() ||
+          payload->directionVertices % 2 || payload->selectionVertices % 2 ||
+          payload->gridVertices % 2 || payload->guides.size() % 2) {
+        failSkin(cb, updates, "Invalid GPU animated guide geometry");
+        return;
+      }
       const auto bytes=payload->guides.size()*sizeof(Vertex);
       if (!guideVertices || guideVertices->size()!=bytes) {
         // The static block above may already have queued an update on this buffer in the same batch.
         if (guideVertices) retiredBuffers.push_back(std::move(guideVertices));
         guideVertices.reset(rhi()->newBuffer(QRhiBuffer::Dynamic,QRhiBuffer::VertexBuffer,static_cast<quint32>(bytes)));
-        if(!guideVertices->create()){rejectSkin("GPU animated guides allocation failed");updates->release();return;}
+        if(!guideVertices->create()){failSkin(cb, updates, "GPU animated guides allocation failed");return;}
       }
       updates->updateDynamicBuffer(guideVertices.get(),0,static_cast<quint32>(bytes),payload->guides.data());uploadedBytes+=bytes;
       guidePoseRevision=payload->revision;
@@ -423,7 +488,7 @@ public:
       guideBindings.reset(rhi()->newShaderResourceBindings());
       using B=QRhiShaderResourceBinding;
       guideBindings->setBindings({B::uniformBuffer(0,B::VertexStage|B::FragmentStage,uniform.get()),B::sampledTexture(1,B::FragmentStage,texture.get(),sampler.get())});
-      if(!guideBindings->create()){if(skinSource){rejectSkin("Guide bindings failed");updates->release();return;}rejectFrame(cb, updates, "Guide bindings failed");return;}
+      if(!guideBindings->create()){if(skinSource){failSkin(cb, updates, "Guide bindings failed");return;}rejectFrame(cb, updates, "Guide bindings failed");return;}
     }
     trimResidents();
     if (!pipeline) {
@@ -470,7 +535,7 @@ public:
                                      : QRhiGraphicsPipeline::Triangles);
       pipeline->setPolygonMode(wireMode ? QRhiGraphicsPipeline::Line : QRhiGraphicsPipeline::Fill);
       if (!pipeline->create()) {
-        if(skinSource){rejectSkin("Pipeline failed");updates->release();return;}
+        if(skinSource){failSkin(cb, updates, "Pipeline failed");return;}
         rejectFrame(cb, updates, "Pipeline failed"); return;
         }
     }
@@ -488,7 +553,7 @@ public:
       uvBackgroundPipeline->setDepthWrite(true);
       uvBackgroundPipeline->setTopology(QRhiGraphicsPipeline::Triangles);
       if (!uvBackgroundPipeline->create()) {
-        if(skinSource){rejectSkin("UV background pipeline failed");updates->release();return;}
+        if(skinSource){failSkin(cb, updates, "UV background pipeline failed");return;}
         rejectFrame(cb, updates, "UV background pipeline failed"); return;
         }
     }
@@ -528,7 +593,7 @@ public:
       guidePipeline->setDepthWrite(false);
       guidePipeline->setTopology(QRhiGraphicsPipeline::Lines);
       if (!guidePipeline->create()) {
-        if(skinSource){rejectSkin("Guide pipeline failed");updates->release();return;}
+        if(skinSource){failSkin(cb, updates, "Guide pipeline failed");return;}
         rejectFrame(cb, updates, "Guide pipeline failed"); return;
         }
     }
@@ -546,7 +611,7 @@ public:
       selectionPipeline->setDepthWrite(false);
       selectionPipeline->setTopology(QRhiGraphicsPipeline::Lines);
       if (!selectionPipeline->create()) {
-        if(skinSource){rejectSkin("Skeleton selection pipeline failed");updates->release();return;}
+        if(skinSource){failSkin(cb, updates, "Skeleton selection pipeline failed");return;}
         rejectFrame(cb, updates, "Skeleton selection pipeline failed"); return;
         }
     }
@@ -571,7 +636,7 @@ public:
       blend.dstColor = QRhiGraphicsPipeline::OneMinusSrcAlpha;
       blendedPipeline->setTargetBlends({blend});
       if (!blendedPipeline->create()) {
-        if(skinSource){rejectSkin("Transparent pipeline failed");updates->release();return;}
+        if(skinSource){failSkin(cb, updates, "Transparent pipeline failed");return;}
         rejectFrame(cb, updates, "Transparent pipeline failed"); return;
         }
     }
@@ -605,6 +670,23 @@ public:
          static_cast<std::size_t>(data->backgroundTexture) >= extraTextures.size())) {
       rejectFrame(cb, updates, "Invalid UV background range"); return;
     }
+    const auto guideData=payload->geometry?payload:data;
+    if (guideVertices &&
+        (guideData->gridVertices +
+                 static_cast<std::uint64_t>(guideData->selectionVertices) +
+                 guideData->directionVertices >
+             guideData->guides.size() ||
+         guideData->guides.size() * sizeof(Vertex) > guideVertices->size())) {
+      rejectFrame(cb, updates, "Invalid guide draw range"); return;
+    }
+    for (const auto &draw : draws()) {
+      if (draw.texture < -1 ||
+          (draw.texture >= 0 &&
+           static_cast<std::size_t>(draw.texture) >= extraTextures.size()) ||
+          static_cast<std::uint64_t>(draw.first) + draw.count > data->vertices.size()) {
+        rejectFrame(cb, updates, "Invalid draw range or texture index"); return;
+      }
+    }
     cb->beginPass(renderTarget(), skinProbe ? QColor(24, 24, 24, 0) : sceneBackground, {1, 0}, updates);
     cb->setGraphicsPipeline(pipeline.get());
     cb->setViewport({0, 0,
@@ -635,7 +717,6 @@ public:
       cb->setGraphicsPipeline(pipeline.get());
       cb->setShaderResources(bindings.get());
     }
-    const auto guideData=payload->geometry?payload:data;
     const auto drawGuides = [&] {
       if (!guideVertices ||
           (!showGrid && !showAxes && !guideData->directionVertices && !guideData->selectionVertices) ||
@@ -699,16 +780,25 @@ public:
     }
     cb->endPass();
     if (frameSubmitted) frameSubmitted(payload);
+    if (readbackState && readbackState->completed)
+      readbackCompleted = true;
     if (readback && !readback_started) {
       readback_started = true;
-      result.completed = [this] {
-        if (readbackCompleted)
+      auto state = std::make_shared<ReadbackState>();
+      state->callback = readback;
+      state->result.completed = [state] {
+        auto self = state;
+        const auto callback = std::move(self->callback);
+        self->result.completed = {};
+        if (!self->alive || self->completed)
           return;
-        readbackCompleted = true;
-        readback(result.data, result.pixelSize);
+        self->completed = true;
+        if (callback)
+          callback(self->result.data, self->result.pixelSize);
       };
+      readbackState = state;
       auto *batch = rhi()->nextResourceUpdateBatch();
-      batch->readBackTexture(QRhiReadbackDescription(colorTexture()), &result);
+      batch->readBackTexture(QRhiReadbackDescription(colorTexture()), &state->result);
       cb->resourceUpdate(batch);
     }
     if (observe)
@@ -717,11 +807,18 @@ public:
                uploadedBytes,
                static_cast<std::uint32_t>(residentCache.size() + 1),
                residentHit, payload->clip, payload->seconds, bool(skinSource)});
+    if (readbackState && readbackState->completed)
+      readbackCompleted = true;
     if (readback && !readbackCompleted) {
       if (++readbackPasses < 120)
         update();
       else {
         readbackCompleted = true;
+        if (readbackState) {
+          readbackState->alive = false;
+          readbackState->callback = {};
+          readbackState.reset();
+        }
         readback({}, {});
       }
     }
@@ -860,14 +957,42 @@ private:
     // A partially created resource must never be reused by the next frame.
     // initialize() retires all resources before a new payload is rendered.
     owner = nullptr;
+    if (readbackState) { readbackState->alive = false; readbackState->callback = {}; readbackState.reset(); }
     if (readback && !readbackCompleted) { readbackCompleted = true; readback({}, {}); }
     if (cb) { cb->beginPass(renderTarget(), sceneBackground, {1, 0}); cb->endPass(); }
   }
   bool rejectSkin(QString reason) {
     if (!skinFailed) { qWarning().noquote()<<"GPU skinning CPU fallback:"<<reason; if(skinFailure)skinFailure(reason,payload); }
     skinFailed=true;
+    if (readbackState) { readbackState->alive = false; readbackState->callback = {}; readbackState.reset(); }
     if(readback && !readbackCompleted){readbackCompleted=true;readback({},{});}
     return false;
+  }
+  void failSkin(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch *updates,
+                const QString &reason) {
+    rejectSkin(reason);
+    if (updates) updates->release();
+    // Drop partially created resources while keeping skinFailed=true so the
+    // current skinSource stays on fallback and the next starts clean.
+    floorPipeline.reset(); guidePipeline.reset();
+    selectionPipeline.reset();
+    pipeline.reset();
+    blendedPipeline.reset();
+    uvBackgroundPipeline.reset();
+    guideBindings.reset();
+    bindings.reset();
+    extraTextures.clear();
+    texture.reset();
+    sampler.reset();
+    vertices.reset();
+    guideVertices.reset();
+    skinRanges.reset(); morphRanges.reset();
+    influenceTexture.reset(); paletteTexture.reset(); morphTexture.reset();
+    skinSampler.reset();
+    uploadedFrame.reset();
+    activeBytes = 0;
+    revision = ~std::uint64_t{};
+    if (cb) { cb->beginPass(renderTarget(), sceneBackground, {1, 0}); cb->endPass(); }
   }
   bool prepareSkin(QRhiResourceUpdateBatch *batch, std::uint64_t &uploaded) {
     if (skinFailed) return rejectSkin("GPU skinning remains unavailable");
@@ -879,10 +1004,15 @@ private:
     // Palette = cluster matrices (16 floats each, up to morphPaletteBase*4)
     // plus morph weight rows (groups x stride floats) when morphs animate.
     const auto clusterFloats = static_cast<std::size_t>(skinSource->morphPaletteBase) * 4;
-    if (skinSource->ranges.size()!=data->vertices.size() || skinSource->influences.empty() || payload->palette.empty() || payload->palette.size()<clusterFloats ||
+    if (data->vertices.size() > vertex_upload_budget / sizeof(Vertex) ||
+        skinSource->ranges.size()!=data->vertices.size() ||
+        skinSource->morphRanges.size()!=data->vertices.size() ||
+        skinSource->influences.empty() || payload->palette.empty() || payload->palette.size()<clusterFloats ||
+        (skinSource->morphStride && skinSource->morph.empty()) ||
         (skinSource->morphStride ? (payload->palette.size()-clusterFloats)%skinSource->morphStride : payload->palette.size()%16))
       return rejectSkin("Invalid GPU skin geometry/palette shape");
     const auto shape=[&](std::size_t floats) {
+      if (!floats) return QSize{};
       const auto texels=(floats+3)/4;
       const auto width=std::min<std::size_t>(std::min(limit,1024),texels);
       const auto height=(texels+width-1)/width;
@@ -890,7 +1020,8 @@ private:
     };
     const auto influenceSize=shape(skinSource->influences.size()), paletteSize=shape(payload->palette.size());
     const auto morphSize=skinSource->morphStride?shape(skinSource->morph.size()):QSize(1,1);
-    if (influenceSize.isEmpty() || paletteSize.isEmpty() || skinSource->influences.size()>32ULL*1024*1024 || payload->palette.size()>32ULL*1024*1024 || skinSource->morph.size()>128ULL*1024*1024)
+    if (influenceSize.isEmpty() || paletteSize.isEmpty() || morphSize.isEmpty() ||
+        skinSource->influences.size()>32ULL*1024*1024 || payload->palette.size()>32ULL*1024*1024 || skinSource->morph.size()>128ULL*1024*1024)
       return rejectSkin("GPU skin texture budget exceeded");
     if (!skinRanges) {
       if(!shader(":/shaders/skin.vert.qsb").isValid())return rejectSkin("GPU skin shader unavailable");
@@ -900,23 +1031,27 @@ private:
       paletteTexture.reset(rhi()->newTexture(QRhiTexture::RGBA32F,paletteSize));
       morphTexture.reset(rhi()->newTexture(QRhiTexture::RGBA32F,skinSource->morphStride?morphSize:QSize(1,1)));
       skinSampler.reset(rhi()->newSampler(QRhiSampler::Nearest,QRhiSampler::Nearest,QRhiSampler::None,QRhiSampler::ClampToEdge,QRhiSampler::ClampToEdge));
-      if (!skinRanges->create() || !morphRanges->create() || !influenceTexture->create() || !paletteTexture->create() || !morphTexture->create() || !skinSampler->create())
+      if (!skinRanges->create() || !morphRanges->create() || !influenceTexture->create() || !paletteTexture->create() || !morphTexture->create() || !skinSampler->create()) {
+        skinRanges.reset(); morphRanges.reset(); influenceTexture.reset(); paletteTexture.reset(); morphTexture.reset(); skinSampler.reset();
         return rejectSkin("GPU skin resource allocation failed");
+      }
       batch->uploadStaticBuffer(skinRanges.get(),skinSource->ranges.data());
       if (!skinSource->morphRanges.empty())
         batch->uploadStaticBuffer(morphRanges.get(),skinSource->morphRanges.data());
       std::vector<float> padded(static_cast<std::size_t>(influenceSize.width())*influenceSize.height()*4);
       std::copy(skinSource->influences.begin(),skinSource->influences.end(),padded.begin());
       batch->uploadTexture(influenceTexture.get(),QRhiTextureUploadDescription({QRhiTextureUploadEntry(0,0,QRhiTextureSubresourceUploadDescription(padded.data(),static_cast<quint32>(padded.size()*4)))}));
+      std::size_t morphBytes = 0;
       if (skinSource->morphStride) {
         std::vector<float> morphPadded(static_cast<std::size_t>(morphSize.width())*morphSize.height()*4);
         std::copy(skinSource->morph.begin(),skinSource->morph.end(),morphPadded.begin());
         batch->uploadTexture(morphTexture.get(),QRhiTextureUploadDescription({QRhiTextureUploadEntry(0,0,QRhiTextureSubresourceUploadDescription(morphPadded.data(),static_cast<quint32>(morphPadded.size()*4)))}));
-        uploaded+=morphPadded.size()*4;
+        morphBytes = morphPadded.size()*4;
+        uploaded+=morphBytes;
       }
       uploaded+=skinSource->ranges.size()*8+padded.size()*4;
       influenceWidth=influenceSize.width(); paletteWidth=paletteSize.width(); morphWidth=skinSource->morphStride?morphSize.width():0;
-      skinBytes=skinSource->ranges.size()*8+padded.size()*4+static_cast<std::size_t>(paletteSize.width())*paletteSize.height()*16;
+      skinBytes=skinSource->ranges.size()*8+skinSource->morphRanges.size()*8+padded.size()*4+static_cast<std::size_t>(paletteSize.width())*paletteSize.height()*16+morphBytes;
       qInfo()<<"GPU skinning active:"<<rhi()->driverInfo()<<"vertices"<<data->vertices.size()<<"clusters"<<payload->palette.size()/16<<"influence bytes"<<padded.size()*4;
     }
     if (paletteTexture->pixelSize()!=paletteSize) return rejectSkin("GPU pose palette changed geometry domain");
@@ -944,7 +1079,15 @@ private:
   int requestedShading{};
   std::function<void(Observation)> observe;
   std::function<void(QByteArray, QSize)> readback;
-  QRhiReadbackResult result;
+  struct ReadbackState {
+    QRhiReadbackResult result;
+    std::function<void(QByteArray, QSize)> callback;
+    bool completed{};
+    bool alive{true};
+  };
+  std::shared_ptr<ReadbackState> readbackState;
+  QRhiRenderPassDescriptor *lastRenderPass{};
+  int lastSampleCount{};
   bool requested{}, readback_started{}, readbackCompleted{};
   unsigned readbackPasses{};
   bool lineMode{};

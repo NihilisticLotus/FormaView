@@ -12,7 +12,7 @@
 namespace {
 using namespace formaview;
 void appendGuides(render::Frame &frame, const ModelDocument &document) {
-  const auto origin = -document.center / document.radius;
+  const auto origin = -document.center / std::max(document.radius, 1e-6F);
   const auto guide = [&](QVector3D p, QVector3D tint) {
     frame.guides.push_back({p.x(), p.y(), p.z(), 0, 0, 0, 0, 1, 0, tint.x(),
                            tint.y(), tint.z(), 1, -2, .5F});
@@ -343,7 +343,7 @@ std::shared_ptr<const render::Frame> build(const ModelDocument &document,
           raw = world->map(QVector3D{});
         }
         const auto result = (document.displayBasis.map(raw) - document.center) /
-                            document.radius;
+                            std::max(document.radius, 1e-6F);
         if (!std::isfinite(result.x()) || !std::isfinite(result.y()) ||
             !std::isfinite(result.z()))
           return {};
@@ -497,7 +497,8 @@ std::shared_ptr<const render::Frame> build(const ModelDocument &document,
         usedPoints[point] = true;
         ++f->sourcePoints;
       }
-      auto pos = (m.points.at(point) - document.center) / document.radius;
+      auto pos = (m.points.at(point) - document.center) /
+                 std::max(document.radius, 1e-6F);
       const auto *posed = pose && mode != 1
                               ? &pose->vertices.at(posedCorners.at(corner))
                               : nullptr;
@@ -741,7 +742,7 @@ ModelFrames buildAbcStreamFrames(const ModelDocument &d, const ModelRenderState 
       throw formaview::skeletal::Failure(formaview::ErrorCode::Cancelled,"ABC frame cancelled");
     const auto [mi,corner]=base->sourceCorners[vi];
     const auto &m=d.meshes.at(mi);
-    const auto p=(m.points.at(m.corners.at(corner))-d.center)/d.radius;
+    const auto p=(m.points.at(m.corners.at(corner))-d.center)/std::max(d.radius,1e-6F);
     const auto n=m.unlit?QVector3D(.4F,.7F,1):m.normals.at(corner);
     f->deformation.push_back({p.x(),p.y(),p.z(),n.x(),n.y(),n.z()});
     if (!f->hasDisplayBounds) { f->displayLow=f->displayHigh=p; f->hasDisplayBounds=true; }

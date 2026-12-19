@@ -7,7 +7,7 @@
 
 namespace videoOutput {
 bool hdrDesktop(QQuickWindow *window){
-    if(!window)return false;
+    if(!window||!window->handle())return false;
     auto monitor=MonitorFromWindow(reinterpret_cast<HWND>(window->winId()),MONITOR_DEFAULTTONEAREST);
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))return false;
@@ -27,7 +27,8 @@ bool hdrDesktop(QQuickWindow *window){
 }
 QVariantMap presentationInfo(QQuickWindow *window) {
     QVariantMap info;
-    if (!window->swapChain() || window->rendererInterface()->graphicsApi() != QSGRendererInterface::Direct3D11)
+    if (!window || !window->swapChain() || !window->rendererInterface() ||
+        window->rendererInterface()->graphicsApi() != QSGRendererInterface::Direct3D11)
         return info;
     // Qt 6.12 is pinned by the host. Access the backend only during scene synchronization.
     const auto *rhiSwap = static_cast<const QD3D11SwapChain *>(window->swapChain());
@@ -63,10 +64,11 @@ QVariantMap presentationInfo(QQuickWindow *window) {
     return info;
 }
 bool pqSwapchain(QQuickWindow *window){
-    auto *swap=window->swapChain();
+    auto *swap=window?window->swapChain():nullptr;
     return swap&&swap->format()==QRhiSwapChain::HDR10;
 }
 QSGTexture *importTexture(QQuickWindow *window,ID3D11Texture2D *texture,QSize size,bool pq){
+    if(!window||!texture||size.isEmpty())return nullptr;
     if(!pq)return QNativeInterface::QSGD3D11Texture::fromNative(texture,window,size);
     auto *rhi=window->rhi();if(!rhi)return nullptr;
     auto *native=rhi->newTexture(QRhiTexture::RGB10A2,size);

@@ -1,5 +1,6 @@
 #pragma once
 #include "formaview/skeletal.hpp"
+#include "formaview/image_path.hpp"
 #include <QBuffer>
 #include <QFile>
 #include <QImage>
@@ -17,13 +18,17 @@ class GifDecoder {
 public:
   static constexpr quint64 maxCanvasPixels = 16ULL * 1024 * 1024;
   static bool canExportCanvas(QSize size) {
-    return size.width() <= 16384 && size.height() <= 16384 &&
+    return size.width() > 0 && size.height() > 0 &&
+           size.width() <= 16384 && size.height() <= 16384 &&
            quint64(size.width()) * size.height() <= maxCanvasPixels;
   }
   explicit GifDecoder(const QString &path, std::stop_token stop,
                       QRect region = {}, QSize target = QSize(2048, 2048),
                       bool bounded = true)
-      : disk_(path), file_(disk_) {
+      : disk_(QString::fromStdWString(
+            nativeImagePath(std::filesystem::path(path.toStdWString()))
+                .wstring())),
+        file_(disk_) {
     if (!file_.open(QIODevice::ReadOnly)) fail("Cannot open GIF input");
     initialize(stop, region, target, bounded);
   }
@@ -156,7 +161,11 @@ public:
   QSize size() const { return size_; }
   QRect region() const { return region_; }
   int loopCount() const { return loops_; }
-  int nextImageDelay() const { return frames_.at(next_ - 1).delay; }
+  int nextImageDelay() const {
+    if (next_ <= 0 || next_ > imageCount())
+      fail("No GIF frame has been read");
+    return frames_.at(next_ - 1).delay;
+  }
   int nextFrame() const { return next_; }
   QImage readThrough(int frame, std::stop_token stop) {
     while (next_ < frame) read(stop);

@@ -61,40 +61,54 @@ private:
     file_ = -1;
 #endif
     mapped_ = nullptr;
+    length_ = 0;
   }
 public:
   void map(const std::filesystem::path &path) {
+    release_mapping();
 #ifdef _WIN32
-    file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    file_ = CreateFileW(path.c_str(), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     LARGE_INTEGER n{};
     if (file_ == INVALID_HANDLE_VALUE || !GetFileSizeEx(file_, &n) ||
-        n.QuadPart <= 0 || static_cast<std::uint64_t>(n.QuadPart) > SIZE_MAX)
+        n.QuadPart <= 0 || static_cast<std::uint64_t>(n.QuadPart) > SIZE_MAX) {
+      release_mapping();
       fail();
+    }
     length_ = static_cast<std::size_t>(n.QuadPart);
     mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mapping_)
+    if (!mapping_) {
+      release_mapping();
       fail();
+    }
     mapped_ = static_cast<const std::byte *>(
         MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
 #else
     file_ = ::open(path.c_str(), O_RDONLY);
     struct stat s{};
     if (file_ < 0 || fstat(file_, &s) || s.st_size <= 0 ||
-        static_cast<std::uint64_t>(s.st_size) > SIZE_MAX)
+        static_cast<std::uint64_t>(s.st_size) > SIZE_MAX) {
+      release_mapping();
       fail();
+    }
     length_ = static_cast<std::size_t>(s.st_size);
     auto *p = mmap(nullptr, length_, PROT_READ, MAP_PRIVATE, file_, 0);
     if (p != MAP_FAILED)
       mapped_ = static_cast<const std::byte *>(p);
 #endif
-    if (!mapped_)
+    if (!mapped_) {
+      release_mapping();
       fail();
+    }
   }
   void resize(std::size_t n) { owned_.resize(n); }
   const std::byte *data() const { return mapped_ ? mapped_ : owned_.data(); }
-  std::byte *data() {
-    return mapped_ ? const_cast<std::byte *>(mapped_) : owned_.data();
+  std::byte *writable_data() {
+    if (mapped_)
+      throw skeletal::Failure(ErrorCode::Internal,
+                              "Cannot write through read-only image mapping");
+    return owned_.data();
   }
   std::size_t size() const { return mapped_ ? length_ : owned_.size(); }
   std::size_t resident_bytes() const { return owned_.size(); }

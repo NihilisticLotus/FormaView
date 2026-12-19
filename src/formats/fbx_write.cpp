@@ -1,4 +1,5 @@
 #include "formaview/fbx.hpp"
+#include "formaview/image_path.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -293,10 +294,9 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
             if (w.point >= m.points.size() || w.bone >= paired->bones.size() || !std::isfinite(w.value))
                 throw Failure(ErrorCode::InvalidArgument, "Invalid FBX skin influence");
         }
-        const auto mesh_estimate = m.points.size() * 512 + m.faces.size() * 2048 + m.weights.size() * 256;
-        if (mesh_estimate > options.limits.decoded_bytes - estimate)
-            throw Failure(ErrorCode::ResourceLimit, "FBX mesh estimate exceeds export budget");
-        estimate += mesh_estimate;
+        charge(m.points.size(), 512);
+        charge(m.faces.size(), 2048);
+        charge(m.weights.size(), 256);
         for (const auto &w : m.weights)
             if (w.value < 0)
                 throw Failure(ErrorCode::Unsupported,
@@ -381,22 +381,25 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         return result;
     };
     (void)estimate; // Conservative cooperative admission, not an SDK allocator hard cap.
+    const auto native_output =
+        encoded ? std::filesystem::path{} : imaging::nativeImagePath(output);
     Temporary temporary;
     if (!encoded) {
-    if (std::filesystem::exists(output))
+    if (std::filesystem::exists(native_output))
         throw Failure(ErrorCode::Conflict, "FBX output already exists");
-    if (!std::filesystem::is_directory(output.parent_path()))
+    if (!std::filesystem::is_directory(native_output.parent_path()))
         throw Failure(ErrorCode::Io, "FBX output directory does not exist");
     // Reserve a unique sibling without racing another writer. SDK writes only this private file.
     for (unsigned i = 0; i < 100; ++i) {
         auto candidate = output;
         candidate +=
             L".formaview-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(i) + L".tmp";
-        HANDLE handle = CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        auto native_candidate = imaging::nativeImagePath(candidate);
+        HANDLE handle = CreateFileW(native_candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle != INVALID_HANDLE_VALUE) {
             CloseHandle(handle);
-            temporary.path = std::move(candidate);
+            temporary.path = std::move(native_candidate);
             break;
         }
     }
@@ -916,7 +919,14 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         target_unit.ConvertScene(scene);
     scene->GetAnimationEvaluator()->Reset();
     cancelled(options.stop);
-    auto *exporter = FbxExporter::Create(manager.get(), "FormaView exporter");
+    const auto destroy_exporter = [](FbxExporter *p) {
+        if (p)
+            p->Destroy();
+    };
+    std::unique_ptr<FbxExporter, decltype(destroy_exporter)> exporter{
+        FbxExporter::Create(manager.get(), "FormaView exporter"), destroy_exporter};
+    if (!exporter)
+        throw Failure(ErrorCode::ResourceLimit, "FBX SDK exporter allocation failed");
     auto stop = options.stop;
     exporter->SetProgressCallback(progress, &stop);
     const auto format = manager->GetIOPluginRegistry()->FindWriterIDByDescription("FBX binary (*.fbx)");
@@ -932,7 +942,7 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         throw Failure(ErrorCode::Io,
                       "FBX SDK export failed: " + std::string(exporter->GetStatus().GetErrorString()));
     }
-    exporter->Destroy();
+    exporter.reset();
     // Drop SDK curves, mesh, evaluator and export scratch before returning the
     // encoded bytes to the transaction / starting the next batch item.
     manager.reset();
@@ -944,8 +954,8 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         return result;
     }
     // MoveFileEx without REPLACE_EXISTING atomically refuses an output created meanwhile.
-    if (!MoveFileExW(temporary.path.c_str(), output.c_str(), MOVEFILE_WRITE_THROUGH))
-        throw Failure(std::filesystem::exists(output) ? ErrorCode::Conflict : ErrorCode::Io,
+    if (!MoveFileExW(temporary.path.c_str(), native_output.c_str(), MOVEFILE_WRITE_THROUGH))
+        throw Failure(std::filesystem::exists(native_output) ? ErrorCode::Conflict : ErrorCode::Io,
                       "Cannot commit FBX output");
     temporary.path.clear();
     return result;

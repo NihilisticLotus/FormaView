@@ -1,12 +1,15 @@
 #pragma once
 #include "formaview/image_preview.hpp"
 #include <QBuffer>
+#include <QColor>
 #include <QColorSpace>
 #include <QImageReader>
 #include <QtEndian>
 #include <QtPng/png.h>
 #include <algorithm>
+#include <cmath>
 #include <csetjmp>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -250,16 +253,20 @@ inline QColorSpace preview_png_space(const QByteArray &bytes,
   if (!state.hasGamma)
     return QColorSpace{};
   if (state.hasChrm) {
-    QColorSpace custom(QPointF(state.wx, state.wy), QPointF(state.rx, state.ry),
-                       QPointF(state.gx, state.gy), QPointF(state.bx, state.by),
-                       QColorSpace::TransferFunction::Gamma,
-                       1.F / float(state.gamma));
-    if (custom.isValid())
-      return custom;
+    const float invGamma = 1.F / float(state.gamma);
+    if (std::isfinite(invGamma) && invGamma > 0.F) {
+      QColorSpace custom(QPointF(state.wx, state.wy), QPointF(state.rx, state.ry),
+                         QPointF(state.gx, state.gy), QPointF(state.bx, state.by),
+                         QColorSpace::TransferFunction::Gamma, invGamma);
+      if (custom.isValid())
+        return custom;
+    }
   }
+  const float invGamma = 1.F / float(state.gamma);
+  if (!std::isfinite(invGamma) || invGamma <= 0.F)
+    return QColorSpace{};
   return QColorSpace(QColorSpace::Primaries::SRgb,
-                     QColorSpace::TransferFunction::Gamma,
-                     1.F / float(state.gamma));
+                     QColorSpace::TransferFunction::Gamma, invGamma);
 }
 inline QImage preview_png(const QByteArray &bytes, const PreviewRequest &r,
                           std::stop_token stop) {
@@ -334,9 +341,9 @@ inline QImage preview_bmp(const QByteArray &bytes, bool dib,
     masks[2] = 0xff;
   }
   auto paletteAt = base + header;
-  if (compression == 3 || compression == 6) {
+  if (compression == 3) {
     const auto maskAt = header == 40 ? paletteAt : base + 40;
-    const int count = compression == 6 || header >= 108 ? 4 : 3;
+    const int count = header >= 108 ? 4 : 3;
     for (int c = 0; c < count; ++c)
       masks[c] = u32(maskAt + c * 4);
     if (header == 40)
@@ -352,11 +359,18 @@ inline QImage preview_bmp(const QByteArray &bytes, bool dib,
     throw skeletal::Failure(ErrorCode::InvalidArgument, "Invalid BMP palette");
   const auto paletteStride = core ? 3U : 4U;
   need(paletteAt, std::uint64_t(colours) * paletteStride);
-  const auto start =
-      dib ? paletteAt + std::uint64_t(colours) * paletteStride : u32(10);
+  const auto headerEnd = paletteAt + std::uint64_t(colours) * paletteStride;
+  const auto start = dib ? headerEnd : u32(10);
+  if (!dib && start < headerEnd)
+    throw skeletal::Failure(ErrorCode::InvalidArgument,
+                            "Invalid BMP pixel offset");
   const auto stride = ((std::uint64_t(w) * bits + 31) / 32) * 4;
-  if (compression != 1 && compression != 2)
+  if (compression != 1 && compression != 2) {
+    if (stride && height > UINT64_MAX / stride)
+      throw skeletal::Failure(ErrorCode::ResourceLimit,
+                              "BMP dimensions overflow");
     need(start, stride * height);
+  }
   QImage result(static_cast<int>(r.output_width),
                 static_cast<int>(r.output_height), QImage::Format_RGBA8888);
   if (result.isNull())
@@ -367,7 +381,7 @@ inline QImage preview_bmp(const QByteArray &bytes, bool dib,
       throw skeletal::Failure(ErrorCode::InvalidArgument,
                               "Invalid BMP RLE layout");
     result.fill(
-        qRgb(data[paletteAt + 2], data[paletteAt + 1], data[paletteAt]));
+        QColor(data[paletteAt + 2], data[paletteAt + 1], data[paletteAt]));
     std::uint64_t at = start, sx = 0, sy = 0;
     const auto next = [&]() {
       need(at, 1);

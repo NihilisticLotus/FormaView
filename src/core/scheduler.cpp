@@ -285,8 +285,14 @@ void Scheduler::shutdown() {
         }
     }
     discarded_work.clear();
+    struct JoinWorkers {
+        detail::SchedulerState& state;
+        std::vector<std::thread>& workers;
+        ~JoinWorkers() {
+            state.changed.notify_all();
+            for (auto& worker : workers) if (worker.joinable()) worker.join();
+        }
+    } join_workers{*state, impl_->workers};
     for (auto& source : stop_sources) source.request_stop();
-    state->changed.notify_all();
-    for (auto& worker : impl_->workers) if (worker.joinable()) worker.join();
 }
 } // namespace formaview

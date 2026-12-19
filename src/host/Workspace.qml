@@ -117,7 +117,7 @@ Item {
             abcSourceSha256: preset === "abcFrame" ? String(controller.model.info.sha256 || "") : "", transientParent: root.Window.window})
     }
     readonly property bool narrow: width <= 1080
-    function hasFocusWithin(pane) { if (!pane) return false; for (let item = root.Window.window.activeFocusItem; item; item = item.parent) if (item === pane) return true; return false }
+    function hasFocusWithin(pane) { if (!pane || !root.Window.window) return false; for (let item = root.Window.window.activeFocusItem; item; item = item.parent) if (item === pane) return true; return false }
     function returnFileFocus() { Qt.callLater(() => { if (root.tasksVisible) return; if (fileRail.visible) fileRail.forceActiveFocus(); else if (files.visible) files.addressFocus(); else preview.focusLayoutControl() }) }
     function openAddress() {
         if (currentPage === "browse") { library.addressFocus(); return }
@@ -136,7 +136,7 @@ Item {
     }
     onFocusModeChanged: { if (drawer.visible) drawer.close(); Qt.callLater(() => { if (!root.tasksVisible) preview.focusLayoutControl() }) }
     onNarrowChanged: { if (narrow && hasFocusWithin(files)) returnFileFocus(); else if (!narrow && !videoWorkspace && drawer.visible) drawer.close() }
-    function editing(): bool { const item = root.Window.window.activeFocusItem; return !!item && (item.hasOwnProperty("inputMethodComposing") || item.hasOwnProperty("selectByMouse")) }
+    function editing(): bool { const item = root.Window.window?.activeFocusItem; return !!item && (item.hasOwnProperty("inputMethodComposing") || item.hasOwnProperty("selectByMouse")) }
     readonly property bool tabShortcutsEnabled: currentPage === "assets" && !!openedPath && !editing()
         && !root.settingsVisible && !drawer.visible && !compactInspector.visible && !(root.Window.window?.frostDepth > 0)
     property string renamedBrowsePath: ""
@@ -252,16 +252,17 @@ Item {
             MouseArea {
                 id: titleDrag
                 objectName: "windowTitleDrag"
-                anchors.fill: parent; anchors.rightMargin: Math.max(160, root.Window.window.nativeCaptionInset)
-                onPressed: root.Window.window.startSystemMove()
+                anchors.fill: parent; anchors.rightMargin: Math.max(160, root.Window.window?.nativeCaptionInset ?? 160)
+                onPressed: if (root.Window.window) root.Window.window.startSystemMove()
                 onDoubleClicked: {
                     const window = root.Window.window
+                    if (!window) return
                     if (window.visibility === Window.Maximized) window.showNormal()
                     else window.showMaximized()
                 }
             }
             RowLayout {
-                objectName: "topBar"; anchors.fill: parent; anchors.leftMargin: 24; anchors.rightMargin: Math.max(160, root.Window.window.nativeCaptionInset); spacing: 12
+                objectName: "topBar"; anchors.fill: parent; anchors.leftMargin: 24; anchors.rightMargin: Math.max(160, root.Window.window?.nativeCaptionInset ?? 160); spacing: 12
                 AppIcon { name: "brand-diamond"; size: 24 }
                 Label { visible: root.width > 940; text: "FormaView"; color: Theme.text; font.pixelSize: 17; font.bold: true }
                 Tool {
@@ -601,7 +602,7 @@ Item {
         onClosed: {
             const quick = suspendedExport
             suspendedExport = null
-            if (quick) { quick.show(); quick.raise(); quick.requestActivate() }
+            if (quick && quick === quickExportLoader.item) { quick.show(); quick.raise(); quick.requestActivate() }
         }
         title: Theme.t("任务仍在运行", "Tasks are still running", "工作仍在執行")
         background: Rectangle { color: Theme.raised; radius: Theme.dialogRadius; border.color: Theme.line }

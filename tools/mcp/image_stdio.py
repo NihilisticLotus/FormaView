@@ -32,6 +32,7 @@ if __name__ == '__main__' and sys.argv[1:2] == ['--connect']:
 background_scope = None if desktop_link else os.environ.get('FORMAVIEW_DESKTOP_SCOPE')
 configured_endpoint = None if desktop_link else os.environ.get('FORMAVIEW_IMAGE_ENDPOINT')
 MAX_EXPORT_ITEMS = 4096
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 batch_enabled = bool(desktop_link or configured_endpoint or background_scope)
 desktop_enabled = bool(desktop_link or background_scope or (configured_endpoint and os.environ.get('FORMAVIEW_DESKTOP') == '1'))
 active_endpoint = configured_endpoint
@@ -98,10 +99,19 @@ async def host_lifetime(_server):
 
 server = FastMCP('FormaView', lifespan=host_lifetime, instructions=(
     'Open a scoped image or video to obtain an asset_id. Pause before stepping. '
-    'Use read_texture_pixel directly for stored samples. Query get_image_capabilities '
+    'Use read_texture_pixel for stored samples and read_texture_region for area statistics. Query get_image_capabilities '
     'with a source extension for export targets. Conversion requires native preflight and approval.'))
 workers = asyncio.Semaphore(2)
 controls = asyncio.Semaphore(4)
+
+
+def response_payload_size(frame: bytes | bytearray, *, partial: bool = False) -> int:
+    # The byte budget covers JSON. Windows CLI stdout can end in CRLF; the native pipe uses LF.
+    if frame.endswith(b'\r\n'):
+        return len(frame) - 2
+    if frame.endswith(b'\n') or (partial and frame.endswith(b'\r')):
+        return len(frame) - 1
+    return len(frame)
 
 
 def pipe_request(endpoint: str, message: bytes) -> dict[str, Any]:
@@ -139,16 +149,19 @@ def pipe_request(endpoint: str, message: bytes) -> dict[str, Any]:
                 if error.winerror != 232: raise
                 time.sleep(.001)
         response = bytearray()
-        while b'\n' not in response:
+        complete = False
+        while not complete:
             if time.monotonic() >= deadline: raise TimeoutError('Service response timed out')
             try:
                 _, block = win32file.ReadFile(handle, 65536)
                 response.extend(block)
+                complete = b'\n' in block
                 if not block: time.sleep(.001)
             except pywintypes.error as error:
                 if error.winerror != 232: raise
                 time.sleep(.001)
-            if len(response) > 4 * 1024 * 1024: raise RuntimeError('Service response exceeds four MiB')
+            if response_payload_size(response, partial=not complete) > MAX_RESPONSE_BYTES:
+                raise RuntimeError('Service response exceeds four MiB')
         result = json.loads(response)
         if not isinstance(result, dict): raise RuntimeError('Invalid service response')
         return result
@@ -185,7 +198,7 @@ async def native_request(request: dict[str, Any], *, endpoint=None) -> dict[str,
     message = json.dumps(request, ensure_ascii=False, allow_nan=False).encode('utf-8') + b'\n'
     if len(message) > 1024 * 1024:
         raise ValueError('Request exceeds one MiB')
-    lane = controls if request.get('operation') in ('get_plan', 'get_plan_summary', 'get_job', 'get_job_progress', 'list_jobs', 'cancel', 'pause', 'resume', 'get_discovery') else workers
+    lane = controls if request.get('operation') in ('get_plan', 'get_plan_outputs', 'get_plan_summary', 'get_job', 'get_job_progress', 'list_jobs', 'cancel', 'pause', 'resume', 'get_discovery') else workers
     async with lane:
         if endpoint:
             communication = asyncio.create_task(asyncio.to_thread(pipe_request, endpoint, message))
@@ -214,7 +227,7 @@ async def native_request(request: dict[str, Any], *, endpoint=None) -> dict[str,
             # in the service; scope-only calls have no durable job semantics.
             await communication
             raise
-    if len(stdout) > 4 * 1024 * 1024:
+    if response_payload_size(stdout) > MAX_RESPONSE_BYTES:
         raise RuntimeError('Native response exceeds four MiB')
     try:
         result = json.loads(stdout)
@@ -346,6 +359,33 @@ def image_target(suffix, capabilities):
     return target
 
 
+def path_label(path):
+    text = str(path)
+    return text if len(text) <= 512 else text[:255] + '…' + text[-256:]
+
+
+def _normalize_destination_key(path: Path) -> str:
+    text = str(path)
+    if text.startswith('\\\\?\\UNC\\'):
+        text = '\\\\' + text[8:]
+    elif text.startswith('\\\\?\\'):
+        text = text[4:]
+    return os.path.normpath(text).replace('\\', '/').casefold()
+
+
+def check_export_destination(first_by_output, output, index, source, conflict):
+    if conflict == 'rename':
+        return
+    key = _normalize_destination_key(output)
+    first_index, first_source = first_by_output.setdefault(key, (index, source))
+    if first_index == index:
+        return
+
+    raise ValueError(f'Duplicate output {path_label(output)} for item {first_index + 1} '
+                     f'({path_label(first_source)}) and item {index + 1} ({path_label(source)}). '
+                     "Use source_root, include {index} in the filename, or choose conflict='rename'.")
+
+
 def batch_destinations(inputs, output_directory, extension, conflict, name_template, source_root):
     directory = Path(output_directory)
     if not 1 <= len(inputs) <= MAX_EXPORT_ITEMS:
@@ -356,16 +396,18 @@ def batch_destinations(inputs, output_directory, extension, conflict, name_templ
     if root is not None and (not root.is_absolute() or '..' in root.parts):
         raise ValueError('Choose an absolute source_root without parent traversal.')
     outputs = []
-    for value in inputs:
+    first_by_output = {}
+    for index, value in enumerate(inputs):
         path = Path(value)
         parent = directory
         if root is not None:
             if '..' in path.parts or not path.parent.is_relative_to(root):
                 raise ValueError(f'Input is outside the selected source_root: {value}')
             parent = directory / path.parent.relative_to(root)
-        outputs.append(parent / (path.stem + '.' + extension))
-    if name_template is None and len(set(outputs)) != len(inputs) and conflict != 'rename':
-        raise ValueError("Inputs map to the same output name. Choose conflict='rename' or specify distinct output paths.")
+        output = parent / (path.stem + '.' + extension)
+        if name_template is None and conflict != 'rename':
+            check_export_destination(first_by_output, output, index, value, conflict)
+        outputs.append(output)
     return outputs
 
 
@@ -381,12 +423,10 @@ async def batch_plan(items, name_template, extension, clip_names=None, channel_n
                                            pattern=name_template, extension=extension, items=labels))
         if 'error' in result:
             return result
-        used = set()
-        for item, name in zip(items, result['names'], strict=True):
+        first_by_output = {}
+        for index, (item, name) in enumerate(zip(items, result['names'], strict=True)):
             path = Path(item['output']).with_name(name)
-            if path in used and item['conflict'] != 'rename':
-                raise ValueError("Duplicate output filename. Include {index} or choose conflict='rename'.")
-            used.add(path)
+            check_export_destination(first_by_output, path, index, item['input'], item['conflict'])
             item['output'] = str(path)
     return await create_image_plan(items)
 
@@ -498,8 +538,12 @@ async def plan_image_variants(
     paths = [Path(v.output) for v in variants]
     if not Path(input).is_absolute() or not all(path.is_absolute() for path in paths):
         raise ValueError('Choose absolute paths for the input and every output.')
-    if len(set(paths)) != len(paths):
-        raise ValueError('Choose a distinct output path for each variant.')
+    first_by_path = {}
+    for number, path in enumerate(paths, start=1):
+        first = first_by_path.setdefault(_normalize_destination_key(path), number)
+        if first != number:
+            raise ValueError(f'Variants {first} and {number} both target {path_label(path)}. '
+                             'Choose a distinct output path for each variant.')
     caps = await get_image_capabilities()
     if 'error' in caps:
         return caps
@@ -1007,19 +1051,31 @@ async def create_image_plan(items: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-async def get_image_plan(plan_id: str, offset: int = 0, limit: int = 100, summary_only: bool = False) -> dict[str, Any]:
-    """Read preflight details or summarize the entire plan before approval.
+async def get_image_plan(plan_id: str, offset: int = 0, limit: int = 100, summary_only: bool = False,
+                         outputs_only: bool = False,
+                         output_action: Literal['create', 'rename', 'skip', 'overwrite'] | None = None) -> dict[str, Any]:
+    """Read preflight details, output paths or a summary before approval.
 
     summary_only reports item states, losses by code, errors and planned create/rename/skip/overwrite
     outcomes. Counts reflect completed preflights so far. Each category includes its affected item
     count and first_index; pass that index as offset with limit=1 to inspect an example.
+    outputs_only returns input, requested and resolved paths, status and planned action. Rows without
+    a preflight have null output and action. Optionally filter these rows by output_action.
+    total and next_offset refer to matching rows, plan_total and zero-based index to the original plan.
+    Use an output row's index as offset in the default detail view to review its losses or error.
     Only ready plans can be submitted. Output outcomes reflect the filesystem at preflight time.
     """
     if summary_only:
-        if offset != 0 or limit != 100:
-            raise ValueError('Use either summary_only or item pagination.')
+        if offset != 0 or limit != 100 or outputs_only or output_action is not None:
+            raise ValueError('Use summary_only on its own, without output selection or pagination.')
         return await native_request(dict(version=1, operation='get_plan_summary', id=plan_id))
-    return await native_request({'version': 1, 'operation': 'get_plan', 'id': plan_id, 'offset': offset, 'limit': limit})
+    query = dict(version=1, operation='get_plan_outputs' if outputs_only else 'get_plan',
+                 id=plan_id, offset=offset, limit=limit)
+    if output_action is not None:
+        if not outputs_only:
+            raise ValueError('Set outputs_only to filter planned output actions.')
+        query['output_action'] = output_action
+    return await native_request(query)
 
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
@@ -1113,6 +1169,17 @@ async def read_texture_pixel(path: str, x: int, y: int, subresource: int = 0) ->
     return await native_request(dict(version=1, operation='pixel', input=path, x=x, y=y, subresource=subresource))
 
 
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def read_texture_region(path: str, x: int, y: int, width: int, height: int,
+                              subresource: int = 0) -> dict[str, Any]:
+    """Measure a source rectangle up to 256 x 256 pixels. Coordinates start at (0,0) in the selected data window.
+    Each channel reports raw and interpreted finite min/max/mean plus NaN and infinity counts.
+    Statistics include transparent pixels and precede display transforms. Empty finite sets return null statistics.
+    """
+    return await native_request(dict(version=1, operation='region', input=path, subresource=subresource,
+                                     x=x, y=y, width=width, height=height))
+
+
 def desktop_tool(*, read_only=False):
     annotations = ToolAnnotations(readOnlyHint=read_only, destructiveHint=False, openWorldHint=False)
     return server.tool(annotations=annotations) if desktop_enabled else (lambda function: function)
@@ -1147,14 +1214,14 @@ async def control_player_window(asset_id: str, action: Literal['normal', 'fullsc
 
 @desktop_tool(read_only=True)
 async def get_playback_state(asset_id: str) -> dict[str, Any]:
-    """Read active video position in seconds, pause, duration, rate and volume. Position is player state, not physical screen presentation."""
+    """Read active video position in seconds, pause, duration, rate, volume and audio/subtitle delays in milliseconds. Includes chapter_count, zero-based chapter (-1 before any chapter), chapter_title and chapter_start in seconds. Position is player state, not physical screen presentation."""
     return await native_request(dict(version=1, operation='desktop.state', asset_id=asset_id))
 
 
 @desktop_tool()
-async def control_video(asset_id: str, action: Literal['play', 'pause', 'seek', 'seek_relative', 'speed', 'volume', 'subtitle_delay_ms'],
+async def control_video(asset_id: str, action: Literal['play', 'pause', 'seek', 'seek_relative', 'speed', 'volume', 'audio_delay_ms', 'subtitle_delay_ms'],
                         value: float | None = None) -> dict[str, Any]:
-    """Play/pause, seek in absolute or signed relative seconds, set speed (0.1–8), volume (0–100), or signed subtitle delay in milliseconds (±60000)."""
+    """Play/pause, seek in absolute or signed relative seconds, set speed (0.1–8), volume (0–100), or signed audio/subtitle delay in integer milliseconds (±60000). Positive plays the selected stream later; zero resets its offset."""
     return await native_request(dict(version=1, operation='desktop.control', asset_id=asset_id, action=action, value=value))
 
 
@@ -1166,7 +1233,7 @@ async def set_video_toggle(asset_id: str, name: Literal['mute', 'sub-visibility'
 
 @desktop_tool()
 async def video_chapters(asset_id: str, action: Literal['list', 'select'] = 'list', index: int | None = None) -> dict[str, Any]:
-    """List chapter titles and start times, or jump to a zero-based chapter index."""
+    """List titles and start times or seek to a zero-based chapter index. Select returns the playback state at the resulting frame, which can be in the next chapter for a sub-frame interval."""
     return await native_request(dict(version=1, operation='desktop.chapters', asset_id=asset_id, action=action, index=index))
 
 
@@ -1194,6 +1261,24 @@ async def capture_video_frame(asset_id: str, output: str, subtitles: bool = True
 
 
 @desktop_tool()
+async def export_video_contact_sheet(asset_id: str, output: str, columns: int = 3,
+                                     sample_count: int | None = None,
+                                     times: list[FiniteFloat] | None = None) -> dict[str, Any]:
+    """Write a timestamped PNG grid of source video frames without moving the current player.
+
+    Use 1–16 evenly spaced samples (default 9), or specify absolute times in seconds in display
+    order. Columns range from 1 to 4. Each tile records its requested and actual time.
+    The authorized output must be new. Tiles exclude player overlays, filters and subtitles.
+    """
+    request = dict(version=1, operation='desktop.contact_sheet', asset_id=asset_id, output=output, columns=columns)
+    if sample_count is not None:
+        request['sample_count'] = sample_count
+    if times is not None:
+        request['times'] = times
+    return await native_request(request)
+
+
+@desktop_tool()
 async def video_playlist(asset_id: str, action: Literal['list','select','next','previous'] = 'list',
                          index: int | None = None, offset: int = 0) -> dict[str, Any]:
     """Page the video playlist (100 entries per page), select a zero-based index or navigate. Unavailable cross-folder entries omit the path. Switching returns a new asset_id."""
@@ -1201,9 +1286,27 @@ async def video_playlist(asset_id: str, action: Literal['list','select','next','
 
 
 @desktop_tool(read_only=True)
-async def list_video_tracks(asset_id: str) -> dict[str, Any]:
-    """List embedded and external audio/subtitle tracks and their player IDs."""
-    return await native_request(dict(version=1, operation='desktop.tracks', asset_id=asset_id))
+async def list_video_tracks(asset_id: str, type: Literal['audio', 'sub'] | None = None,
+                            query: str = '') -> dict[str, Any]:
+    """List embedded/external tracks with their player IDs, language, title, and available codec/role details.
+    Filter by type or space-separated case-insensitive fragments of language, title, codec or ID.
+    The IDs remain valid for select_video_track regardless of filtering. An empty list means no matches.
+    """
+    if len(query) > 512:
+        raise ValueError('Track search query exceeds 512 characters.')
+    result = await native_request(dict(version=1, operation='desktop.tracks', asset_id=asset_id))
+    if 'error' in result or (type is None and not query.strip()):
+        return result
+    words = query.casefold().split()
+    matches = []
+    for track in result['tracks']:
+        if type is not None and track['type'] != type:
+            continue
+        description = ' '.join(str(track[k]) for k in ('id', 'lang', 'title', 'codec') if track.get(k) is not None).casefold()
+        if all(word in description for word in words):
+            matches.append(track)
+    return dict(result, tracks=matches)
+
 
 
 @desktop_tool()

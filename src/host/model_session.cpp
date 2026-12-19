@@ -1520,11 +1520,17 @@ void ModelSession::reset(bool opening) {
   companionPath_.clear();
   selectedNode_.clear();
   error_.clear();
+  QPointer<ModelSession> self(this);
   clearSelection();
+  if (!self) return;
   emit cameraControlsChanged();
+  if (!self) return;
   emit animChanged();
+  if (!self) return;
   emit frameChanged();
+  if (!self) return;
   emit changed();
+  if (!self) return;
   emit documentChanged();
 }
 void ModelSession::cancel() {
@@ -1571,8 +1577,11 @@ void ModelSession::cancel() {
           ? QString{}
           : document_->meshes.at(static_cast<std::size_t>(mesh_)).nodeId;
   updateSkeleton(false);
+  QPointer<ModelSession> self(this);
   clearSelection();
+  if (!self) return;
   emit changed();
+  if (!self) return;
   emit frameChanged();
 }
 void ModelSession::retry() {
@@ -1684,15 +1693,43 @@ static std::optional<Job> takeReady(std::vector<Job> &jobs) {
     return job.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
   });
   if (ready == jobs.end()) return {};
-  Job result = std::move(*ready);
+  auto result = std::move(*ready);
   jobs.erase(ready);
   return result;
 }
+namespace {
+struct PollScope {
+  const void *owner{};
+  bool active{};
+  static QSet<const void *> &set() {
+    thread_local QSet<const void *> instances;
+    return instances;
+  }
+  explicit PollScope(const void *instance) : owner(instance) {
+    if (!set().contains(owner)) {
+      set().insert(owner);
+      active = true;
+    }
+  }
+  ~PollScope() {
+    if (active)
+      set().remove(owner);
+  }
+};
+} // namespace
 void ModelSession::poll() {
+  PollScope pollScope(this);
+  if (!pollScope.active)
+    return;
+  QPointer<ModelSession> self(this);
   finishAbcJob();
+  if (!self) return;
   finishGpuPick();
+  if (!self) return;
   finishGpuGeometry();
+  if (!self) return;
   finishAsyncFrame();
+  if (!self) return;
   while (auto job = takeReady(frameJobs_)) {
     auto r = job->future.get();
     if (job->generation == generation_ && job->request == frameRequest_ &&
@@ -1708,11 +1745,15 @@ void ModelSession::poll() {
         frame_ = frames_.mode == 1 ? frames_.uv : frames_.model;
         cacheFrame();
         // cacheInfo.framed is published through animChanged.
-        if (abcActive() && std::exchange(abcFrameDocument_, document_) != document_)
+        if (abcActive() && std::exchange(abcFrameDocument_, document_) != document_) {
           emit animChanged();
+          if (!self) return;
+        }
       }
       emit frameChanged();
+      if (!self) return;
       emit changed();
+      if (!self) return;
     }
   }
   while (auto job = takeReady(textureJobs_)) {
@@ -1726,8 +1767,10 @@ void ModelSession::poll() {
         for (const auto &target : job->targets)
           textureLinks_.at(target[0])[target[1]] = {r.pixels, r.path, target[2]};
         rebuild();
+        if (!self) return;
       }
       emit changed();
+      if (!self) return;
     }
   }
   while (auto job = takeReady(jobs_)) {
@@ -1806,9 +1849,13 @@ void ModelSession::poll() {
       }
       resumePlaybackOnLanding_ = false;
       rebuild();
+      if (!self) return;
       emit animChanged();
+      if (!self) return;
       emit changed();
+      if (!self) return;
       emit documentChanged();
+      if (!self) return;
     }
   }
   bool externalJobsFinished = false;
@@ -1831,12 +1878,17 @@ void ModelSession::poll() {
       else {
         // The external source could not be read: surface a file-specific
         // warning without disturbing the target preview.
+        if (asyncFrame_ || gpuJob_ || pickJob_ || !frameJobs_.empty() || abcJob_)
+          document_ = std::make_shared<ModelDocument>(*document_);
         document_->externalStatus = QStringLiteral("refused");
         document_->externalNotice =
             QStringLiteral("External animation NOT applied (%1): %2").arg(r.path, r.error);
         emit animChanged();
+        if (!self) return;
         emit changed();
+        if (!self) return;
       }
+      if (!self) return;
       if (generation_ != job.generation || !document_) continue;
       if (document_->externalHolders.size() +
               document_->externalActorSources.size() > sourcesBefore) {
@@ -1857,6 +1909,8 @@ void ModelSession::poll() {
   // every file that was not applied, not only the last one.
   if (externalJobsFinished && !externalBusy() && document_ &&
       !externalFailed_.isEmpty() && externalApplied_ > 0) {
+    if (asyncFrame_ || gpuJob_ || pickJob_ || !frameJobs_.empty() || abcJob_)
+      document_ = std::make_shared<ModelDocument>(*document_);
     document_->externalStatus = externalAppliedStatus_;
     document_->externalNotice =
         externalAppliedNotice_ +
@@ -1865,11 +1919,14 @@ void ModelSession::poll() {
             .arg(externalRequested_)
             .arg(externalFailed_.join(QStringLiteral(", ")));
     emit animChanged();
+    if (!self) return;
   }
   // Busy bindings must be notified after erasing completed jobs, when the
   // getter can observe the new count (applyExternalDrive notifies earlier).
-  if (externalJobsFinished)
+  if (externalJobsFinished) {
     emit changed();
+    if (!self) return;
+  }
   bool compareJobsFinished=false;
   while (auto job = takeReady(compareJobs_)) {
     auto r = job->future.get();
@@ -2007,10 +2064,14 @@ void ModelSession::poll() {
             {"endToEndMs", std::chrono::duration<double, std::milli>(now - job->started).count()}});
       }
       emit changed();
+      if (!self) return;
     }
     compareJobsFinished=true;
   }
-  if (compareJobsFinished) emit changed();
+  if (compareJobsFinished) {
+    emit changed();
+    if (!self) return;
+  }
   // A sample cached while the previous frame was prepared during playback is
   // presented once that frame is ready (never while iterating frame jobs).
   scheduleAbc();
@@ -2107,19 +2168,20 @@ bool ModelSession::refreshGpuFrame() {
 }
 void ModelSession::finishGpuGeometry() {
   if (!gpuJob_ || gpuJob_->future.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
-  const bool alive=gpuJob_->generation==generation_ && document_;
+  auto job = std::move(*gpuJob_);
+  gpuJob_.reset();
+  const bool alive=job.generation==generation_ && document_;
   const auto stateNow=alive?renderState():ModelRenderState{};
-  const bool current=alive && gpuJob_->normKey==gpuStateKey(stateNow);
+  const bool current=alive && job.normKey==gpuStateKey(stateNow);
   try {
-    auto result=gpuJob_->future.get();
+    auto result=job.future.get();
     // Resident geometry is usable when its payload key matches; geometry that could
     // not keep every mesh resident must match the complete state.
-    const bool usable=current && (result->coversAllMeshes || gpuJob_->fullKey==stateKey(stateNow));
-    if (usable && gpuEnabled_ && !gpuDisabled_) { const auto key=result->coversAllMeshes?gpuJob_->normKey:gpuJob_->fullKey; gpuGeometry_=std::move(result); gpuKey_=key; }
+    const bool usable=current && (result->coversAllMeshes || job.fullKey==stateKey(stateNow));
+    if (usable && gpuEnabled_ && !gpuDisabled_) { const auto key=result->coversAllMeshes?job.normKey:job.fullKey; gpuGeometry_=std::move(result); gpuKey_=key; }
   } catch (const std::exception &e) {
     if (current) { qWarning()<<"GPU geometry CPU fallback:"<<e.what(); gpuDisabled_=true; }
   }
-  gpuJob_.reset();
   if(gpuDisabled_ && playing_)animTimer_.start();
   if (document_ && document_->animated()) { preparing_=false; refreshAnimationFrame(); emit changed(); }
 }
@@ -2130,13 +2192,16 @@ void ModelSession::finishAsyncFrame() {
   if (asyncFrame_->future.wait_for(std::chrono::seconds(0)) !=
       std::future_status::ready)
     return;
+  auto job = std::move(*asyncFrame_);
+  asyncFrame_.reset();
+  QPointer<ModelSession> self(this);
   try {
-    auto frames = asyncFrame_->future.get();
-    if (asyncFrame_->generation == generation_ &&
-        asyncFrame_->poseRequest == poseRequest_ && document_ && frames.model) {
+    auto frames = job.future.get();
+    if (job.generation == generation_ &&
+        job.poseRequest == poseRequest_ && document_ && frames.model) {
       frames_ = std::move(frames);
       frame_ = frames_.mode == 1 ? frames_.uv : frames_.model;
-      renderedState_ = std::move(asyncFrame_->state);
+      renderedState_ = std::move(job.state);
       // Material selection/filter edits outside UV mode do not change the
       // geometry, so they need no new pose job. Keep their current inspection
       // state when publishing a pose sampled before the edit.
@@ -2147,11 +2212,15 @@ void ModelSession::finishAsyncFrame() {
       const bool clearedError = !std::exchange(frameError_, {}).isEmpty();
       const bool wasPreparing = std::exchange(preparing_, false);
       emit frameChanged();
-      if (wasPreparing || clearedError) emit changed();
+      if (!self) return;
+      if (wasPreparing || clearedError) {
+        emit changed();
+        if (!self) return;
+      }
     }
   } catch (const std::exception &e) {
-    if (asyncFrame_->generation == generation_ &&
-        asyncFrame_->poseRequest == poseRequest_) {
+    if (job.generation == generation_ &&
+        job.poseRequest == poseRequest_) {
       frameError_ = QString::fromUtf8(e.what());
       preparing_ = false;
       globalFrameFailure_ = levels_ != renderedState_.levels || classes_ != renderedState_.classes;
@@ -2159,10 +2228,11 @@ void ModelSession::finishAsyncFrame() {
       animTimer_.stop();
       pendingAnimationFrame_=false;
       emit animChanged();
+      if (!self) return;
       emit changed();
+      if (!self) return;
     }
   }
-  asyncFrame_.reset();
   if (std::exchange(pendingAnimationFrame_, false))
     refreshAnimationFrame();
 }
@@ -2236,6 +2306,9 @@ void ModelSession::refreshAnimationFrame() {
   // their sampled time while coalescing the next pose into one pending job.
   if ((document_->externallyDriven || document_->nativeAnimated) &&
       !document_->meshes.empty() && asyncFrame_) {
+    if (asyncFrame_->clip != clipIndex_ ||
+        asyncFrame_->poseRequest != poseRequest_)
+      asyncFrame_->stop.request_stop();
     pendingAnimationFrame_ = true;
     return;
   }
@@ -2712,12 +2785,14 @@ void ModelSession::applyExternalActor(std::shared_ptr<ModelDocument> source,
   if (!document_->pairSource || !source->pairSource ||
       source->pairSource->source.identity.sha256 !=
           document_->pairSource->source.identity.sha256) {
+    if (asyncFrame_ || gpuJob_ || pickJob_ || !frameJobs_.empty() || abcJob_)
+      document_ = std::make_shared<ModelDocument>(*document_);
     document_->externalStatus = QStringLiteral("refused");
     document_->externalNotice = QStringLiteral("PSK changed since opening; reopen the model before attaching PSA");
     emit animChanged();
     return;
   }
-  if (asyncFrame_ || gpuJob_ || pickJob_)
+  if (asyncFrame_ || gpuJob_ || pickJob_ || !frameJobs_.empty() || abcJob_)
     document_ = std::make_shared<ModelDocument>(*document_);
   auto &d = *document_;
   const auto firstClip = d.externallyDriven ? d.animationClips.size() : 0;
@@ -2822,6 +2897,8 @@ void ModelSession::applyExternalDrive(
   const bool partial =
       report.applicability == skeletal::Applicability::Partial && boneMatched;
   if (!verified && !partial) {
+    if (asyncFrame_ || gpuJob_ || pickJob_ || !frameJobs_.empty() || abcJob_)
+      document_ = std::make_shared<ModelDocument>(*document_);
     document_->externalStatus = QStringLiteral("refused");
     document_->externalNotice =
         report.applicability == skeletal::Applicability::Ambiguous
@@ -2842,7 +2919,7 @@ void ModelSession::applyExternalDrive(
   // first successful source resets any previous notice; detach clears all.
   // Workers retain immutable metadata. Copy only when an attachment changes
   // a document being read by an in-flight worker, never on playback ticks.
-  if (asyncFrame_ || gpuJob_ || pickJob_)
+  if (asyncFrame_ || gpuJob_ || pickJob_ || !frameJobs_.empty() || abcJob_)
     document_ = std::make_shared<ModelDocument>(*document_);
   const auto source = static_cast<int>(document_->externalHolders.size());
   if (!document_->externallyDriven && !document_->nativeFbxAnimated) {
@@ -3521,10 +3598,14 @@ void ModelSession::startFrame() {
     renderedState_ = std::move(state);
     frameCache_.splice(frameCache_.begin(), frameCache_, cached);
     preparing_ = false;
-    if (abcActive() && std::exchange(abcFrameDocument_, document_) != document_)
+    QPointer<ModelSession> self(this);
+    if (abcActive() && std::exchange(abcFrameDocument_, document_) != document_) {
       emit animChanged();
+      if (!self) return;
+    }
     frame_ = frames_.mode == 1 ? frames_.uv : frames_.model;
     emit frameChanged();
+    if (!self) return;
     emit changed();
     return;
   }
@@ -3874,21 +3955,36 @@ void ModelSession::startGpuPick() {
 }
 void ModelSession::finishGpuPick() {
   if (pickJob_ && pickJob_->future.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
-    const bool current=pickJob_->generation==generation_ && pickJob_->poseRequest==poseRequest_ && pickJob_->request==pickRequest_ && document_;
-    try {const auto hit=pickJob_->future.get();if(current)applyPick(hit,false);}catch(const std::exception &e){if(current)qWarning()<<"GPU snapshot pick:"<<e.what();}
+    auto job = std::move(*pickJob_);
     pickJob_.reset();
+    const bool current=job.generation==generation_ && job.poseRequest==poseRequest_ && job.request==pickRequest_ && document_;
+    QPointer<ModelSession> self(this);
+    try {const auto hit=job.future.get();if(current)applyPick(hit,false);}catch(const std::exception &e){if(current)qWarning()<<"GPU snapshot pick:"<<e.what();}
+    if (!self) return;
   }
   startGpuPick();
 }
 void ModelSession::applyPick(const ModelPickHit &hit,bool uvView) {
   const auto [hitMesh,hitTriangle,hitCornerInTriangle,overlaps,hitCorner,baryU,baryV]=hit;
+  QPointer<ModelSession> self(this);
+  const auto doc = document_;
   clearSelection();
-  if (hitMesh < 0)
+  if (!self || document_ != doc || hitMesh < 0)
     return;
-  if (hitMesh != mesh_)
+  if (hitMesh != mesh_) {
     selectMesh(hitMesh);
-  const auto &m = document_->meshes[static_cast<std::size_t>(mesh_)];
+    if (!self || document_ != doc || mesh_ != hitMesh)
+      return;
+  }
+  if (!doc || static_cast<std::size_t>(mesh_) >= doc->meshes.size())
+    return;
+  const auto &m = doc->meshes[static_cast<std::size_t>(mesh_)];
+  if (hitCorner >= m.corners.size() || hitTriangle >= m.triangleFaces.size() ||
+      hitTriangle >= m.triangleCorners.size())
+    return;
   const auto point = m.corners[hitCorner];
+  if (point >= m.raw.size())
+    return;
   const auto &p = m.raw[point];
   picked_ = {{"point", point},
              {"corner", hitCorner},

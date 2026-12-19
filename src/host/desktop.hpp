@@ -65,6 +65,8 @@ class Desktop final : public QObject {
   Q_PROPERTY(QString query READ query NOTIFY changed)
   Q_PROPERTY(int typeFilter READ typeFilter NOTIFY changed)
   Q_PROPERTY(int sortOrder READ sortOrder NOTIFY changed)
+  Q_PROPERTY(QString previousImage READ previousImage NOTIFY changed)
+  Q_PROPERTY(QString nextImage READ nextImage NOTIFY changed)
   Q_PROPERTY(int currentIndex READ currentIndex NOTIFY changed)
   Q_PROPERTY(int count READ count NOTIFY changed)
   Q_PROPERTY(int selectedCount READ selectedCount NOTIFY changed)
@@ -98,6 +100,7 @@ public:
   QObject *model() const { return model_.get(); }
   QObject *imageJobs() const { return imageJobs_.get(); }
   Q_INVOKABLE QStringList selectedImages() const;
+  Q_INVOKABLE QString selectedComparisonImage() const;
   Q_INVOKABLE QStringList selectedModels() const;
   Q_INVOKABLE void styleToolWindow(QObject *window);
   Q_INVOKABLE QString localFile(const QUrl &url) const {
@@ -108,6 +111,8 @@ public:
   QString query() const { return query_; }
   int typeFilter() const { return type_; }
   int sortOrder() const { return sort_; }
+  QString previousImage() const { return adjacentImage(-1); }
+  QString nextImage() const { return adjacentImage(1); }
   int currentIndex() const { return current_; }
   int count() const { return files_.rowCount(); }
   int selectedCount() const {
@@ -228,6 +233,7 @@ private:
         int historyTarget = -1, QString resourceId = {});
   void poll();
   void saveDirectory();
+  QString adjacentImage(int direction) const;
   void publish(Job &);
   void refreshVideoPlaylist(bool assetOpened = false);
   void applySourceFileChange(const QString &oldPath, const QString &newPath);

@@ -79,6 +79,10 @@ jpeg_start_preview_c(JpegPreviewState *state, const unsigned char *data,
     state->unsupportedCmyk = true;
     return false;
   }
+  if (!r->width || !r->height || !r->output_width || !r->output_height) {
+    std::memcpy(state->errorMessage, "Invalid JPEG preview dimensions", 32);
+    return false;
+  }
   c.out_color_space =
       c.jpeg_color_space == JCS_GRAYSCALE ? JCS_GRAYSCALE : JCS_RGB;
   // Pick a DCT scale which supplies at least the requested resolution.
@@ -88,6 +92,10 @@ jpeg_start_preview_c(JpegPreviewState *state, const unsigned char *data,
       1, 8));
   c.scale_denom = 8;
   jpeg_start_decompress(&c);
+  if (!c.output_width || !c.output_height || c.output_components <= 0) {
+    std::memcpy(state->errorMessage, "Invalid JPEG output dimensions", 31);
+    return false;
+  }
   state->components = static_cast<std::size_t>(c.output_components);
   return true;
 }

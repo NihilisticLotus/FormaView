@@ -1,9 +1,11 @@
 #pragma once
 
 #include "formaview/pro_image.hpp"
+#include "windows_file_path.hpp"
 #include <QCryptographicHash>
 #include <QFile>
 #include <algorithm>
+#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 
@@ -11,9 +13,24 @@ namespace formaview::host {
 // The caller holds an ImageReadLease throughout cache lookup and decoding.
 inline QString imageFileStamp(const QString &path, std::stop_token stop,
     decltype(&GetFileInformationByHandleEx) query = GetFileInformationByHandleEx) {
-  QFile file(path);
-  if (!file.open(QIODevice::ReadOnly))
+  const auto extended = extendedWindowsFilePath(path);
+  const HANDLE rawHandle = CreateFileW(
+      reinterpret_cast<LPCWSTR>(extended.utf16()), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (rawHandle == INVALID_HANDLE_VALUE)
     throw skeletal::Failure(ErrorCode::Io, "Cannot open image for identification");
+  const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(rawHandle),
+                                 _O_RDONLY | _O_BINARY);
+  if (fd < 0) {
+    CloseHandle(rawHandle);
+    throw skeletal::Failure(ErrorCode::Io, "Cannot open image for identification");
+  }
+  QFile file;
+  if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+    _close(fd);
+    throw skeletal::Failure(ErrorCode::Io, "Cannot open image for identification");
+  }
   const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
   FILE_ID_INFO identity{};
   FILE_BASIC_INFO basic{};

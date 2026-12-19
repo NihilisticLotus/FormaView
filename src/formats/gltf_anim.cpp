@@ -1,5 +1,6 @@
 #include "formaview/gltf_anim.hpp"
 #include "formaview/file_access.hpp"
+#include "formaview/image_path.hpp"
 #include "gltf_storage.hpp"
 #include <algorithm>
 #include <array>
@@ -210,9 +211,18 @@ std::filesystem::path decodeUriPath(const std::string &uri) {
     }
   }
   if (decoded.empty() || decoded.front() == '/' || decoded.front() == '\\' ||
-      decoded.find(':') != std::string::npos ||
-      decoded.find("..") != std::string::npos)
+      decoded.find(':') != std::string::npos)
     fail("glTF buffer URI must be a relative local path under the input root");
+  for (std::size_t pos = 0; pos <= decoded.size();) {
+    const auto sep = decoded.find_first_of("/\\", pos);
+    const auto part = std::string_view(decoded).substr(
+        pos, sep == std::string::npos ? decoded.size() - pos : sep - pos);
+    if (part == "..")
+      fail("glTF buffer URI must be a relative local path under the input root");
+    if (sep == std::string::npos)
+      break;
+    pos = sep + 1;
+  }
   // glTF URIs are UTF-8; build the wide path without the ANSI code page.
   std::wstring wide;
   for (std::size_t i = 0; i < decoded.size();) {
@@ -234,6 +244,10 @@ std::filesystem::path decodeUriPath(const std::string &uri) {
         fail("Malformed glTF buffer URI UTF-8");
       code = (code << 6) | (cont & 0x3F);
     }
+    if ((length == 2 && code < 0x80) || (length == 3 && code < 0x800) ||
+        (length == 4 && code < 0x10000) || code > 0x10FFFF ||
+        (code >= 0xD800 && code <= 0xDFFF))
+      fail("Malformed glTF buffer URI UTF-8");
     if (code >= 0x10000) {
       code -= 0x10000;
       wide.push_back(static_cast<wchar_t>(0xD800 + (code >> 10)));
@@ -260,12 +274,13 @@ GltfAnimationData read_gltf_animations(const std::filesystem::path &path,
   const auto read = [&](const std::filesystem::path &target) {
     checkStop(stop);
     AccessScope scope;
-    scope.input_roots = {target.parent_path()};
+    scope.input_roots = {path.parent_path()};
     auto lease = InputLease::open(scope, target, limits.input_bytes, stop);
     if (lease.snapshot().size_bytes > limits.input_bytes - leased)
       fail("glTF input budget exceeded");
     leased += lease.snapshot().size_bytes;
-    std::ifstream stream(target, std::ios::binary);
+    std::ifstream stream(imaging::nativeImagePath(lease.snapshot().resolved_path),
+                         std::ios::binary);
     if (!stream)
       fail("Cannot read glTF resource");
     std::vector<char> bytes(

@@ -1,4 +1,4 @@
-"""Read back same-name image and FBX outputs from the packaged desktop MCP."""
+"""Read back same-name image and FBX outputs through MCP."""
 import argparse
 import asyncio
 import hashlib
@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -17,6 +18,7 @@ async def main():
     for name in ("runtime", "probe", "work"):
         parser.add_argument(name, type=lambda value: Path(value).resolve())
     parser.add_argument("--build-tree", action="store_true", help="Resolve undeployed Qt dependencies from PATH")
+    parser.add_argument("--python-adapter", action="store_true", help="Run the runtime's mcp/image_stdio.py with this interpreter")
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=False)
     sources, outputs = args.work / "source", args.work / "output"
@@ -30,12 +32,13 @@ async def main():
         (directory / "asset.obj").write_text(f"v 0 0 0\nv {i+1} 0 0\nv 0 1 0\nf 1 2 3\n", encoding="ascii")
     scope = args.work / "scope.json"
     scope.write_text(json.dumps({"input_roots": [str(sources)], "output_roots": [str(outputs)],
-                                 "allow_overwrite": False}), encoding="utf8")
-    env = dict(FORMAVIEW_DESKTOP_SCOPE=str(scope), FORMAVIEW_IMAGE_STATE_ROOT=str(args.work / "state"),
-               SystemRoot=os.environ["SystemRoot"], PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
+                                 "allow_overwrite": False, "policy_revision": "export-tree-test"}), encoding="utf8")
+    env = dict(SystemRoot=os.environ["SystemRoot"], PATH=str(Path(os.environ["SystemRoot"]) / "System32"),
+               FORMAVIEW_DESKTOP_SCOPE=str(scope), FORMAVIEW_IMAGE_STATE_ROOT=str(args.work / "state"))
     if args.build_tree:
         env["PATH"] = os.environ["PATH"]
-    params = StdioServerParameters(command=str(args.runtime / "mcp/formaview-mcp.exe"), env=env)
+    params = (StdioServerParameters(command=sys.executable, args=[str(args.runtime / "mcp/image_stdio.py")], env=env)
+              if args.python_adapter else StdioServerParameters(command=str(args.runtime / "mcp/formaview-mcp.exe"), env=env))
     async with stdio_client(params) as io, ClientSession(*io) as client:
         await client.initialize()
 
@@ -71,6 +74,16 @@ async def main():
             assert not list(out.iterdir()), "Preflight created output folders"
             paths = [out / b / ("asset." + extension) for b in branches]
             assert [Path(item["preflight"]["output"]) for item in ready["items"]] == paths
+            async def check_outputs(plan, action):
+                review = await call("get_image_plan", plan_id=plan["id"], outputs_only=True, output_action=action)
+                assert review["total"] == review["plan_total"] == len(paths)
+                assert review["approval_digest"] == plan["approval_digest"]
+                for i, (row, path) in enumerate(zip(review["items"], paths, strict=True)):
+                    assert row["index"] == i and row["action"] == action, row
+                    assert Path(row["input"]) == Path(kwargs["inputs"][i]), row
+                    assert Path(row["requested_output"]) == Path(row["output"]) == path, row
+
+            await check_outputs(ready, "create")
             submitted = await call("submit_image_job", plan_id=ready["id"], approval_digest=ready["approval_digest"],
                                    acknowledge_losses=True, idempotency_key="tree-" + kind)
             job = await terminal("job", submitted["job_id"])
@@ -91,6 +104,7 @@ async def main():
             ready = await terminal("plan", repeated["plan_id"])
             review = await call("get_image_plan", plan_id=ready["id"], summary_only=True)
             assert review["planned_outputs"]["skip"]["count"] == 2, review
+            await check_outputs(ready, "skip")
             # A file directly under the chosen root has no intermediate directory.
             one = dict(kwargs, inputs=kwargs["inputs"][:1], source_root=str(sources / branches[0]))
             one.pop("name_template")

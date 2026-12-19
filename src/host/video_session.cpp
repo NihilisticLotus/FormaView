@@ -30,6 +30,7 @@
 #include <QStandardPaths>
 #include <QUuid>
 #include <QtQuick/qsgtexture_platform.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -158,6 +159,7 @@ struct VideoEngine {
   Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
   mpv_handle *handle = nullptr;
   bool loaded = false;
+  QList<QPair<QUrl, bool>> firstFrameShots;
   bool chooseSubtitle = true;
   std::mutex callbackLock;
   VideoSession *view = nullptr;
@@ -373,8 +375,12 @@ VideoSession::~VideoSession() {
   if (shortcutWindow_)
     shortcutWindow_->removeEventFilter(this);
   releaseSession();
-  if (hdrWindow_)
-    hdrWindow_->deleteLater();
+  if (hdrWindow_) {
+    if (QCoreApplication::closingDown())
+      delete hdrWindow_.data();
+    else
+      hdrWindow_->deleteLater();
+  }
 }
 void VideoSession::releaseSession() {
   prefetchTimer_.stop();
@@ -388,7 +394,7 @@ void VideoSession::releaseSession() {
     std::lock_guard lock(engine_->callbackLock);
     engine_->view = nullptr;
   }
-  if (status_.contains("duration")) {
+  if (captureViewport_.isEmpty() && status_.contains("duration")) {
     auto key = resumeKey(source_);
     double t = status_.value("visible-time", status_.value("time-pos")).toDouble(),
            duration = status_.value("duration").toDouble();
@@ -452,7 +458,7 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
   QStringList subtitles;
   if (switchingWindow && engine_) {
     for (auto key : {"time-pos", "pause", "volume", "mute", "speed", "aid", "sid",
-                     "sub-visibility", "sub-delay", "brightness", "contrast", "saturation",
+                     "sub-visibility", "sub-delay", "audio-delay", "brightness", "contrast", "saturation",
                      "sharpen", "loop-file", "audio-spdif", "video-unscaled", "ab-loop-a", "ab-loop-b"}) {
       if (auto value = api().get_property_string(engine_->handle, key)) {
         options.insert(qstrcmp(key,"time-pos")==0 ? "start" : key, value);
@@ -475,17 +481,28 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
     outputAdjustments_.clear();
   }
   requestedStep_ = -1;
+  QPointer<VideoSession> self(this);
+  const auto epoch = ++sessionEpoch_;
   source_ = path;
   pausedNavigation_ = switchingWindow && options.value("pause") == "yes";
   engine_.reset();
   status_.clear();
   emit tracksChanged();
+  if (!self || sessionEpoch_ != epoch) return;
+  emit chaptersChanged();
+  if (!self || sessionEpoch_ != epoch) return;
   clearPlaybackInfo();
+  if (!self || sessionEpoch_ != epoch) return;
   pendingPlaybackOptions_.clear();
   screenshots_.clear();
   fail({});
-  if (!switchingWindow) emit sourceChanged();
+  if (!self || sessionEpoch_ != epoch) return;
+  if (!switchingWindow) {
+    emit sourceChanged();
+    if (!self || sessionEpoch_ != epoch) return;
+  }
   emit statusChanged();
+  if (!self || sessionEpoch_ != epoch) return;
   update();
   if (path.isEmpty())
     return;
@@ -494,7 +511,7 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
     return;
   }
   auto e = std::make_shared<VideoEngine>();
-  e->chooseSubtitle = !switchingWindow;
+  e->chooseSubtitle = !switchingWindow && captureViewport_.isEmpty();
   e->view = this;
   e->handle = api().create();
   if (!e->handle) {
@@ -504,9 +521,10 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
   auto option = [&](const char *n, const char *v) {
     return api().set_option_string(e->handle, n, v);
   };
-  auto start = QByteArray::number(
-      QSettings().value(resumeKey(path), 0).toDouble(), 'f', 6);
-  option("start", start.constData());
+  if (captureViewport_.isEmpty()) {
+    const auto start = QByteArray::number(QSettings().value(resumeKey(path), 0).toDouble(), 'f', 6);
+    option("start", start.constData());
+  }
   if (repeatCurrent_) option("loop-file", "inf");
 #ifdef FORMAVIEW_INDEXED_VIDEO
   e->index = VideoIndex::open(path);
@@ -542,6 +560,12 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
     option("pause", "yes");
     option("sub-auto", "no");
     option("audio-file-auto", "no");
+    if (!captureViewport_.isEmpty()) {
+      option("aid", "no");
+      option("sid", "no");
+      option("sub-visibility", "no");
+      option("screenshot-high-bit-depth", "no");
+    }
   }
   if (background_ && QGuiApplication::platformName() == "windows") {
     // Let the decoder retain preroll frames on the device. A hidden parent
@@ -550,7 +574,7 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
     if (!backgroundTarget_) {
       backgroundTarget_ = std::make_unique<QWindow>();
       backgroundTarget_->setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
-      backgroundTarget_->resize(64, 64);
+      backgroundTarget_->resize(captureViewport_.isEmpty() ? QSize(64, 64) : captureViewport_);
       backgroundTarget_->create();
     }
     if (const auto wid = backgroundTarget_->winId()) {
@@ -558,7 +582,7 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
       option("wid", handle.constData());
       option("gpu-api", "d3d11");
       option("gpu-context", "d3d11");
-      option("screenshot-sw", "yes");
+      option("screenshot-sw", captureViewport_.isEmpty() ? "yes" : "no");
       option("vo", "gpu,null");
     }
   }
@@ -614,6 +638,7 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
                            "sid",
                            "sub-visibility",
                            "sub-delay",
+                           "audio-delay",
                            "video-params",
                            "hwdec-current",
                            "audio-codec-name",
@@ -632,13 +657,26 @@ void VideoSession::openSession(const QString &path, bool switchingWindow, bool h
   timer_.start();
   update();
 }
-void VideoSession::loadVideo() {
+void VideoSession::loadVideo(bool queueError) {
   engine_->loaded = true;
   QByteArray name = source_.toUtf8();
 #ifdef FORMAVIEW_INDEXED_VIDEO
   if (engine_->index) name = "fvmedia://source.mp4";
 #endif
-  command({"loadfile", name, "replace"});
+  const QList<QByteArray> args{"loadfile", name, "replace"};
+  if (!queueError) {
+    command(args);
+    return;
+  }
+  QList<const char *> argv;
+  for (const auto &arg : args)
+    argv.append(arg.constData());
+  argv.append(nullptr);
+  const int rc = api().command_async(engine_->handle, 0, argv.data());
+  if (rc < 0) {
+    const auto message = QString::fromUtf8(api().error_string(rc));
+    QMetaObject::invokeMethod(this, [this, message] { fail(message); }, Qt::QueuedConnection);
+  }
 }
 bool VideoSession::command(const QList<QByteArray> &args, quint64 id) {
   if (!engine_)
@@ -708,16 +746,22 @@ void VideoSession::reviewReady() {
                         engine_->plan.scale) -
                alignTick_) > 1)
     return;
+  QPointer<VideoSession> self(this);
+  const auto active = engine_;
   const auto shots = std::exchange(pendingShots_, {});
   for (const auto &shot : shots) {
     const auto saved = reviewTick_;
     reviewTick_ = -1;
     screenshot(shot.first, shot.second);
+    if (!self || engine_ != active)
+      return;
     reviewTick_ = saved;
   }
   if (resumeAfterAlign_) {
     clearReview();
     command({"set", "pause", "no"});
+    if (!self || engine_ != active)
+      return;
     emit statusChanged();
   }
 #endif
@@ -775,8 +819,14 @@ QQuickWindow *VideoSession::prepareHdrWindow(){
     hdrWindow_->setTitle(tr("FormaView · HDR10"));
     hdrWindow_->setFlags(Qt::Window|Qt::FramelessWindowHint);
   }
-  hdrWindow_->setScreen(window()->screen());
-  hdrWindow_->setGeometry(window()->screen()->geometry());
+  auto *hostWindow = window();
+  auto *screen = hostWindow ? hostWindow->screen() : nullptr;
+  if (!screen) {
+    fail(tr("当前窗口屏幕不可用"));
+    return nullptr;
+  }
+  hdrWindow_->setScreen(screen);
+  hdrWindow_->setGeometry(screen->geometry());
   openSession(source_,true,true);
   return engine_ ? hdrWindow_.data() : nullptr;
 }
@@ -785,6 +835,36 @@ void VideoSession::leaveHdr(){
   if(hdrWindow_)hdrWindow_->hide();
   status_.remove("hdr-output");emit statusChanged();
 }
+int VideoSession::chapterAt(double seconds) const {
+  if (!std::isfinite(seconds) || seconds < 0)
+    return -1;
+  const auto entries = chapters();
+  int result = -1;
+  bool found = false;
+  double bestTime = 0.0;
+  for (qsizetype i = 0; i < entries.size(); ++i) {
+    bool ok = false;
+    const double t = entries.at(i).toMap().value("time").toDouble(&ok);
+    if (ok && std::isfinite(t) && t <= seconds && (!found || t >= bestTime)) {
+      found = true;
+      bestTime = t;
+      result = static_cast<int>(i);
+    }
+  }
+  return result;
+}
+
+void VideoSession::seekChapter(int index, bool relative) {
+  const auto entries = chapters();
+  if (relative) {
+    const double from = pendingSeekTarget_.value_or(
+        status_.value("visible-time", status_.value("time-pos")).toDouble());
+    index += chapterAt(from);
+  }
+  if (index >= 0 && index < entries.size())
+    seek(entries.at(index).toMap().value("time").toDouble(), false);
+}
+
 void VideoSession::togglePause() {
   requestedStep_ = -1;
   if (reviewTick_ >= 0) {
@@ -971,7 +1051,7 @@ void VideoSession::setOption(const QString &name, const QVariant &value) {
     resumeAfterAlign_ = false;
   static const QStringList allowed = {
       "pause",   "volume",     "mute",           "speed",
-      "sid",     "aid",        "sub-visibility", "sub-delay",
+      "sid",     "aid",        "sub-visibility", "sub-delay", "audio-delay",
       "chapter", "brightness", "contrast",       "saturation",
       "sharpen", "audio-spdif", "video-unscaled"};
   if (name == "chapter") {
@@ -1088,6 +1168,10 @@ void VideoSession::addSubtitle(const QUrl &url) {
   }
 }
 void VideoSession::screenshot(const QUrl &directory, bool subtitles) {
+  if (engine_ && !status_.contains("frame-ready") && error_.isEmpty()) {
+    engine_->firstFrameShots.append({directory, subtitles});
+    return;
+  }
   if (reviewTick_ >= 0) {
     pendingShots_.append({directory, subtitles});
     alignReview();
@@ -1102,13 +1186,37 @@ void VideoSession::screenshot(const QUrl &directory, bool subtitles) {
     fail(tr("无法创建截图目录"));
     return;
   }
-  const auto name =
-      QFileInfo(source_).completeBaseName() + "-" +
+  const auto suffix = "-" +
       QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz") + "-" +
       QUuid::createUuid().toString(QUuid::WithoutBraces).left(8) + ".png";
-  auto file = QDir(dest).filePath(name);
+  auto stem = QFileInfo(source_).completeBaseName().toUtf8();
+  // Keep the full source name whenever it fits. The ASCII suffix uses the
+  // same space on NTFS and on shares with a 255-byte component limit.
+  auto available = 255 - suffix.size();
+  if (stem.size() > available) {
+    if (available > 0) {
+      while (available > 0 && (static_cast<unsigned char>(stem.at(available)) & 0xc0) == 0x80)
+        --available;
+    } else {
+      available = 0;
+    }
+    stem.truncate(available);
+  }
+  const auto name = QString::fromUtf8(stem) + suffix;
+  const auto file = QDir(dest).absoluteFilePath(name);
+  auto mpvPath = QDir::toNativeSeparators(QDir::cleanPath(file));
+  // libmpv writes the PNG itself. Its Win32 calls need an extended path
+  // in hosts which don't opt into long paths through their manifest.
+  if (mpvPath.size() >= MAX_PATH && !mpvPath.startsWith(uR"(\\?\)")) {
+    mpvPath = mpvPath.startsWith(uR"(\\)")
+        ? uR"(\\?\UNC\)" + mpvPath.sliced(2)
+        : uR"(\\?\)" + mpvPath;
+  }
   const auto request = ++serial_;
-  if (command({"screenshot-to-file", file.toUtf8(), subtitles ? "subtitles" : "video"}, request))
+  // The sampling viewport renders rotation, pixel aspect and HDR-to-SDR mapping
+  // at tile resolution. Its audio, subtitles and OSD are disabled at startup.
+  const auto flags = captureViewport_.isEmpty() ? (subtitles ? "subtitles" : "video") : "window";
+  if (command({"screenshot-to-file", mpvPath.toUtf8(), flags}, request))
     screenshots_.insert(request, file);
   else
     emit screenshotFailed(file, error_);
@@ -1146,161 +1254,251 @@ void VideoSession::samplePlaybackInfo() {
 }
 
 void VideoSession::events() {
-  if (!engine_)
+  if (!engine_ || pollingEvents_)
     return;
+  QPointer<VideoSession> self(this);
+  const auto active = engine_;
   const bool wasAtEnd = status_.value("eof-reached").toBool();
-  const auto query = [this](const char *name, mpv_format format) -> quint64 {
+  const auto query = [this, active](const char *name, mpv_format format) -> quint64 {
     const auto id = ++serial_;
-    return api().get_property_async(engine_->handle, id, name, format) >= 0 ? id : 0;
+    return api().get_property_async(active->handle, id, name, format) >= 0 ? id : 0;
   };
+  struct PendingEvent {
+    enum class Kind { Error, Tracks, Chapters, PlaybackInfo, ShotSaved, ShotFailed, FirstFrameShot, SubtitleSelect };
+    Kind kind;
+    QString first;
+    QString second;
+    QUrl url;
+    bool flag{};
+    int id{};
+  };
+  QList<PendingEvent> pending;
   bool changed = false;
-  while (auto *ev = api().wait_event(engine_->handle, 0)) {
-    if (ev->event_id == MPV_EVENT_NONE)
-      break;
+  {
+    struct PollGuard {
+      bool &flag;
+      explicit PollGuard(bool &f) : flag(f) { flag = true; }
+      ~PollGuard() { flag = false; }
+    } guard(pollingEvents_);
+    while (auto *ev = api().wait_event(active->handle, 0)) {
+      if (ev->event_id == MPV_EVENT_NONE)
+        break;
 #ifdef FORMAVIEW_INDEXED_VIDEO
-    if (ev->event_id == MPV_EVENT_HOOK && engine_->stream.flv) {
-      // Preserve the original playlist path, subtitle discovery and title;
-      // only the demuxer's read handle uses the indexed byte view.
-      const auto id = static_cast<mpv_event_hook *>(ev->data)->id;
-      api().set_property_string(engine_->handle, "stream-open-filename", "fvmedia://source.flv");
-      api().hook_continue(engine_->handle, id);
-      continue;
-    }
+      if (ev->event_id == MPV_EVENT_HOOK && active->stream.flv) {
+        // Preserve the original playlist path, subtitle discovery and title;
+        // only the demuxer's read handle uses the indexed byte view.
+        const auto id = static_cast<mpv_event_hook *>(ev->data)->id;
+        api().set_property_string(active->handle, "stream-open-filename", "fvmedia://source.flv");
+        api().hook_continue(active->handle, id);
+        continue;
+      }
 #endif
-    if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART && seekTrace().isDebugEnabled())
-      traceSeek("restart", status_.value("time-pos", -1).toDouble());
-    if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE) {
-      auto *p = static_cast<mpv_event_property *>(ev->data);
-      if (pendingPlaybackOptions_.contains(QString::fromUtf8(p->name)))
-        continue;
-      auto v = p->format == MPV_FORMAT_NODE && p->data
-                   ? variant(*static_cast<mpv_node *>(p->data))
-                   : QVariant();
-      if (engine_->chooseSubtitle && qstrcmp(p->name, "track-list") == 0) {
-        if (const auto id = preferredSubtitle(v.toList()))
-          setOption("sid", id);
-      }
-      if (status_.value(p->name) != v) {
-        status_.insert(p->name, v);
-        if (qstrcmp(p->name, "video-params") == 0 && engine_->targetTransfer != "pq" && v.isValid()) {
-          // Use mpv's decoded parameters, including its fallback for untagged media.
-          // Keep ordinary SDR code values; HDR and linear sources need a display mapping.
-          const auto transfer = v.toMap().value("gamma").toString();
-          const bool ordinarySdr = transfer == "bt.1886" || transfer == "srgb" || transfer.startsWith("gamma");
-          const QByteArray target = ordinarySdr ? "auto" : "srgb";
-          if (target != engine_->targetTransfer) {
-            const int rc = api().set_property_string(engine_->handle, "target-trc", target.constData());
-            if (rc < 0) fail(QString::fromUtf8(api().error_string(rc)));
-            else engine_->targetTransfer = target;
-            update();
-          }
+      if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+        if (!status_.contains("frame-ready")) {
+          // mpv can publish dimensions and time-pos before the first frame is
+          // available for a screenshot. This event is from the current handle.
+          status_.insert("frame-ready", true);
+          changed = true;
+          const auto shots = std::exchange(active->firstFrameShots, {});
+          for (const auto &shot : shots)
+            pending.push_back({PendingEvent::Kind::FirstFrameShot, {}, {}, shot.first, shot.second});
         }
-        if (qstrcmp(p->name, "pause") == 0 && v.isValid() && !v.toBool())
-          pausedNavigation_ = false;
-        if (qstrcmp(p->name, "track-list") == 0)
-          emit tracksChanged();
-        changed = true;
+        if (seekTrace().isDebugEnabled())
+          traceSeek("restart", status_.value("time-pos", -1).toDouble());
       }
-    } else if(ev->event_id==MPV_EVENT_PLAYBACK_RESTART && alignAck_ && alignRequest_ && window()){
-      const auto id=alignRequest_;
-      connect(window(),&QQuickWindow::frameSwapped,this,[this,id]{
-        if(id==alignRequest_){alignPainted_=true;reviewReady();}
-      },Qt::ConnectionType(Qt::QueuedConnection|Qt::SingleShotConnection));
-      update();
-    } else if (ev->event_id == MPV_EVENT_END_FILE) {
-      auto *end = static_cast<mpv_event_end_file *>(ev->data);
-      if (end->reason == MPV_END_FILE_REASON_ERROR)
-        fail(QString::fromUtf8(api().error_string(end->error)));
-    } else if (ev->event_id == MPV_EVENT_GET_PROPERTY_REPLY) {
-      const auto *p = static_cast<const mpv_event_property *>(ev->data);
-      const bool valid = ev->error >= 0 && p && p->data;
-      if (infoRequest_ && ev->reply_userdata == infoRequest_) {
-        if (valid && p->format == MPV_FORMAT_NODE)
-          pendingInfo_.insert(p->name, variant(*static_cast<const mpv_node *>(p->data)));
-        if (--infoReplies_ == 0) {
-          infoRequest_ = 0;
-          for (auto name : {"time-pos", "visible-time", "duration", "speed", "track-list", "video-params",
-                            "hwdec-current", "audio-out-params", "hdr-output"})
-            if (status_.contains(name)) pendingInfo_.insert(name, status_.value(name));
-          pendingInfo_.insert(engine_->presentation);
-          playbackInfo_ = std::move(pendingInfo_);
-          emit playbackInfoChanged();
+      if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+        auto *p = static_cast<mpv_event_property *>(ev->data);
+        if (pendingPlaybackOptions_.contains(QString::fromUtf8(p->name)))
+          continue;
+        auto v = p->format == MPV_FORMAT_NODE && p->data
+                     ? variant(*static_cast<mpv_node *>(p->data))
+                     : QVariant();
+        if (active->chooseSubtitle && qstrcmp(p->name, "track-list") == 0) {
+          if (const auto id = preferredSubtitle(v.toList()))
+            pending.push_back({PendingEvent::Kind::SubtitleSelect, {}, {}, {}, false, id});
         }
-        continue;
-      }
-      if (positionQuery_ && ev->reply_userdata == positionQuery_) {
-        positionQuery_ = 0;
-        if (valid && p->format == MPV_FORMAT_FLAG) {
-          if (!*static_cast<const int *>(p->data)) {
-            positionQuery_ = query("time-pos", MPV_FORMAT_DOUBLE);
-            if (!positionQuery_)
-              pendingSeekTarget_.reset();
+        if (status_.value(p->name) != v) {
+          status_.insert(p->name, v);
+          if (qstrcmp(p->name, "video-params") == 0 && active->targetTransfer != "pq" && v.isValid()) {
+            // Use mpv's decoded parameters, including its fallback for untagged media.
+            // Keep ordinary SDR code values; HDR and linear sources need a display mapping.
+            const auto transfer = v.toMap().value("gamma").toString();
+            const bool ordinarySdr = transfer == "bt.1886" || transfer == "srgb" || transfer.startsWith("gamma");
+            const QByteArray target = ordinarySdr ? "auto" : "srgb";
+            if (target != active->targetTransfer) {
+              const int rc = api().set_property_string(active->handle, "target-trc", target.constData());
+              if (rc < 0) pending.push_back({PendingEvent::Kind::Error, QString::fromUtf8(api().error_string(rc)), {}});
+              else active->targetTransfer = target;
+              update();
+            }
           }
-        } else {
-          pendingSeekTarget_.reset();
-          if (valid && p->format == MPV_FORMAT_DOUBLE) {
-            settledSeekPosition_ = *static_cast<const double *>(p->data);
-            status_.insert("time-pos", *settledSeekPosition_);
-            if (prefetchDeferred_)
-              prepareReviewFrames();
-            changed = true;
-          }
-        }
-      } else {
-        const auto option = pendingPlaybackOptions_.key(ev->reply_userdata);
-        if (!option.isEmpty()) {
-          pendingPlaybackOptions_.remove(option);
-          if (valid && p->format == MPV_FORMAT_DOUBLE)
-            status_.insert(option, *static_cast<const double *>(p->data));
-          else
-            status_.remove(option);
+          if (qstrcmp(p->name, "pause") == 0 && v.isValid() && !v.toBool())
+            pausedNavigation_ = false;
+          if (qstrcmp(p->name, "track-list") == 0)
+            pending.push_back({PendingEvent::Kind::Tracks, {}, {}});
+          if (qstrcmp(p->name, "chapter-list") == 0)
+            pending.push_back({PendingEvent::Kind::Chapters, {}, {}});
           changed = true;
         }
-      }
-    } else if (ev->event_id == MPV_EVENT_COMMAND_REPLY) {
-      if (ev->reply_userdata) {
-        if (ev->reply_userdata == pendingSeekRequest_) {
-          traceSeek("reply", pendingSeekTarget_.value_or(-1));
-          pendingSeekRequest_ = 0;
-          if (ev->error < 0)
-            pendingSeekTarget_.reset();
+      } else if(ev->event_id==MPV_EVENT_PLAYBACK_RESTART && alignAck_ && alignRequest_ && window()){
+        const auto id=alignRequest_;
+        connect(window(),&QQuickWindow::frameSwapped,this,[this,id]{
+          if(id==alignRequest_){alignPainted_=true;reviewReady();}
+        },Qt::ConnectionType(Qt::QueuedConnection|Qt::SingleShotConnection));
+        update();
+      } else if (ev->event_id == MPV_EVENT_END_FILE) {
+        auto *end = static_cast<mpv_event_end_file *>(ev->data);
+        if (end->reason == MPV_END_FILE_REASON_ERROR) {
+          const auto reason = QString::fromUtf8(api().error_string(end->error));
+          const auto shots = std::exchange(active->firstFrameShots, {});
+          pending.push_back({PendingEvent::Kind::Error, reason, {}});
+          for (const auto &shot : shots) {
+            const QString dest = shot.first.isLocalFile()
+                ? shot.first.toLocalFile()
+                : QStandardPaths::writableLocation(QStandardPaths::PicturesLocation) + "/FormaView";
+            pending.push_back({PendingEvent::Kind::ShotFailed, QDir(dest).absoluteFilePath(QStringLiteral("frame.png")), reason});
+          }
         }
-        const auto option = pendingPlaybackOptions_.key(ev->reply_userdata);
-        if (!option.isEmpty()) {
-          const auto id = query(option.toUtf8().constData(), MPV_FORMAT_DOUBLE);
-          if (id)
-            pendingPlaybackOptions_.insert(option, id);
-          else {
+      } else if (ev->event_id == MPV_EVENT_GET_PROPERTY_REPLY) {
+        const auto *p = static_cast<const mpv_event_property *>(ev->data);
+        const bool valid = ev->error >= 0 && p && p->data;
+        if (infoRequest_ && ev->reply_userdata == infoRequest_) {
+          if (valid && p->format == MPV_FORMAT_NODE)
+            pendingInfo_.insert(p->name, variant(*static_cast<const mpv_node *>(p->data)));
+          if (--infoReplies_ == 0) {
+            infoRequest_ = 0;
+            for (auto name : {"time-pos", "visible-time", "duration", "speed", "track-list", "video-params",
+                              "hwdec-current", "audio-out-params", "hdr-output"})
+              if (status_.contains(name)) pendingInfo_.insert(name, status_.value(name));
+            pendingInfo_.insert(active->presentation);
+            playbackInfo_ = std::move(pendingInfo_);
+            pending.push_back({PendingEvent::Kind::PlaybackInfo, {}, {}});
+          }
+          continue;
+        }
+        if (positionQuery_ && ev->reply_userdata == positionQuery_) {
+          positionQuery_ = 0;
+          if (valid && p->format == MPV_FORMAT_FLAG) {
+            if (!*static_cast<const int *>(p->data)) {
+              positionQuery_ = query("time-pos", MPV_FORMAT_DOUBLE);
+              if (!positionQuery_)
+                pendingSeekTarget_.reset();
+            }
+          } else {
+            pendingSeekTarget_.reset();
+            if (valid && p->format == MPV_FORMAT_DOUBLE) {
+              settledSeekPosition_ = *static_cast<const double *>(p->data);
+              status_.insert("time-pos", *settledSeekPosition_);
+              if (prefetchDeferred_)
+                prepareReviewFrames();
+              changed = true;
+            }
+          }
+        } else {
+          const auto option = pendingPlaybackOptions_.key(ev->reply_userdata);
+          if (!option.isEmpty()) {
             pendingPlaybackOptions_.remove(option);
-            status_.remove(option);
+            if (valid && p->format == MPV_FORMAT_DOUBLE)
+              status_.insert(option, *static_cast<const double *>(p->data));
+            else
+              status_.remove(option);
             changed = true;
           }
         }
+      } else if (ev->event_id == MPV_EVENT_COMMAND_REPLY) {
+        bool tracked = ev->reply_userdata == 0;
+        if (ev->reply_userdata) {
+          if (ev->reply_userdata == pendingSeekRequest_) {
+            tracked = true;
+            traceSeek("reply", pendingSeekTarget_.value_or(-1));
+            pendingSeekRequest_ = 0;
+            if (ev->error < 0)
+              pendingSeekTarget_.reset();
+          }
+          const auto option = pendingPlaybackOptions_.key(ev->reply_userdata);
+          if (!option.isEmpty()) {
+            tracked = true;
+            const auto id = query(option.toUtf8().constData(), MPV_FORMAT_DOUBLE);
+            if (id)
+              pendingPlaybackOptions_.insert(option, id);
+            else {
+              pendingPlaybackOptions_.remove(option);
+              status_.remove(option);
+              changed = true;
+            }
+          }
+          if (alignRequest_ && ev->reply_userdata == alignRequest_) {
+            tracked = true;
+            if (ev->error >= 0) alignAck_ = true;
+          }
+        }
+        auto file = screenshots_.take(ev->reply_userdata);
+        if (!file.isEmpty()) tracked = true;
+        if (ev->error < 0) {
+          if (tracked) {
+            const auto reason = QString::fromUtf8(api().error_string(ev->error));
+            pending.push_back({PendingEvent::Kind::Error, reason, {}});
+            if (!file.isEmpty()) pending.push_back({PendingEvent::Kind::ShotFailed, file, reason});
+          }
+        } else if (!file.isEmpty())
+          pending.push_back({PendingEvent::Kind::ShotSaved, file, {}});
       }
-      if(alignRequest_ && ev->reply_userdata==alignRequest_ && ev->error>=0)alignAck_=true;
-      auto file = screenshots_.take(ev->reply_userdata);
-      if (ev->error < 0) {
-        fail(QString::fromUtf8(api().error_string(ev->error)));
-        if (!file.isEmpty()) emit screenshotFailed(file, error_);
-      } else if (!file.isEmpty())
-        emit screenshotSaved(file);
+    }
+    // A command reply acknowledges the seek before decoding necessarily ends.
+    // Use the requested position for consecutive keys until mpv has settled.
+    // The mpv core may be waiting for Qt to render the target picture. A
+    // synchronous property read here stalls both sides until mpv's watchdog.
+    if (pendingSeekTarget_ && !pendingSeekRequest_ && !positionQuery_) {
+      positionQuery_ = query("seeking", MPV_FORMAT_FLAG);
+      if (!positionQuery_)
+        pendingSeekTarget_.reset();
+    }
+#ifdef FORMAVIEW_INDEXED_VIDEO
+    if (active->worker && status_.contains("time-pos"))
+      active->worker->track(status_.value("time-pos").toDouble());
+#endif
+  }
+  for (const auto &ev : pending) {
+    if (!self || engine_ != active)
+      return;
+    switch (ev.kind) {
+    case PendingEvent::Kind::Error:
+      fail(ev.first);
+      break;
+    case PendingEvent::Kind::Tracks:
+      emit tracksChanged();
+      break;
+    case PendingEvent::Kind::Chapters:
+      emit chaptersChanged();
+      break;
+    case PendingEvent::Kind::PlaybackInfo:
+      emit playbackInfoChanged();
+      break;
+    case PendingEvent::Kind::ShotSaved:
+      emit screenshotSaved(ev.first);
+      break;
+    case PendingEvent::Kind::ShotFailed:
+      emit screenshotFailed(ev.first, ev.second);
+      break;
+    case PendingEvent::Kind::FirstFrameShot:
+      screenshot(ev.url, ev.flag);
+      break;
+    case PendingEvent::Kind::SubtitleSelect:
+      if (active->chooseSubtitle)
+        setOption("sid", ev.id);
+      break;
     }
   }
-  // A command reply acknowledges the seek before decoding necessarily ends.
-  // Use the requested position for consecutive keys until mpv has settled.
-  // The mpv core may be waiting for Qt to render the target picture. A
-  // synchronous property read here stalls both sides until mpv's watchdog.
-  if (pendingSeekTarget_ && !pendingSeekRequest_ && !positionQuery_) {
-    positionQuery_ = query("seeking", MPV_FORMAT_FLAG);
-    if (!positionQuery_)
-      pendingSeekTarget_.reset();
-  }
-#ifdef FORMAVIEW_INDEXED_VIDEO
-  if(engine_->worker && status_.contains("time-pos"))engine_->worker->track(status_.value("time-pos").toDouble());
-#endif
+  if (!self || engine_ != active)
+    return;
   reviewReady();
-  if (changed)
+  if (!self || engine_ != active)
+    return;
+  if (changed) {
     emit statusChanged();
+    if (!self || engine_ != active)
+      return;
+  }
   // With keep-open, natural completion holds the final frame. A paused
   // seek or frame-step to that same boundary is still a review operation.
   if (!wasAtEnd && status_.value("eof-reached").toBool() && !pausedNavigation_ && error_.isEmpty())
@@ -1373,7 +1571,7 @@ QSGNode *VideoSession::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
     delete node;
     return nullptr;
   }
-  if (!engine_->loaded) loadVideo();
+  if (!engine_->loaded) loadVideo(true);
   // Decode into the texture immediately, but present it only once its output curve is known.
   node->setRect(engine_->targetTransfer.isEmpty() ? QRectF{} : boundingRect());
   if(node->epoch!=videoEpoch_){node->invalidate();node->epoch=videoEpoch_;}

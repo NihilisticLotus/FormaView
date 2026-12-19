@@ -14,7 +14,7 @@ ColumnLayout {
     readonly property var sessionChannels: session && session.channels ? session.channels : []
     readonly property var sessionPixel: session && session.pixel ? session.pixel : ({})
     readonly property var mapping: sessionInfo.mapping || ["", "", "", ""]
-    readonly property bool fixedSample: !!session && session.samplePinned
+    readonly property bool fixedSample: !!session && session.sampleLocked
     readonly property bool sessionAvailable: !!session && session.available
     readonly property bool sessionBusy: !!session && session.busy
     readonly property string sessionError: session ? session.error : ""
@@ -26,13 +26,12 @@ ColumnLayout {
     readonly property int sessionFrameCount: session ? session.frameCount : 0
     readonly property int sessionFrameDelay: session ? session.frameDelay : 0
     readonly property int sessionExportProgress: session ? session.exportProgress : 0
-    readonly property string primaryPath: controller && controller.asset ? (controller.asset.path || "") : ""
     property bool cropAdjustable: false
     property bool cropping: false
     property bool cropSubmitted: false
     property rect crop: Qt.rect(0, 0, 0, 0)
-    readonly property int sourceWidth: sessionInfo.dataWindow ? (sessionInfo.dataWindow.width || 0) : 0
-    readonly property int sourceHeight: sessionInfo.dataWindow ? (sessionInfo.dataWindow.height || 0) : 0
+    readonly property int sourceWidth: sessionInfo.dataWindow?.width || 0
+    readonly property int sourceHeight: sessionInfo.dataWindow?.height || 0
     readonly property string cropSource: session ? JSON.stringify([primaryPath, session.requested, session.path,
                         session.selected, session.frame, sessionInfo.sourceStamp]) : ""
     onCropSourceChanged: { cropping = false; cropSubmitted = false }
@@ -53,10 +52,44 @@ ColumnLayout {
         crop = Qt.rect(x, y, Math.min(field === 2 ? value : crop.width, sourceWidth - x),
                              Math.min(field === 3 ? value : crop.height, sourceHeight - y))
     }
+    readonly property bool showCanvasInfo: !controller || !controller.preferences || controller.preferences.imageCanvasInfo !== false
+    function toggleCanvasInfo(): void {
+        if (controller) controller.preference("imageCanvasInfo", !showCanvasInfo)
+    }
+    property string referencePath: ""
+    readonly property string primaryPath: controller && controller.asset ? (controller.asset.path || "") : ""
+    onPrimaryPathChanged: referencePath = ""
+    Connections {
+        target: root.controller || null
+        function onSourceFileChanged(oldPath, newPath) {
+            if (root.referencePath === oldPath)
+                root.referencePath = newPath && root.controller && root.controller.fileKindForPath(newPath) === "image" ? newPath : ""
+        }
+    }
+    function toggleComparison(): void {
+        if (referencePath) {
+            referencePath = ""
+            view.forceActiveFocus()
+            return
+        }
+        if (!controller) return
+        const selected = controller.selectedComparisonImage()
+        if (selected)
+            referencePath = selected
+        else {
+            referencePicker.currentFolder = controller.existingFolderUrl(controller.directory)
+            referencePicker.present()
+        }
+    }
+    function turnImage(direction: int): void {
+        if (!controller) return
+        const path = direction < 0 ? controller.previousImage : controller.nextImage
+        if (path) controller.openPath(path)
+    }
     property bool loadingNotice: false
     Timer { id: loadingDelay; interval: 300; onTriggered: root.loadingNotice = !!root.session && root.session.busy }
     Connections {
-        target: root.session
+        target: root.session || null
         function onExportChanged() {
             if (!root.session) return
             if (root.cropSubmitted && !root.session.exporting && !root.session.exportError) {
@@ -72,12 +105,26 @@ ColumnLayout {
     Component.onCompleted: if (session && session.busy) loadingDelay.start()
     Component.onDestruction: {
         loadingDelay.stop()
-        view.session = null
+        if (view) view.session = null
     }
     spacing: 4
     Flow {
         visible: !root.cropping
         Layout.fillWidth: true; Layout.preferredHeight: implicitHeight; Layout.margins: 8; spacing: 4
+        Repeater {
+            model: root.controller && root.controller.asset && !root.controller.asset.archive ? [-1, 1] : []
+            Tool {
+                required property int modelData
+                readonly property string neighbor: root.controller ? (modelData < 0 ? root.controller.previousImage : root.controller.nextImage) : ""
+                objectName: modelData < 0 ? "previousFolderImage" : "nextFolderImage"
+                quiet: true; iconName: "return"; iconRotation: modelData < 0 ? 0 : 180
+                enabled: !!neighbor
+                hint: (modelData < 0 ? Theme.t("上一张图片", "Previous image", "上一張圖片") : Theme.t("下一张图片", "Next image", "下一張圖片"))
+                      + KeyBindings.hint(modelData < 0 ? "prevImage" : "nextImage")
+                      + (neighbor ? " · " + neighbor.split(/[\\/]/).pop() : "")
+                onClicked: { root.turnImage(modelData); view.forceActiveFocus() }
+            }
+        }
         Repeater {
             model: ["RGB" + KeyBindings.hint("rgb"), "R", "G", "B", "A"]
             Tool {
@@ -86,7 +133,7 @@ ColumnLayout {
                 objectName: "imageChannel" + index
                 text: modelData; checked: enabled && root.sessionDisplay.channel === index - 1
                 primary: checked
-                enabled: index === 0 ? !!root.mapping[0] && !!root.mapping[1] && !!root.mapping[2] : !!root.mapping[index - 1]
+                enabled: !!root.session && (index === 0 ? !!root.mapping[0] && !!root.mapping[1] && !!root.mapping[2] : !!root.mapping[index - 1])
                 hint: enabled ? modelData : Theme.t("缺少源通道；可在检查区映射", "Source channel absent; map in Inspect", "缺少來源通道；可在檢查區映射")
                 onClicked: if (root.session) { root.session.setting("channel", index - 1); view.forceActiveFocus() }
             }
@@ -94,17 +141,24 @@ ColumnLayout {
         Tool {
             text: Theme.t("Alpha 合成", "Composite alpha", "Alpha 合成")
             checkable: true; checked: !!root.sessionDisplay.composite
-            enabled: root.sessionDisplay.channel === -1 && !!root.mapping[3] && (root.sessionDisplay.alpha || 0) >= 2
+            enabled: !!root.session && root.sessionDisplay.channel === -1 && !!root.mapping[3] && root.sessionDisplay.alpha >= 2
             onClicked: if (root.session) root.session.setting("composite", checked)
         }
         Tool { text: Theme.t("适合", "Fit", "適合") + KeyBindings.hint("imageFit"); onClicked: view.fit() }
         Tool { text: "100%" + KeyBindings.hint("actual"); onClicked: view.actual() }
-        Tool { text: Theme.t("平铺", "Tile", "平鋪") + KeyBindings.hint("tile"); checked: !!root.sessionDisplay.tiled; onClicked: if (root.session) root.session.setting("tiled", !checked) }
+        Tool { text: Theme.t("平铺", "Tile", "平鋪") + KeyBindings.hint("tile"); checked: !!root.sessionDisplay.tiled; enabled: !!root.session; onClicked: if (root.session) root.session.setting("tiled", !checked) }
+        Tool {
+            objectName: "imageCompareToggle"
+            text: root.referencePath ? Theme.t("结束对比", "End compare", "結束對比") : Theme.t("对比…", "Compare…", "對比…")
+            checked: !!root.referencePath
+            enabled: checked || (root.sessionAvailable && !root.sessionBusy && !root.sessionError)
+            onClicked: root.toggleComparison()
+        }
         ExposureSpinBox {
             objectName: "imageExposure"
             visible: root.sessionChannels.some(c => ["half", "float", "double"].includes(c.type))
             value: Math.round((root.sessionDisplay.exposure || 0) * 100)
-            enabled: !!root.sessionDisplay.colour && root.sessionDisplay.channel < 0
+            enabled: !!root.session && !!root.sessionDisplay.colour && root.sessionDisplay.channel < 0
             Accessible.name: Theme.t("曝光 EV · 仅显示", "Exposure EV · Display only", "曝光 EV · 僅顯示")
             ToolTip.visible: hovered; ToolTip.text: Accessible.name
             onValueModified: if (root.session) root.session.setting("exposure", realValue)
@@ -116,7 +170,7 @@ ColumnLayout {
             onClicked: root.startCrop()
         }
         Tool {
-            iconName: "more"; quiet: true; hint: Theme.t("更多", "More", "更多"); onClicked: more.open()
+            objectName: "imageMoreButton"; iconName: "more"; quiet: true; hint: Theme.t("更多", "More", "更多"); onClicked: more.open()
             AppPopupMenu {
                 id: more; y: parent.height
                 AppMenuItem { text: Theme.t("放大", "Zoom in", "放大"); onTriggered: view.zoomAt(1.25, view.width / 2, view.height / 2) }
@@ -125,13 +179,19 @@ ColumnLayout {
                 AppMenuItem { text: Theme.t("向右平移", "Pan right", "向右平移"); onTriggered: view.pan = Qt.point(view.pan.x + 64, view.pan.y) }
                 AppMenuItem { text: Theme.t("向上平移", "Pan up", "向上平移"); onTriggered: view.pan = Qt.point(view.pan.x, view.pan.y - 64) }
                 AppMenuItem { text: Theme.t("向下平移", "Pan down", "向下平移"); onTriggered: view.pan = Qt.point(view.pan.x, view.pan.y + 64) }
-                AppMenuItem { text: Theme.t("使用 displayWindow", "Use displayWindow", "使用 displayWindow"); checkable: true; checked: !!root.sessionDisplay.displayWindow; onTriggered: if (root.session) { root.session.setting("displayWindow", checked); view.fit() } }
+                AppMenuItem {
+                    objectName: "toggleImageCanvasInfo"
+                    text: Theme.t("显示画布信息", "Show canvas information", "顯示畫布資訊") + KeyBindings.hint("imageInfo")
+                    checkable: true; checked: root.showCanvasInfo
+                    onTriggered: { root.toggleCanvasInfo(); view.forceActiveFocus() }
+                }
+                AppMenuItem { text: Theme.t("使用 displayWindow", "Use displayWindow", "使用 displayWindow"); checkable: true; checked: !!root.sessionDisplay.displayWindow; enabled: !!root.session; onTriggered: if (root.session) { root.session.setting("displayWindow", checked); view.fit() } }
                 AppPopupMenu {
                     title: Theme.t("透明合成背景", "Alpha composite background", "透明合成背景")
-                    AppMenuItem { text: Theme.t("棋盘格", "Checkerboard", "棋盤格"); checkable: true; checked: root.sessionDisplay.background === 0; onTriggered: if (root.session) root.session.setting("background", 0) }
-                    AppMenuItem { text: Theme.t("黑色", "Black", "黑色"); checkable: true; checked: root.sessionDisplay.background === 1; onTriggered: if (root.session) root.session.setting("background", 1) }
-                    AppMenuItem { text: Theme.t("白色", "White", "白色"); checkable: true; checked: root.sessionDisplay.background === 2; onTriggered: if (root.session) root.session.setting("background", 2) }
-                    AppMenuItem { text: Theme.t("中灰", "Mid grey", "中灰"); checkable: true; checked: root.sessionDisplay.background === 3; onTriggered: if (root.session) root.session.setting("background", 3) }
+                    AppMenuItem { text: Theme.t("棋盘格", "Checkerboard", "棋盤格"); checkable: true; checked: root.sessionDisplay.background === 0; enabled: !!root.session; onTriggered: if (root.session) root.session.setting("background", 0) }
+                    AppMenuItem { text: Theme.t("黑色", "Black", "黑色"); checkable: true; checked: root.sessionDisplay.background === 1; enabled: !!root.session; onTriggered: if (root.session) root.session.setting("background", 1) }
+                    AppMenuItem { text: Theme.t("白色", "White", "白色"); checkable: true; checked: root.sessionDisplay.background === 2; enabled: !!root.session; onTriggered: if (root.session) root.session.setting("background", 2) }
+                    AppMenuItem { text: Theme.t("中灰", "Mid grey", "中灰"); checkable: true; checked: root.sessionDisplay.background === 3; enabled: !!root.session; onTriggered: if (root.session) root.session.setting("background", 3) }
                 }
             }
         }
@@ -160,7 +220,7 @@ ColumnLayout {
         }
         Tool {
             text: Theme.t("导出裁剪区域…", "Export selection…", "匯出裁剪區域…"); primary: true
-            enabled: !!root.session && !root.sessionExporting && !root.sessionBusy && !root.sessionError
+            enabled: !!root.controller && !!root.session && !root.sessionExporting && !root.sessionBusy && !root.sessionError
             onClicked: if (root.controller) {
                 cropPicker.currentFolder = root.controller.existingFolderUrl(root.controller.directory)
                 cropPicker.present()
@@ -176,79 +236,94 @@ ColumnLayout {
         visible: root.cropping && root.cropSubmitted && !!root.sessionExportError
         text: root.sessionExportError
     }
-    Item {
-        Layout.fillWidth: true; Layout.fillHeight: true
-        ImageView {
-            id: view; objectName: "imageViewport"; anchors.fill: parent; session: root.session; activeFocusOnTab: true
-            Accessible.role: Accessible.Canvas
-            Accessible.name: Theme.t("图片视口", "Image viewport", "影像視口")
-            Keys.onPressed: event => {
-                if (root.cropping) {
-                    if (event.key === Qt.Key_Escape) { root.cropping = false; event.accepted = true }
-                    return
-                }
-                const action = KeyBindings.action("image", event)
-                if (event.isAutoRepeat || more.visible) return
-                if (action === "imageFit") view.fit()
-                else if (action === "actual") view.actual()
-                else if (action === "tile") { if (root.session) root.session.setting("tiled", !root.sessionDisplay.tiled) }
-                else if (action === "rgb") { if (root.session) root.session.setting("channel", -1) }
-                else if (action === "R") { if (root.session) root.session.setting("channel", 0) }
-                else if (action === "G") { if (root.session) root.session.setting("channel", 1) }
-                else if (action === "B") { if (root.session) root.session.setting("channel", 2) }
-                else if (action === "A") { if (root.session) root.session.setting("channel", 3) }
-                else if (event.key === Qt.Key_Escape && root.fixedSample) { if (root.session) root.session.setSamplePinned(false) }
-                else return
-                event.accepted = true
-            }
-        }
-        Rectangle { anchors.fill: parent; color: "transparent"; border.width: view.activeFocus ? 2 : 0; border.color: Theme.accent; Accessible.ignored: true }
-        MouseArea {
-            enabled: !root.cropping
-            anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.MiddleButton
-            property point start
-            property point oldPan
-            onPressed: mouse => { view.forceActiveFocus(); start = Qt.point(mouse.x, mouse.y); oldPan = view.pan }
-            onClicked: mouse => {
-                if (mouse.button === Qt.LeftButton) view.pinAt(mouse.x, mouse.y)
-            }
-            onPositionChanged: mouse => {
-                if (pressedButtons & Qt.MiddleButton) view.pan = Qt.point(oldPan.x + mouse.x - start.x, oldPan.y + mouse.y - start.y)
-                else if (!root.fixedSample) view.pick(mouse.x, mouse.y)
-            }
-            onWheel: wheel => { view.zoomAt(Math.pow(1.0015, wheel.angleDelta.y), wheel.x, wheel.y); wheel.accepted = true }
-        }
-        ImageCropOverlay {
-            objectName: "imageCropLayer"; anchors.fill: parent; visible: root.cropping
-            imageBounds: view.sourceRect
-            imageSize: Qt.size(root.sourceWidth, root.sourceHeight)
-            selection: root.crop; adjustable: root.cropAdjustable
-            onEditingStarted: view.forceActiveFocus()
-            onEdited: selection => { root.crop = selection; root.cropAdjustable = true }
-        }
-        Rectangle {
-            objectName: "imageLoadingNotice"
-            anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 12
-            visible: root.loadingNotice || !!root.sessionError
-            width: root.sessionError ? Math.min(560, parent.width - 24) : Math.min(notice.implicitWidth + 24, parent.width - 24)
-            height: notice.implicitHeight + 16
-            color: Theme.panel; radius: Theme.radius; border.color: root.sessionError ? Theme.error : Theme.line
-            ColumnLayout {
-                id: notice; x: 12; y: 8; width: parent.width - 24; spacing: 4
-                ExplainedText { objectName: "imageErrorExplained"; Layout.fillWidth: true; kind: "error"; raw: root.sessionError }
-                Label {
-                    Layout.fillWidth: true
-                    textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere; color: root.sessionError ? Theme.text : Theme.muted
-                    text: root.sessionError ? Theme.t("仍显示：", "Still showing: ", "仍顯示：") + (root.session ? root.session.path : "") : Theme.t("正在加载…", "Loading…", "正在載入…")
+    RowLayout {
+        Layout.fillWidth: true; Layout.fillHeight: true; spacing: 1
+        Item {
+            Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 0
+            clip: true
+            ImageView {
+                id: view; objectName: "imageViewport"; anchors.fill: parent; session: root.session; activeFocusOnTab: true
+                Accessible.role: Accessible.Canvas
+                Accessible.name: Theme.t("图片视口", "Image viewport", "影像視口")
+                Keys.onPressed: event => {
+                    if (root.cropping) {
+                        if (event.key === Qt.Key_Escape) { root.cropping = false; event.accepted = true }
+                        return
+                    }
+                    const action = KeyBindings.action("image", event)
+                    if (event.isAutoRepeat || more.visible) return
+                    if (action === "imageFit") view.fit()
+                    else if (action === "prevImage" || action === "nextImage") root.turnImage(action === "prevImage" ? -1 : 1)
+                    else if (action === "imageInfo") root.toggleCanvasInfo()
+                    else if (action === "actual") view.actual()
+                    else if (action === "tile") { if (root.session) root.session.setting("tiled", !root.sessionDisplay.tiled) }
+                    else if (action === "rgb") { if (root.session) root.session.setting("channel", -1) }
+                    else if (action === "R") { if (root.session) root.session.setting("channel", 0) }
+                    else if (action === "G") { if (root.session) root.session.setting("channel", 1) }
+                    else if (action === "B") { if (root.session) root.session.setting("channel", 2) }
+                    else if (action === "A") { if (root.session) root.session.setting("channel", 3) }
+                    else if (event.key === Qt.Key_Escape && root.fixedSample) { if (root.session) root.session.setSamplePinned(false) }
+                    else return
+                    event.accepted = true
                 }
             }
+            Rectangle { anchors.fill: parent; color: "transparent"; border.width: view.activeFocus ? 2 : 0; border.color: Theme.accent; Accessible.ignored: true }
+            MouseArea {
+                enabled: !root.cropping
+                anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+                property point start
+                property point oldPan
+                onPressed: mouse => { view.forceActiveFocus(); start = Qt.point(mouse.x, mouse.y); oldPan = view.pan }
+                onClicked: mouse => {
+                    if (mouse.button === Qt.LeftButton && (!root.referencePath || Math.hypot(mouse.x - start.x, mouse.y - start.y) < 3)) view.pinAt(mouse.x, mouse.y)
+                }
+                onPositionChanged: mouse => {
+                    if ((pressedButtons & Qt.MiddleButton) || (root.referencePath && (pressedButtons & Qt.LeftButton))) view.pan = Qt.point(oldPan.x + mouse.x - start.x, oldPan.y + mouse.y - start.y)
+                    else if (!root.fixedSample) view.pick(mouse.x, mouse.y)
+                }
+                onWheel: wheel => { view.zoomAt(Math.pow(1.0015, wheel.angleDelta.y), wheel.x, wheel.y); wheel.accepted = true }
+            }
+            ImageCropOverlay {
+                objectName: "imageCropLayer"; anchors.fill: parent; visible: root.cropping
+                imageBounds: view.sourceRect
+                imageSize: Qt.size(root.sourceWidth, root.sourceHeight)
+                selection: root.crop; adjustable: root.cropAdjustable
+                onEditingStarted: view.forceActiveFocus()
+                onEdited: selection => { root.crop = selection; root.cropAdjustable = true }
+            }
+            Rectangle {
+                objectName: "imageLoadingNotice"
+                anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 12
+                visible: root.loadingNotice || !!root.sessionError
+                width: root.sessionError ? Math.min(560, parent.width - 24) : Math.min(notice.implicitWidth + 24, parent.width - 24)
+                height: notice.implicitHeight + 16
+                color: Theme.panel; radius: Theme.radius; border.color: root.sessionError ? Theme.error : Theme.line
+                ColumnLayout {
+                    id: notice; x: 12; y: 8; width: parent.width - 24; spacing: 4
+                    ExplainedText { objectName: "imageErrorExplained"; Layout.fillWidth: true; kind: "error"; raw: root.sessionError }
+                    Label {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere; color: root.sessionError ? Theme.text : Theme.muted
+                        text: root.sessionError ? Theme.t("仍显示：", "Still showing: ", "仍顯示：") + (root.session ? root.session.path : "") : Theme.t("正在加载…", "Loading…", "正在載入…")
+                    }
+                }
+            }
+            ImageCanvasLabel {
+                anchors.centerIn: parent
+                warning: true; visible: !!view.renderError
+                text: Theme.t("图片无法在 GPU 上显示；源文件未更改。", "The GPU could not display this image; the source is unchanged.", "GPU 無法顯示此影像；來源檔案未變更。") + "\n" + view.renderError
+            }
+            ImageCanvasLabel {
+                objectName: "primaryCanvasInfo"
+                anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 10
+                visible: !root.cropping && root.showCanvasInfo && root.sessionAvailable
+                text: (view.pixelScale * 100).toFixed(1) + "% · " + (root.sessionDisplay.channel < 0 ? "RGB" : (["R", "G", "B", "A"][root.sessionDisplay.channel] || "RGB")) + (root.sessionPixel.valid ? " · (" + root.sessionPixel.x + ", " + root.sessionPixel.y + ")" + (root.sessionDisplay.tiled ? " · tile (" + root.sessionPixel.tileX + ", " + root.sessionPixel.tileY + ")" : "") : "") + (root.fixedSample ? Theme.t(" · 固定取样", " · Pinned sample", " · 固定取樣") : "")
+            }
         }
-        Label { textFormat: Text.PlainText; anchors.centerIn: parent; width: parent.width - 40; visible: !!view.renderError; wrapMode: Text.WordWrap; color: Theme.error; text: Theme.t("图片无法在 GPU 上显示；源文件未更改。", "The GPU could not display this image; the source is unchanged.", "GPU 無法顯示此影像；來源檔案未變更。") + "\n" + view.renderError }
-        Rectangle {
-            visible: !root.cropping
-            anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 10
-            width: Math.min(parent.width - 20, hud.implicitWidth + 12); height: hud.implicitHeight + 8; color: "#dd222326"; radius: Theme.radius
-            Label { textFormat: Text.PlainText; id: hud; x: 6; y: 4; width: parent.width - 12; color: Theme.text; wrapMode: Text.WordWrap; text: (view.pixelScale * 100).toFixed(1) + "% · " + (root.sessionDisplay.channel < 0 ? "RGB" : (["R", "G", "B", "A"][root.sessionDisplay.channel] || "RGB")) + (root.sessionPixel.valid ? " · (" + root.sessionPixel.x + ", " + root.sessionPixel.y + ")" + (root.sessionDisplay.tiled ? " · tile (" + root.sessionPixel.tileX + ", " + root.sessionPixel.tileY + ")" : "") : "") + (root.fixedSample ? Theme.t(" · 固定取样", " · Pinned sample", " · 固定取樣") : "") }
+        Loader {
+            active: !!root.referencePath; visible: active
+            Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 0
+            sourceComponent: ImageReferencePane { primaryView: view; path: root.referencePath; showCanvasInfo: root.showCanvasInfo }
         }
     }
     Rectangle {
@@ -315,6 +390,14 @@ ColumnLayout {
             root.cropSubmitted = true
             root.session.exportCrop(root.controller.localFile(selectedFile), root.crop)
         }
+    }
+    FrostFileDialog {
+        id: referencePicker; objectName: "imageComparisonPicker"
+        parentWindow: root.Window.window
+        title: Theme.t("选择对比图片", "Choose a comparison image", "選擇對比圖片")
+        nameFilters: [Theme.t("图片", "Images", "圖片") + " (" +
+                      (root.controller && root.controller.imageJobs && root.controller.imageJobs.capabilities ? root.controller.imageJobs.capabilities.read_extensions.map(ext => "*" + ext).join(" ") : "") + ")"]
+        onAccepted: if (root.controller) root.referencePath = root.controller.localFile(selectedFile)
     }
     FrostFolderDialog {
         parentWindow: root.Window.window

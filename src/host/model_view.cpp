@@ -29,22 +29,34 @@ void ModelView::setSession(ModelSession *value) {
   if (session_) { session_->enableGpuSkinning(true); session_->attachRenderWindow(window()); }
   const QPointer<ModelSession> weak=session_;
   skinFailure=[weak](QString reason,std::shared_ptr<const formaview::render::Frame> failed) {
-    QMetaObject::invokeMethod(QCoreApplication::instance(),[weak,reason,failed] { if (weak) weak->gpuSkinningFailed(reason,failed); },Qt::QueuedConnection);
+    if (auto *app = QCoreApplication::instance())
+      QMetaObject::invokeMethod(app,[weak,reason,failed] { if (weak) weak->gpuSkinningFailed(reason,failed); },Qt::QueuedConnection);
   };
   frameFailure=[weak](QString reason,std::shared_ptr<const formaview::render::Frame> failed) {
-    QMetaObject::invokeMethod(QCoreApplication::instance(),[weak,reason,failed] {
-      if (weak) weak->renderingFailed(reason,failed);
-    },Qt::QueuedConnection);
+    if (auto *app = QCoreApplication::instance())
+      QMetaObject::invokeMethod(app,[weak,reason,failed] {
+        if (weak) weak->renderingFailed(reason,failed);
+      },Qt::QueuedConnection);
   };
   if (session_) {
     connect(session_, &ModelSession::frameChanged, this, &ModelView::refresh);
     connect(session_, &ModelSession::cameraControlsChanged, this, &ModelView::camera);
-    connect(session_, &ModelSession::animChanged, this, [this] { if (session_->cameraView()) camera(); });
+    connect(session_, &ModelSession::animChanged, this, [this] { if (session_ && session_->cameraView()) camera(); });
     connect(session_, &ModelSession::documentChanged, this, [this] {
       presented_->store({}); submitted_->store({});
       saved_[0] = {};
       saved_[1] = {};
       fit();
+    });
+    connect(session_, &QObject::destroyed, this, [this] {
+      const QPointer<ModelView> self(this);
+      session_.clear();
+      presented_->store({}); submitted_->store({});
+      saved_[0] = {};
+      saved_[1] = {};
+      setFrame(nullptr);
+      if (self)
+        emit sessionChanged();
     });
   }
   refresh();

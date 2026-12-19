@@ -500,6 +500,10 @@ RasterFile RasterFile::open(const std::filesystem::path &path, Limits limits,
         p->desc.source.properties["scope"] = "First frame only: canvas exceeds animation export limits";
     }
   }
+  const auto containerIcc =
+      (p->format == "png" || p->format == "jpeg")
+          ? embedded_icc(p->bytes, p->format, stop)
+          : QByteArray{};
   for (std::size_t i = 0; i < p->entries.size(); ++i) {
     cancel(stop);
     const auto size = p->entries[i].dimensions;
@@ -591,7 +595,7 @@ RasterFile RasterFile::open(const std::filesystem::path &path, Limits limits,
       p->desc.alpha = alpha ? AlphaMode::Straight : AlphaMode::Absent;
     else if (p->desc.alpha != (alpha ? AlphaMode::Straight : AlphaMode::Absent))
       p->desc.alpha = AlphaMode::Unknown;
-    auto icc = embedded_icc(p->bytes, p->format, stop);
+    auto icc = containerIcc;
     if (p->format == "ico") {
       const auto &entry = p->entries[i];
       const auto payload =
@@ -713,6 +717,8 @@ ImageSubresource RasterFile::decode_preview(std::size_t entry,
     image = decode_image(impl_->bytes, impl_->format, impl_->entries[entry],
                          impl_->limits, stop);
     image = image.convertToFormat(QImage::Format_RGBA8888);
+    if (image.isNull())
+      throw std::bad_alloc();
     QImage sampled(static_cast<int>(r.output_width),
                    static_cast<int>(r.output_height), QImage::Format_RGBA8888);
     if (sampled.isNull())

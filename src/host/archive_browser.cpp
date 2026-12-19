@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLibrary>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QStorageInfo>
 #include <QUrl>
@@ -559,13 +560,18 @@ void ArchiveBrowser::read(const QString &member, bool fromPreview) {
   size_ = size;
   modified_ = modified;
   qint64 budget = cacheBudget;
+  QString cachedKey;
   for (auto it = cache_.cbegin(); it != cache_.cend(); ++it) {
     if (it->archive == path_ && it->member == member && it->size == size &&
         it->modified == modified) {
-      emit ready(it.key());
-      return;
+      cachedKey = it.key();
+      break;
     }
     budget -= it->extracted;
+  }
+  if (!cachedKey.isEmpty()) {
+    emit ready(cachedKey);
+    return;
   }
   stop_ = std::stop_source{};
   const auto revision = ++revision_;
@@ -592,9 +598,15 @@ void ArchiveBrowser::read(const QString &member, bool fromPreview) {
         updateRows();
         listed_ = true;
       }
+      QPointer<ArchiveBrowser> self(this);
       emit changed();
-      if (fromPreview && !error_.isEmpty())
+      if (!self || revision != revision_)
+        return;
+      if (fromPreview && !error_.isEmpty()) {
         emit showContents();
+        if (!self || revision != revision_)
+          return;
+      }
       if (!member.isEmpty() && error_.isEmpty()) {
         const auto physical = result.directory->filePath(member);
         cache_.insert(physical, {path, member, size, modified, result.bytes,

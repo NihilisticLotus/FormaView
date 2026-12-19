@@ -24,7 +24,7 @@ async def main():
             initialized = await session.initialize()
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert len(names) == 27 and {'set_export_job_paused', 'discover_export_sources', 'plan_image_conversion', 'plan_image_batch', 'plan_image_variants', 'plan_image_channels', 'plan_image_subresources', 'plan_animation_frames', 'plan_gif_frames', 'plan_fbx_export', 'plan_fbx_batch', 'plan_fbx_clips', 'plan_abc_samples'} <= names, names
+            assert len(names) == 28 and {'read_texture_region', 'set_export_job_paused', 'discover_export_sources', 'plan_image_conversion', 'plan_image_batch', 'plan_image_variants', 'plan_image_channels', 'plan_image_subresources', 'plan_animation_frames', 'plan_gif_frames', 'plan_fbx_export', 'plan_fbx_batch', 'plan_fbx_clips', 'plan_abc_samples'} <= names, names
 
             async def call(name, arguments):
                 result = await session.call_tool(name, arguments)
@@ -44,6 +44,9 @@ async def main():
             assert old['state'] == 'succeeded'
             image = await call('inspect_image', {'path': args.source})
             assert [c['name'] for c in image['selected_channels']] == ['R', 'G', 'B', 'A']
+            region = await call('read_texture_region', dict(path=args.source, x=0, y=0, width=3, height=3))
+            assert [c['raw']['mean'] for c in region['channels']] == [0, 255, 255, 255]
+            assert all(c['raw']['finite_count'] == 9 for c in region['channels'])
             planned = await call('create_image_plan', {'items': [{'input': args.source, 'output': args.output, 'conflict': 'skip',
                 'options': {'target': 'png', 'channels': [{'source': c, 'destination': c} for c in 'RGBA'],
                             'source_alpha': 'straight', 'alpha_channel': 'A'}}]})

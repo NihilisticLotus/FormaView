@@ -1,4 +1,5 @@
 #include "formaview/skeletal.hpp"
+#include "formaview/image_path.hpp"
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -466,7 +467,7 @@ ActorAsset read_actor(std::span<const std::byte> bytes, const ReadOptions &optio
 }
 ActorAsset read_actor(const std::filesystem::path &path, const ReadOptions &options) {
     check_stop(options.stop);
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(imaging::nativeImagePath(path), std::ios::binary | std::ios::ate);
     if (!file)
         throw Failure(ErrorCode::Io, "Cannot open ActorX input");
     const auto end = file.tellg();

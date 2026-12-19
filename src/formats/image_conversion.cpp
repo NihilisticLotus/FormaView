@@ -29,7 +29,8 @@ std::vector<std::byte> profile(const ImageData &data, std::size_t entry) {
     const auto raw = key.ends_with("base64") ? QByteArray::fromBase64(encoded)
                                              : QByteArray::fromHex(encoded);
     std::vector<std::byte> out(static_cast<std::size_t>(raw.size()));
-    std::memcpy(out.data(), raw.constData(), out.size());
+    if (!out.empty())
+      std::memcpy(out.data(), raw.constData(), out.size());
     return out;
   }
   return {};

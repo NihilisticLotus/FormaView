@@ -33,7 +33,7 @@ async def main():
             init=await session.initialize()
             tools=await session.list_tools()
             names={t.name for t in tools.tools}
-            assert names=={'get_image_capabilities','inspect_image','read_texture_pixel','preflight_image','convert_image','inspect_model'},names
+            assert names=={'get_image_capabilities','inspect_image','read_texture_pixel','read_texture_region','preflight_image','convert_image','inspect_model'},names
             async def call(name,arguments):
                 result=await session.call_tool(name,arguments)
                 assert not result.isError,result
@@ -48,6 +48,21 @@ async def main():
             request={'input':str(source.resolve()),'output':str((outputs/'已转换.tiff').resolve()),'conflict':'skip',
                 'options':{'target':'tiff','channels':[{'source':c,'destination':c} for c in 'RGBA'],
                            'alpha_channel':'A','source_alpha':'straight'}}
+            region_args = dict(path=str(source.resolve()), x=1, y=1, width=3, height=2)
+            region = await call('read_texture_region', region_args)
+            points = [await call('read_texture_pixel', dict(path=str(source.resolve()), x=x, y=y))
+                      for y in (1, 2) for x in (1, 2, 3)]
+            for i, channel in enumerate(region['channels']):
+                for field in ('raw', 'interpreted'):
+                    values = [p['channels'][i][field] for p in points]
+                    stats = channel[field]
+                    assert stats['finite_count'] == 6 and stats['min'] == min(values) and stats['max'] == max(values)
+                    assert abs(stats['mean'] - sum(values) / 6) < 1e-9
+            for changes in (dict(x=4294967295), dict(width=0), dict(height=257), dict(subresource=1)):
+                invalid = await call('read_texture_region', dict(region_args, **changes))
+                assert invalid['error']['code'] == 'invalid_argument'
+            denied = await call('read_texture_region', dict(region_args, path=str(args.fixture.resolve())))
+            assert denied['error']['code'] == 'out_of_scope'
             before=list(outputs.iterdir())
             plan=await call('preflight_image',{'request':request})
             assert 'error' not in plan,plan

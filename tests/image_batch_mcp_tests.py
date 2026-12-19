@@ -109,6 +109,17 @@ async def main():
         return {'plan_id': plan['id'], 'approval_digest': plan['approval_digest'],
                 'idempotency_key': key, 'acknowledge_losses': True}
 
+    def check_output_row(row, detail, index, action):
+        request = detail['request']
+        assert row['index'] == index and row['status'] == detail['status']
+        assert Path(row['input']) == Path(request['input'])
+        assert Path(row['requested_output']) == Path(request['output'])
+        assert row['action'] == action and 'request' not in row and 'preflight' not in row
+        if action is None:
+            assert row['output'] is None
+        else:
+            assert Path(row['output']) == Path(detail['preflight']['output'])
+
     process = await start_service()
     security = win32security.GetFileSecurity(str(journal), win32security.DACL_SECURITY_INFORMATION)
     assert security.GetSecurityDescriptorControl()[0] & win32security.SE_DACL_PROTECTED
@@ -123,10 +134,14 @@ async def main():
                 tools = await session.list_tools()
                 assert {t.name for t in tools.tools} == {'get_image_capabilities', 'inspect_image', 'discover_images', 'get_image_discovery', 'create_image_plan', 'get_image_plan',
                     'submit_image_job', 'get_image_job', 'list_image_jobs', 'cancel_image_work', 'retry_image_plan',
-                    'inspect_model', 'create_model_export_plan', 'read_texture_pixel', 'plan_image_conversion', 'plan_image_batch', 'plan_image_variants', 'plan_image_channels', 'plan_image_subresources', 'plan_animation_frames', 'plan_gif_frames', 'plan_fbx_export', 'plan_fbx_batch', 'plan_fbx_clips', 'plan_abc_samples', 'discover_export_sources', 'set_export_job_paused'}
+                    'inspect_model', 'create_model_export_plan', 'read_texture_pixel', 'read_texture_region', 'plan_image_conversion', 'plan_image_batch', 'plan_image_variants', 'plan_image_channels', 'plan_image_subresources', 'plan_animation_frames', 'plan_gif_frames', 'plan_fbx_export', 'plan_fbx_batch', 'plan_fbx_clips', 'plan_abc_samples', 'discover_export_sources', 'set_export_job_paused'}
                 capabilities = await call(session, 'get_image_capabilities', {})
                 assert capabilities['max_export_plan_items'] == 4096
                 assert len(capabilities['read_formats']) == 11 and len(capabilities['write_targets']) == 9
+                area = await call(session, 'read_texture_region',
+                                  dict(path=str(sources[0].resolve()), x=0, y=0, width=1, height=1))
+                point = await call(session, 'read_texture_pixel', dict(path=str(sources[0].resolve()), x=0, y=0))
+                assert [c['raw']['mean'] for c in area['channels']] == [c['raw'] for c in point['channels']]
                 discovery = await call(session, 'discover_images', {'directory': str(inputs.resolve())})
                 assert discovery['total'] == 3, discovery
                 selected = await call(session, 'get_image_discovery', {'discovery_id': discovery['discovery_id'], 'limit': 1})
@@ -203,7 +218,9 @@ async def main():
                 variant_args = dict(input=str(large), variants=variants, source_alpha='straight')
                 caps = await call(session, 'get_image_capabilities', {'source_extension': '.png'})
                 assert caps['variant_export']['tool'] == 'plan_image_variants'
-                for invalid in ([], [variants[0]] * 2, [dict(output='relative.png')],
+                duplicate = await session.call_tool('plan_image_variants', dict(variant_args, variants=variants + [variants[0]]))
+                assert duplicate.isError and 'Variants 1 and 4' in duplicate.content[0].text and str(targets[0]) in duplicate.content[0].text
+                for invalid in ([], [dict(output='relative.png')],
                                 [dict(variants[0], settings={'webp_lossless': True})]):
                     assert (await session.call_tool('plan_image_variants', dict(variant_args, variants=invalid))).isError
                 created = await call(session, 'plan_image_variants', variant_args)
@@ -298,6 +315,20 @@ for path, fmt, size, mode in zip(sys.argv[1:], ('PNG','WEBP','JPEG'), (1024,256,
                 paged_gif = inputs / 'paged.gif'
                 paged_gif.write_bytes(raw[:-1] + raw[last_control:-1] * 100 + raw[-1:])
                 await export_entries(paged_gif, 'png', [103], match={'part_name': 'frame.103'})
+                hdr_probe = inputs / 'region-statistics.exr'
+                subprocess.run([str(args.decoder_python), '-c',
+                    "import OpenEXR, numpy as np, sys; "
+                    "pixels=np.array([[99,-2,4],[99,np.nan,np.inf],[99,-np.inf,10]],dtype=np.float32); "
+                    "OpenEXR.File({}, {'Y':pixels}).write(sys.argv[1])", str(hdr_probe)], check=True)
+                rect = dict(path=str(hdr_probe.resolve()), x=1, y=0, width=2, height=3)
+                stats = (await call(session, 'read_texture_region', rect))['channels'][0]
+                for field in ('raw', 'interpreted'):
+                    assert stats[field] == dict(min=-2, max=10, mean=4, finite_count=3, nan_count=1,
+                                                positive_infinity_count=1, negative_infinity_count=1), stats
+                missing = await call(session, 'read_texture_region', dict(rect, y=1, height=1))
+                assert missing['channels'][0]['raw'] == dict(min=None, max=None, mean=None, finite_count=0,
+                                                             nan_count=1, positive_infinity_count=1,
+                                                             negative_infinity_count=0), missing
                 if args.professional_fixtures:
                     for name in ('subresources-0.dds', 'subresources-1.dds', 'multipart.exr'):
                         shutil.copyfile(args.professional_fixtures / name, inputs / name)
@@ -577,11 +608,26 @@ for y in range(out.height):
                 batch_args = dict(inputs=[str(sources[0]), str(inputs / 'converted.jpeg')],
                                   output_directory=str(outputs), output_extension='.TIF',
                                   settings=dict(tiff_compression='lzw'))
-                for invalid_inputs in ([], [str(sources[0])] * 4097, [str(sources[0]), str(nested / sources[0].name)]):
+                for invalid_inputs in ([], [str(sources[0])] * 4097):
                     rejected = await session.call_tool('plan_image_batch', dict(batch_args, inputs=invalid_inputs))
                     assert rejected.isError, rejected
                 same_name = nested / sources[0].name
                 shutil.copyfile(large, same_name)
+                duplicate = await session.call_tool('plan_image_batch',
+                    dict(batch_args, inputs=[str(sources[0]), str(sources[1]), str(same_name)]))
+                assert duplicate.isError
+                reason = duplicate.content[0].text
+                assert all(part in reason for part in (str(outputs / (sources[0].stem + '.tif')),
+                           f'item 1 ({sources[0]})', f'item 3 ({same_name})')), reason
+                # Explicit plans use native duplicate validation, including collisions across child batches.
+                for size in (2, 65):
+                    explicit = [item(sources[0], f'duplicate-{i}.tif') for i in range(size)]
+                    explicit[-1] = item(same_name, 'duplicate-0.tif', 'overwrite')
+                    failure = await call(session, 'create_image_plan', dict(items=explicit))
+                    assert failure['error']['code'] == 'conflict' and 'plan_id' not in failure, failure
+                    reason = failure['error']['message']
+                    assert all(part in reason for part in (explicit[0]['output'], f'item 1 ({sources[0]})',
+                               f'item {size} ({same_name})')), reason
                 renamed_dir = outputs / 'renamed-images'
                 renamed_dir.mkdir()
                 renamed = await call(session, 'plan_image_batch', dict(batch_args, conflict='rename',
@@ -603,8 +649,12 @@ for y in range(out.height):
                                 '{unknown}.{ext}', 'unmatched}.{ext}', 'CON.{ext}'):
                     invalid = await call(session, 'plan_image_batch', dict(named_args, name_template=pattern))
                     assert invalid['error']['code'] == 'invalid_argument' and 'plan_id' not in invalid, invalid
-                assert (await session.call_tool('plan_image_batch', dict(named_args, name_template='same.{ext}',
-                                                                        conflict='overwrite'))).isError
+                duplicate = await session.call_tool('plan_image_batch', dict(named_args, name_template='same.{ext}',
+                                                                              conflict='overwrite'))
+                assert duplicate.isError
+                reason = duplicate.content[0].text
+                assert all(part in reason for part in (str(renamed_dir / 'same.tif'),
+                           f'item 1 ({literal})', f'item 2 ({literal})')), reason
                 named = await call(session, 'plan_image_batch', dict(named_args, name_template='{index}-{name}.{ext}'))
                 ready = await terminal(session, 'plan', named['plan_id'])
                 expected = [renamed_dir / f'{n}-镜头{{index}}.tif' for n in (1, 2)]
@@ -627,6 +677,19 @@ for y in range(out.height):
                 review_names = await call(session, 'get_image_plan', dict(plan_id=ready['id'], summary_only=True))
                 changed = [i for i, row in enumerate(ready['items']) if names[i] != Path(row['request']['output'])]
                 assert review_names['planned_outputs']['rename'] == {'count': len(changed), 'first_index': changed[0]}
+                path_args = dict(plan_id=ready['id'], outputs_only=True)
+                boundary = await call(session, 'get_image_plan', dict(path_args, offset=63, limit=2))
+                assert boundary['plan_total'] == boundary['total'] == 65 and boundary['next_offset'] is None
+                for idx, row in zip((63, 64), boundary['items'], strict=True):
+                    check_output_row(row, ready['items'][idx], idx, 'rename' if idx in changed else 'create')
+                rename_args = dict(path_args, output_action='rename')
+                start = await call(session, 'get_image_plan', dict(rename_args, limit=1))
+                assert start['plan_total'] == 65 and start['total'] == len(changed) and start['next_offset'] == 1
+                end = await call(session, 'get_image_plan', dict(rename_args, offset=start['next_offset']))
+                assert end['next_offset'] is None and end['total'] == len(changed)
+                for idx, row in zip(changed, start['items'] + end['items'], strict=True):
+                    check_output_row(row, ready['items'][idx], idx, 'rename')
+                assert not list(group_dir.iterdir())
                 assert (await call(session, 'submit_image_job', submission(ready, 'rename-same-stem')))['error']['code'] == 'conflict'
                 assert (await call(session, 'submit_image_job', submission(ready, key)))['error']['code'] == 'conflict'
                 queued = await call(session, 'submit_image_job', submission(ready, 'cross-child-rename'))
@@ -645,6 +708,8 @@ for y in range(out.height):
                 blocked_review = await call(session, 'get_image_plan', dict(plan_id=check['id'], summary_only=True))
                 assert 'approval_digest' not in blocked_review and blocked_review['item_counts']['failed'] > 0
                 assert blocked_review['errors_by_code'][check['items'][0]['error']['code']]['first_index'] == 0
+                blocked_paths = await call(session, 'get_image_plan', dict(plan_id=check['id'], outputs_only=True, limit=1))
+                check_output_row(blocked_paths['items'][0], check['items'][0], 0, None)
                 assert 'error' in await call(session, 'submit_image_job', dict(plan_id=blocked['plan_id'],
                                       approval_digest='bogus', idempotency_key='blocked-group', acknowledge_losses=True))
                 assert alias.read_bytes() == args.fixture.read_bytes() and not list(outputs.glob('blocked-*.tif'))
@@ -659,6 +724,19 @@ for y in range(out.height):
                 assert overview['approval_digest'] == simple['approval_digest'] and overview['items_with_losses'] == 0
                 assert overview['planned_outputs'] == {k: {'count': 1, 'first_index': n}
                                                        for n, k in enumerate(('create', 'skip', 'overwrite'))}
+                path_args = dict(plan_id=simple['id'], outputs_only=True)
+                ordinary_paths = await call(session, 'get_image_plan', path_args)
+                assert ordinary_paths['total'] == ordinary_paths['plan_total'] == 3
+                assert ordinary_paths['next_offset'] is None and len(ordinary_paths['items']) == 3
+                for idx, action in enumerate(('create', 'skip', 'overwrite')):
+                    row = ordinary_paths['items'][idx]
+                    check_output_row(row, simple['items'][idx], idx, action)
+                    filtered = await call(session, 'get_image_plan', dict(path_args, output_action=action))
+                    assert filtered['total'] == 1 and filtered['plan_total'] == 3 and filtered['items'] == [row]
+                empty = await call(session, 'get_image_plan', dict(path_args, output_action='rename'))
+                assert empty['plan_total'] == 3 and empty['total'] == 0 and empty['items'] == [] and empty['next_offset'] is None
+                for invalid in (dict(path_args, summary_only=True), dict(plan_id=simple['id'], output_action='create')):
+                    assert (await session.call_tool('get_image_plan', invalid)).isError
                 assert not Path(choices[0]['output']).exists() and all(Path(row['output']).read_bytes() == b'old' for row in choices[1:])
                 outside = str(args.output / 'outside.png')
                 rejected = await call(session, 'plan_image_batch', dict(batch_args, inputs=[str(sources[0]), outside]))

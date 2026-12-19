@@ -148,6 +148,35 @@ QJsonObject failed_item(const QJsonObject &request, qsizetype index,
 }
 } // namespace
 
+QString export_destination_conflict(const QJsonArray &requests, qsizetype index,
+                                    std::map<QString, qsizetype> &first_by_output) {
+  const auto item = requests.at(index).toObject();
+  if (item["conflict"] == "rename") return {};
+  const auto output = item["output"].toString();
+  auto key = output;
+  key.replace('\\', '/');
+  if (key.startsWith(QStringLiteral("//?/UNC/"), Qt::CaseInsensitive))
+    key = QStringLiteral("//") + key.sliced(8);
+  else if (key.startsWith(QStringLiteral("//?/")))
+    key = key.sliced(4);
+  key = QDir::cleanPath(key).toCaseFolded();
+  const auto [first, inserted] = first_by_output.emplace(key, index);
+  if (inserted) return {};
+  const auto path_label = [](const QString &path) {
+    if (path.size() <= 512) return path;
+    qsizetype leftEnd = 255;
+    if (leftEnd > 0 && path.at(leftEnd - 1).isHighSurrogate()) --leftEnd;
+    qsizetype rightStart = path.size() - 256;
+    if (rightStart < path.size() && path.at(rightStart).isLowSurrogate()) ++rightStart;
+    return path.left(leftEnd) + QStringLiteral("…") + path.mid(rightStart);
+  };
+  return QStringLiteral("Duplicate output ") + path_label(output)
+      + " for item " + QString::number(first->second + 1) + " (" +
+      path_label(requests.at(first->second).toObject()["input"].toString()) + ") and item "
+      + QString::number(index + 1) + " (" + path_label(item["input"].toString()) +
+      "). Choose distinct destinations or use conflict='rename'.";
+}
+
 void validate_export_item(const QJsonObject &request) {
   fields(request, {"input", "output", "options", "conflict", "output_tree_root"});
   if (request.contains("output_tree_root"))
@@ -221,6 +250,53 @@ QJsonObject export_job_progress(const QJsonObject &job) {
   return result;
 }
 
+namespace {
+QString planned_output_action(const QJsonObject &request, const QJsonObject &preflight) {
+  if (preflight.isEmpty()) return {};
+  const auto conflict = request.value("conflict").toString("skip");
+  if (preflight.value("output_exists").toBool())
+    return conflict == "overwrite" ? "overwrite" : "skip";
+  if (conflict == "rename" &&
+      QFileInfo(request.value("output").toString()).fileName() !=
+      QFileInfo(preflight.value("output").toString()).fileName())
+    return "rename";
+  return "create";
+}
+} // namespace
+
+QJsonObject export_plan_outputs(QJsonObject plan, const QJsonObject &query) {
+  fields(query, {"version", "operation", "id", "offset", "limit", "output_action"});
+  const auto filter = query.value("output_action").toString();
+  if (query.contains("output_action") && !QStringList{"create", "skip", "overwrite", "rename"}.contains(filter))
+    fail(ErrorCode::InvalidArgument, "Unknown planned output action");
+
+  const auto entries = plan.take("items").toArray();
+  QJsonArray matches;
+  for (qsizetype i = 0; i < entries.size(); ++i) {
+    if (!filter.isEmpty()) {
+      const auto item = entries[i].toObject();
+      if (planned_output_action(item.value("request").toObject(), item.value("preflight").toObject()) != filter) continue;
+    }
+    matches.append(i);
+  }
+  plan["items"] = matches;
+  plan["plan_total"] = entries.size();
+  auto result = page(plan, query);
+  QJsonArray outputs;
+  for (const auto index : result.value("items").toArray()) {
+    const auto item = entries[index.toInteger()].toObject();
+    const auto request = item.value("request").toObject();
+    const auto preflight = item.value("preflight").toObject();
+    const auto action = planned_output_action(request, preflight);
+    outputs.append(QJsonObject{{"index", index}, {"status", item.value("status")},
+                               {"input", request.value("input")}, {"requested_output", request.value("output")},
+                               {"output", preflight.contains("output") ? preflight.value("output") : QJsonValue::Null},
+                               {"action", action.isEmpty() ? QJsonValue::Null : QJsonValue(action)}});
+  }
+  result["items"] = outputs;
+  return result;
+}
+
 QJsonObject export_plan_summary(const QJsonObject &plan) {
   auto result = export_job_progress(plan);
   if (plan.contains("approval_digest")) result["approval_digest"] = plan["approval_digest"];
@@ -248,15 +324,7 @@ QJsonObject export_plan_summary(const QJsonObject &plan) {
     for (const auto &code : codes) tally(losses, code, i);
 
     const auto request = item.value("request").toObject();
-    const auto conflict = request.value("conflict").toString("skip");
-    QString action = "create";
-    if (preflight.value("output_exists").toBool())
-      action = conflict == "overwrite" ? "overwrite" : "skip";
-    else if (conflict == "rename" &&
-             QFileInfo(request.value("output").toString()).fileName() !=
-             QFileInfo(preflight.value("output").toString()).fileName())
-      action = "rename";
-    tally(outputs, action, i);
+    tally(outputs, planned_output_action(request, preflight), i);
   }
   result["items_with_losses"] = withLoss;
   result["losses_by_code"] = losses;
@@ -409,12 +477,18 @@ struct ImageBatchService::Impl {
     }
   }
   ~Impl() {
+    std::vector<std::stop_source> stops;
     {
       const std::lock_guard lock(state);
       closing = true;
-      for (const auto &[key, record] : records)
-        record->stop.request_stop();
+      stops.reserve(records.size());
+      for (const auto &[key, record] : records) {
+        (void)key;
+        stops.push_back(record->stop);
+      }
     }
+    for (auto &stop : stops)
+      stop.request_stop();
     scheduler.shutdown();
     // Queued callbacks may not run during scheduler shutdown. Persist them as
     // interrupted, never as successful or implicitly resubmitted.
@@ -565,7 +639,6 @@ struct ImageBatchService::Impl {
         fallback.resolved_path =
             std::filesystem::path(text(request, "input").toStdWString());
         try {
-          const auto allocation = ImageAdmission(false, stop);
           leases.push_back(InputLease::open(scope, fallback.resolved_path,
                                             limits.image.input_bytes, stop));
           entry_snapshots.emplace_back(leases.back().snapshot());
@@ -816,18 +889,14 @@ struct ImageBatchService::Impl {
         requests.size() > static_cast<qsizetype>(limits.items))
       fail(ErrorCode::InvalidArgument, "Batch needs one to 64 items");
     QJsonArray items;
-    std::set<QString> outputs;
+    std::map<QString, qsizetype> first_by_output;
     for (qsizetype i = 0; i < requests.size(); ++i) {
       if (!requests[i].isObject())
         fail(ErrorCode::InvalidArgument, "Expected image request object");
       const auto request = requests[i].toObject();
       validate_export_item(request);
-      auto output_key = text(request, "output");
-      output_key.replace('\\', '/');
-      if (request["conflict"] != "rename" &&
-          !outputs.insert(output_key.toCaseFolded()).second)
-        fail(ErrorCode::Conflict,
-             "Non-renaming batch destinations must be distinct");
+      const auto collision = export_destination_conflict(requests, i, first_by_output);
+      if (!collision.isEmpty()) throw skeletal::Failure(ErrorCode::Conflict, collision.toStdString());
       items.append(QJsonObject{{"index", static_cast<qint64>(i)},
                                {"request", request},
                                {"status", "pending"}});
@@ -874,7 +943,7 @@ struct ImageBatchService::Impl {
       }
       return QJsonObject{{"names", names}};
     }
-    if (operation == "inspect" || operation == "pixel") {
+    if (operation == "inspect" || operation == "pixel" || operation == "region") {
       const auto allocation = ImageAdmission(true, stop);
       return execute_image_request(request, scope, limits.image, stop);
     }
@@ -956,12 +1025,13 @@ struct ImageBatchService::Impl {
         fail(ErrorCode::InvalidArgument, "Items array required");
       return plan(request["items"].toArray(), stop);
     }
-    if (operation == "get_plan" || operation == "get_plan_summary" || operation == "get_job" ||
+    if (operation == "get_plan" || operation == "get_plan_outputs" || operation == "get_plan_summary" || operation == "get_job" ||
         operation == "get_job_progress" || operation == "get_discovery") {
-      const bool plan = operation == "get_plan" || operation == "get_plan_summary";
+      const bool outputs = operation == "get_plan_outputs";
+      const bool plan = operation == "get_plan" || operation == "get_plan_summary" || outputs;
       const bool summary = operation == "get_job_progress" || operation == "get_plan_summary";
       if (summary) fields(request, {"version", "operation", "id"});
-      else fields(request, {"version", "operation", "id", "offset", "limit"});
+      else if (!outputs) fields(request, {"version", "operation", "id", "offset", "limit"});
       const auto record =
           find(text(request, "id"), plan ? "plan"
                                     : operation == "get_job" || summary ? "job"
@@ -971,6 +1041,7 @@ struct ImageBatchService::Impl {
       data.remove("submission_digest");
       data["cancellation_requested"] = record->stop.stop_requested();
       if (summary) return plan ? export_plan_summary(data) : export_job_progress(data);
+      if (outputs) return export_plan_outputs(data, request);
       return page(data, request);
     }
     if (operation == "list_jobs") {

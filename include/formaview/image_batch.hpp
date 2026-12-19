@@ -1,17 +1,21 @@
 #pragma once
 #include "formaview/image_requests.hpp"
 #include <QJsonArray>
+#include <map>
 #include <memory>
 
 namespace formaview::imaging {
 inline constexpr qsizetype max_endpoint_plan_items = 4096;
 void validate_export_item(const QJsonObject &item);
+QString export_destination_conflict(const QJsonArray &requests, qsizetype index,
+                                    std::map<QString, qsizetype> &first_by_output);
 // Expand one filename in output order. Clip and channel labels are asset metadata.
 QString export_filename(const QString &input, qsizetype index, const QString &extension,
                         const QString &pattern, const QString &clip = {}, const QString &channel = {});
 // Summarize one complete in-memory job snapshot, before item pagination.
 QJsonObject export_job_progress(const QJsonObject &job);
 QJsonObject export_plan_summary(const QJsonObject &plan);
+QJsonObject export_plan_outputs(QJsonObject plan, const QJsonObject &query);
 // Process-wide admission for allocating image work. Cached GUI publication and
 // lightweight job queries do not acquire it. Never acquire it on the GUI thread
 // or recursively around ImageBatchService::request().

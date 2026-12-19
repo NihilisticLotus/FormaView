@@ -9,6 +9,9 @@ extern "C" {
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <limits>
 #include <windows.h>
 namespace {
 struct ThumbnailBudget {
@@ -23,33 +26,59 @@ struct ThumbnailBudget {
     return static_cast<const ThumbnailBudget *>(opaque)->expired();
   }
 };
+struct FrameInterrupt {
+  std::mutex *mutex = nullptr;
+  const bool *stop = nullptr;
+  const quint64 *generation = nullptr;
+  quint64 processed = 0;
+
+  static int interrupt(void *opaque) {
+    const auto *ctx = static_cast<const FrameInterrupt *>(opaque);
+    if (!ctx->mutex->try_lock())
+      return 0;
+    const bool abort = *ctx->stop || (ctx->generation && *ctx->generation != ctx->processed);
+    ctx->mutex->unlock();
+    return abort ? 1 : 0;
+  }
+};
 struct Decoder {
   AVFormatContext *media = nullptr;
   AVCodecContext *codec = nullptr;
   AVPacket *pkt = av_packet_alloc();
   AVFrame *raw = av_frame_alloc();
   SwsContext *convert = nullptr;
-  ~Decoder() {
+  void close() {
     sws_freeContext(convert);
-    av_frame_free(&raw);
-    av_packet_free(&pkt);
+    convert = nullptr;
     avcodec_free_context(&codec);
     avformat_close_input(&media);
   }
-  int open(const QString &file, ThumbnailBudget *budget = nullptr) {
+  ~Decoder() {
+    close();
+    av_frame_free(&raw);
+    av_packet_free(&pkt);
+  }
+  int open(const QString &file, ThumbnailBudget *budget = nullptr,
+           FrameInterrupt *interrupt = nullptr) {
     if (!pkt || !raw)
       return -1;
     AVDictionary *options = nullptr;
-    if (budget) {
+    av_dict_set(&options, "protocol_whitelist", "fd", 0);
+    av_dict_set(&options, "format_whitelist",
+                "mov,matroska,avi,mpegts,mpeg,mpegvideo,flv", 0);
+    if (budget || interrupt) {
       media = avformat_alloc_context();
-      if (!media)
+      if (!media) {
+        av_dict_free(&options);
         return -1;
-      media->interrupt_callback = {ThumbnailBudget::interrupt, budget};
-      media->probesize = 512 * 1024;
-      media->max_analyze_duration = AV_TIME_BASE / 2;
-      av_dict_set(&options, "protocol_whitelist", "fd", 0);
-      av_dict_set(&options, "format_whitelist",
-                  "mov,matroska,avi,mpegts,mpeg,mpegvideo,flv", 0);
+      }
+      if (budget) {
+        media->interrupt_callback = {ThumbnailBudget::interrupt, budget};
+        media->probesize = 512 * 1024;
+        media->max_analyze_duration = AV_TIME_BASE / 2;
+      } else {
+        media->interrupt_callback = {FrameInterrupt::interrupt, interrupt};
+      }
     }
     const int opened = openVideoDemuxer(&media, file, &options);
     av_dict_free(&options);
@@ -70,8 +99,7 @@ struct Decoder {
     if (!codec || avcodec_parameters_to_context(codec, par) < 0)
       return -1;
     codec->thread_count = budget ? 1 : 10;
-    if (budget)
-      codec->max_pixels = 8192LL * 4320;
+    codec->max_pixels = 8192LL * 4320;
     return avcodec_open2(codec, impl, nullptr) < 0 ? -1 : i;
   }
   QImage image(QSize bounds, QImage::Format format = QImage::Format_RGBA8888) {
@@ -144,18 +172,33 @@ struct VideoReviewFrame {
   static std::shared_ptr<VideoReviewFrame> from(Decoder &d,QSize size) {
     auto out=std::make_shared<VideoReviewFrame>();const AVFrame *f=d.raw;
     // Other transfer curves, primaries and ranges stay on the native renderer.
-    if (f->colorspace != AVCOL_SPC_BT709 || f->color_primaries != AVCOL_PRI_BT709 ||
+    if (f->width <= 0 || f->height <= 0 || !f->data[0] || f->linesize[0] <= 0 ||
+        f->colorspace != AVCOL_SPC_BT709 || f->color_primaries != AVCOL_PRI_BT709 ||
         f->color_trc != AVCOL_TRC_BT709 || f->color_range != AVCOL_RANGE_MPEG)
       return out;
+    const bool tenBit = f->format == AV_PIX_FMT_YUV420P10LE;
+    const bool eightBit = f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_NV12;
+    if (!tenBit && !eightBit)
+      return out;
+    if (f->linesize[0] < f->width * (tenBit ? 2 : 1))
+      return out;
     for(int y=0;y<8;++y){
-      int row=(y+2)*f->height/12;auto *src=f->data[0]+row*f->linesize[0];
+      const int row=static_cast<int>(qint64(y+2)*f->height/12);
+      const auto *src=f->data[0]+std::ptrdiff_t(row)*f->linesize[0];
       for(int x=0;x<24;++x){
-        int col=(x+1)*f->width/26;
-        out->signature[24*y+x]=f->format==AV_PIX_FMT_YUV420P10LE?reinterpret_cast<const quint16*>(src)[col]/4.f:src[col];
+        const int col=static_cast<int>(qint64(x+1)*f->width/26);
+        if(tenBit){
+          quint16 sample{};
+          std::memcpy(&sample,src+std::ptrdiff_t(col)*2,sizeof(sample));
+          out->signature[24*y+x]=sample/4.f;
+        }else{
+          out->signature[24*y+x]=src[col];
+        }
       }
     }
     out->display=size;out->original=QSize(f->width,f->height);
-    if(qint64(size.width())*size.height()<3000000 || f->format!=AV_PIX_FMT_YUV420P10LE || (f->width%8) || (f->height%2)){
+    if(qint64(size.width())*size.height()<3000000 || !tenBit || (f->width%8) || (f->height%2) ||
+       !f->data[1] || !f->data[2] || f->linesize[1] < f->width || f->linesize[2] < f->width){
       out->rgb=d.reviewImage(size);return out;
     }
     // Four ten-bit samples occupy five bytes. Preserve all source bits and omit
@@ -165,10 +208,12 @@ struct VideoReviewFrame {
     for(int plane=0;plane<3;++plane){
       const int w=f->width>>(plane ? 1 : 0),h=f->height>>(plane ? 1 : 0);
       for(int y=0;y<h;++y){
-        auto *row=reinterpret_cast<const quint16*>(f->data[plane]+y*f->linesize[plane]);
+        const auto *src=f->data[plane]+std::ptrdiff_t(y)*f->linesize[plane];
         for(int x=0;x<w;x+=4){
-          dst[0]=quint8(row[x]);dst[1]=quint8(row[x+1]);dst[2]=quint8(row[x+2]);dst[3]=quint8(row[x+3]);
-          dst[4]=quint8((row[x]>>8)|((row[x+1]>>8)<<2)|((row[x+2]>>8)<<4)|((row[x+3]>>8)<<6));dst+=5;
+          quint16 s[4]{};
+          std::memcpy(s,src+std::ptrdiff_t(x)*2,sizeof(s));
+          dst[0]=quint8(s[0]);dst[1]=quint8(s[1]);dst[2]=quint8(s[2]);dst[3]=quint8(s[3]);
+          dst[4]=quint8((s[0]>>8)|((s[1]>>8)<<2)|((s[2]>>8)<<4)|((s[3]>>8)<<6));dst+=5;
         }
       }
     }
@@ -194,6 +239,7 @@ struct VideoReviewFrame {
   }
 };
 void VideoFrames::track(double seconds){
+  if(!std::isfinite(seconds))return;
   {std::lock_guard guard(mutex_);clock_=seconds;}
   wake_.notify_one();
 }
@@ -213,7 +259,7 @@ void VideoFrames::cancel() {
 void VideoFrames::prepare(double t, QSize size, const VideoSeekPlan &plan) {
   std::lock_guard guard(mutex_);
   ++generation_;
-  time_ = clock_ = t;
+  time_ = clock_ = std::isfinite(t) ? t : 0.0;
   size_ = size;
   plan_ = plan;
   wake_.notify_one();
@@ -246,8 +292,9 @@ qint64 VideoFrames::identify(const VideoSignature &input){
 }
 void VideoFrames::run() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+  FrameInterrupt interruptCtx{&mutex_, &stop_, nullptr, 0};
   Decoder decoder;
-  int stream = decoder.open(index_->file);
+  int stream = decoder.open(index_->file, nullptr, &interruptCtx);
   if (stream < 0)
     return;
   quint64 processed = 0;
@@ -257,6 +304,8 @@ void VideoFrames::run() {
     if (stop_)
       return;
     processed = generation_;
+    interruptCtx.processed = processed;
+    interruptCtx.generation = &generation_;
     // Invalidate on the caller's thread, release the old UHD pictures here.
     decltype(frames_) retired;
     frames_.swap(retired);
@@ -267,16 +316,23 @@ void VideoFrames::run() {
     double seconds = time_;
     guard.unlock();
     retired.clear();
-    if (!plan.valid() || size.isEmpty())
+    if (!plan.valid() || plan.scale <= 0 || size.isEmpty() ||
+        !std::isfinite(seconds) || seconds < 0.0 || seconds > 1e9)
+      continue;
+    const double scaled = seconds * double(plan.scale);
+    if (!std::isfinite(scaled) || scaled < 0.0 ||
+        scaled > double((std::numeric_limits<qint64>::max)() / 2))
       continue;
     QSet<qint64> omit(plan.omittedPts.cbegin(), plan.omittedPts.cend());
-    const auto anchor = qRound64(seconds * plan.scale);
-    const auto start = qMax(plan.firstSafe, anchor - plan.scale / 2);
-    const auto end = anchor + plan.scale * 2 / 3;
+    const auto anchor = qRound64(scaled);
+    const auto half = qint64(plan.scale) / 2;
+    const auto start = qMax(plan.firstSafe, anchor > half ? anchor - half : 0);
+    const auto end = anchor + qint64(plan.scale) * 2 / 3;
     if (av_seek_frame(decoder.media, stream, start, AVSEEK_FLAG_BACKWARD) < 0)
       continue;
     avcodec_flush_buffers(decoder.codec);
     bool done = false;
+    bool interrupted = false;
     while (!done) {
       {
         std::lock_guard check(mutex_);
@@ -284,45 +340,80 @@ void VideoFrames::run() {
           break;
       }
       av_packet_unref(decoder.pkt);
-      const bool eof = av_read_frame(decoder.media, decoder.pkt) < 0;
+      const int readRc = av_read_frame(decoder.media, decoder.pkt);
+      if (readRc == AVERROR_EXIT) {
+        interrupted = true;
+        break;
+      }
+      const bool eof = readRc < 0;
       if (!eof && (decoder.pkt->stream_index != stream ||
                    omit.contains(decoder.pkt->pts)))
         continue;
-      if (avcodec_send_packet(decoder.codec, eof ? nullptr : decoder.pkt) < 0)
-        break;
-      while (avcodec_receive_frame(decoder.codec, decoder.raw) >= 0) {
-        auto tick = decoder.raw->best_effort_timestamp;
-        if (tick > end) {
-          done = true;
+      bool skipPacket = false;
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        const int sendRc = avcodec_send_packet(decoder.codec, eof ? nullptr : decoder.pkt);
+        const bool needDrain = sendRc == AVERROR(EAGAIN);
+        if (sendRc < 0 && !needDrain && sendRc != AVERROR_EOF) {
+          if (eof) done = true;
+          else skipPacket = true;
           break;
         }
-        if (tick < start)
-          continue;
-        {
-          std::unique_lock lock(mutex_);
-          wake_.wait(lock,[&]{return stop_||generation_!=processed||tick<=qRound64((clock_+.08)*plan.scale);});
-          if(stop_||generation_!=processed){done=true;break;}
+        while (avcodec_receive_frame(decoder.codec, decoder.raw) >= 0) {
+          auto tick = decoder.raw->best_effort_timestamp;
+          if (tick > end) {
+            done = true;
+            break;
+          }
+          if (tick < start)
+            continue;
+          {
+            std::unique_lock lock(mutex_);
+            wake_.wait(lock,[&]{
+              if(stop_||generation_!=processed||!std::isfinite(clock_))return true;
+              const double limit=(clock_+.08)*double(plan.scale);
+              if(!std::isfinite(limit)||limit>double((std::numeric_limits<qint64>::max)() / 2))return true;
+              if(limit<double((std::numeric_limits<qint64>::min)() / 2))return false;
+              return tick<=qRound64(limit);
+            });
+            if(stop_||generation_!=processed){done=true;break;}
+          }
+          auto image = VideoReviewFrame::from(decoder,size);
+          std::lock_guard check(mutex_);
+          if (stop_ || generation_ != processed) {
+            done = true;
+            break;
+          }
+          if (!image->bytes())
+            continue;
+          const auto cost = image->bytes();
+          while (!frames_.empty() && bytes_ + cost > 384LL * 1024 * 1024) {
+            bytes_ -= frames_.begin()->second->bytes();
+            frames_.erase(frames_.begin());
+          }
+          if (!frames_.contains(tick)) {
+            bytes_ += cost;
+            frames_.emplace(tick, std::move(image));
+          }
         }
-        auto image = VideoReviewFrame::from(decoder,size);
-        std::lock_guard check(mutex_);
-        if (stop_ || generation_ != processed) {
-          done = true;
+        if (done || !needDrain)
           break;
-        }
-        if (!image->bytes())
-          continue;
-        const auto cost = image->bytes();
-        while (!frames_.empty() && bytes_ + cost > 384LL * 1024 * 1024) {
-          bytes_ -= frames_.begin()->second->bytes();
-          frames_.erase(frames_.begin());
-        }
-        if (!frames_.contains(tick)) {
-          bytes_ += cost;
-          frames_.emplace(tick, std::move(image));
-        }
       }
+      if (skipPacket)
+        continue;
       if (eof)
         break;
+    }
+    if (interrupted) {
+      {
+        std::lock_guard check(mutex_);
+        if (stop_)
+          return;
+      }
+      decoder.close();
+      interruptCtx.generation = nullptr;
+      stream = decoder.open(index_->file, nullptr, &interruptCtx);
+      if (stream < 0)
+        return;
     }
   }
 }

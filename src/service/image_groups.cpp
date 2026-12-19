@@ -372,7 +372,6 @@ struct ImageTaskGroups::Impl {
         if (!protectedPathsSeen.insert(key).second) continue;
         if (guardedPaths.contains(key)) continue;
         try {
-          const ImageAdmission admission(false, g->stop.get_token());
           // Pin identity without decoding; each child enforces its own format
           // budget. Even an oversized future input must retain hard-link protection.
           leases.push_back(InputIdentityLease::open(scope, p, g->stop.get_token()));
@@ -590,7 +589,7 @@ struct ImageTaskGroups::Impl {
   QJsonObject create(QJsonArray requests, QJsonArray protect = {}, const QJsonObject &metadata = {}, bool direct = false, std::stop_token stop = {}, const PreparationProgress &progress = {}) {
     QElapsedTimer preparation; preparation.start();
     if (requests.isEmpty()) fail(ErrorCode::InvalidArgument, "Conversion group needs at least one input");
-    std::set<QString> outputs;
+    std::map<QString, qsizetype> first_by_output;
     for (qsizetype index = 0; index < requests.size(); ++index) {
       if (progress) progress({{"stage", "validate"}, {"completed", index}, {"total", requests.size()}});
       if (stop.stop_requested()) fail(ErrorCode::Cancelled, "Conversion group preparation cancelled");
@@ -603,10 +602,10 @@ struct ImageTaskGroups::Impl {
       else
 #endif
         (void)parse_image_options(r["options"].toObject());
-      auto key = r["output"].toString(); key.replace('\\', '/');
-      if (r["conflict"] != "rename" && !outputs.insert(key.toCaseFolded()).second) {
-        if (!direct) fail(ErrorCode::Conflict, "Non-renaming group destinations must be distinct");
-        r["preparation_error"] = QJsonObject{{"code", "conflict"}, {"message", "Non-renaming group destinations must be distinct"}};
+      const auto collision = export_destination_conflict(requests, index, first_by_output);
+      if (!collision.isEmpty()) {
+        if (!direct) throw skeletal::Failure(ErrorCode::Conflict, collision.toStdString());
+        r["preparation_error"] = QJsonObject{{"code", "conflict"}, {"message", collision}};
         requests[index] = r;
       }
     }
@@ -790,8 +789,9 @@ struct ImageTaskGroups::Impl {
   }
   QJsonObject dispatch(const QJsonObject &q, std::stop_token stop, const PreparationProgress &progress) {
     const auto op = q["operation"].toString();
-    if (op == "get_plan" || op == "get_plan_summary" || op == "get_job" || op == "get_job_progress") {
-      const bool plan = op == "get_plan" || op == "get_plan_summary";
+    if (op == "get_plan" || op == "get_plan_outputs" || op == "get_plan_summary" || op == "get_job" || op == "get_job_progress") {
+      const bool outputs = op == "get_plan_outputs";
+      const bool plan = op == "get_plan" || op == "get_plan_summary" || outputs;
       const bool summary = op == "get_plan_summary" || op == "get_job_progress";
       if (summary && q.size() != 3)
         fail(ErrorCode::InvalidArgument, "Summary takes only an identifier");
@@ -808,6 +808,7 @@ struct ImageTaskGroups::Impl {
       result.remove("idempotency_key");
       result.remove("submission_digest");
       if (summary) return plan ? export_plan_summary(result) : export_job_progress(result);
+      if (outputs) return export_plan_outputs(result, q);
       return result;
     }
     if (op == "list_jobs") {
@@ -826,11 +827,20 @@ struct ImageTaskGroups::Impl {
       if (kind != "job" && kind != "plan")
         fail(ErrorCode::InvalidArgument, "Invalid cancellation kind");
       auto g = find(q["id"].toString());
-      const std::lock_guard lock(state);
-      const auto view = kind == "job" ? g->job : g->plan;
-      if (view["id"].toString() != q["id"].toString())
-        fail(ErrorCode::InvalidArgument, "Cancellation kind does not match group identifier");
-      const bool accepted = active(view["state"].toString()) && g->stop.request_stop(); wake.notify_all();
+      std::stop_source groupStop;
+      bool shouldCancel = false;
+      {
+        const std::lock_guard lock(state);
+        const auto view = kind == "job" ? g->job : g->plan;
+        if (view["id"].toString() != q["id"].toString())
+          fail(ErrorCode::InvalidArgument, "Cancellation kind does not match group identifier");
+        shouldCancel = active(view["state"].toString());
+        if (shouldCancel)
+          groupStop = g->stop;
+      }
+      const bool accepted = shouldCancel && groupStop.request_stop();
+      if (shouldCancel)
+        wake.notify_all();
       return {{"accepted", accepted}};
     }
     if (op == "pause" || op == "resume") {

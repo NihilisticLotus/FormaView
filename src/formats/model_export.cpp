@@ -1,5 +1,6 @@
 #include "formaview/model_export.hpp"
 #include "formaview/fbx.hpp"
+#include "formaview/image_path.hpp"
 #include "scene_export.hpp"
 #include <QCryptographicHash>
 #include <QFile>
@@ -84,14 +85,17 @@ bool companion_exists(const AccessScope &scope, const std::filesystem::path &can
     if (normalized.compare(qpath(validated_local_path(unavailable)), Qt::CaseInsensitive) == 0)
       return false; // Keep one batch's absent automatic config absent for every clip.
   std::error_code error;
-  const auto status = std::filesystem::symlink_status(candidate, error);
+  const auto status = std::filesystem::symlink_status(
+      imaging::nativeImagePath(candidate), error);
   if (error && error != std::errc::no_such_file_or_directory)
     fail(ErrorCode::Io, "Cannot inspect automatic PSA companion");
   // A reparse point must reach InputLease and be rejected, not appear absent.
   return status.type() != std::filesystem::file_type::not_found;
 }
 std::vector<std::byte> bytes(const QString &p, std::uint64_t limit) {
-  QFile f(p);
+  QFile f(QString::fromStdWString(
+      imaging::nativeImagePath(std::filesystem::path(p.toStdWString()))
+          .wstring()));
   if (!f.open(QIODevice::ReadOnly))
     fail(ErrorCode::Io, "Cannot read model conversion file");
   if (f.size() < 0 || static_cast<std::uint64_t>(f.size()) > limit)
@@ -100,7 +104,8 @@ std::vector<std::byte> bytes(const QString &p, std::uint64_t limit) {
   if (b.size() != f.size())
     fail(ErrorCode::Io, "Incomplete model conversion read");
   std::vector<std::byte> result(static_cast<std::size_t>(b.size()));
-  std::memcpy(result.data(), b.constData(), result.size());
+  if (!result.empty())
+    std::memcpy(result.data(), b.constData(), result.size());
   return result;
 }
 void loss(QJsonArray &out, const char *code, const QString &detail) {

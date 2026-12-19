@@ -352,7 +352,8 @@ std::vector<std::byte> encode_professional(const ImageSubresource &s,
   budget(blob.GetBufferSize() <= limits.input_bytes);
   cancel(stop);
   std::vector<std::byte> out(blob.GetBufferSize());
-  std::memcpy(out.data(), blob.GetBufferPointer(), out.size());
+  if (!out.empty())
+    std::memcpy(out.data(), blob.GetBufferPointer(), out.size());
   return out;
 }
 } // namespace formaview::imaging

@@ -43,7 +43,7 @@ struct ImagePixels {
 
 class ImageSession : public QObject {
   Q_OBJECT
-  QML_ANONYMOUS
+  QML_ELEMENT
   Q_PROPERTY(bool available READ available NOTIFY changed)
   Q_PROPERTY(bool busy READ busy NOTIFY changed)
   Q_PROPERTY(QString error READ error NOTIFY changed)
@@ -56,7 +56,9 @@ class ImageSession : public QObject {
   Q_PROPERTY(QVariantList channels READ channels NOTIFY changed)
   Q_PROPERTY(int selected READ selected NOTIFY changed)
   Q_PROPERTY(QVariantMap pixel READ pixel NOTIFY pixelChanged)
+  Q_PROPERTY(int sampleSize READ sampleSize WRITE setSampleSize NOTIFY sampleSizeChanged)
   Q_PROPERTY(bool samplePinned READ samplePinned NOTIFY pixelChanged)
+  Q_PROPERTY(bool sampleLocked READ sampleLocked NOTIFY pixelChanged)
   Q_PROPERTY(QVariantMap display READ display NOTIFY displayChanged)
   Q_PROPERTY(QVariantMap dimensions READ dimensions NOTIFY changed)
   Q_PROPERTY(bool animated READ animated NOTIFY animationChanged)
@@ -91,7 +93,10 @@ public:
   }
   int selected() const { return selected_; }
   QVariantMap pixel() const { return pixel_; }
-  bool samplePinned() const { return samplePinned_; }
+  int sampleSize() const { return sampleSize_; }
+  void setSampleSize(int size);
+  bool sampleLocked() const { return sampleLocked_; }
+  bool samplePinned() const { return sampleLocked_ && pixel_.value("valid").toBool(); }
   QVariantMap display() const { return display_; }
   QVariantMap dimensions() const;
   bool animated() const { return frameCount_ > 1; }
@@ -123,12 +128,13 @@ public:
   Q_INVOKABLE void setLoop(bool loop);
   Q_INVOKABLE void exportFrames(const QString &directory, const QString &prefix,
                                 const QString &conflict);
-  Q_INVOKABLE void exportCrop(const QString &destination, QRect rectangle);
   Q_INVOKABLE void cancelExport();
+  Q_INVOKABLE void exportCrop(const QString &destination, QRect rectangle);
 signals:
   void changed();
   void displayChanged();
   void pixelChanged();
+  void sampleSizeChanged();
   void animationChanged();
   void exportChanged();
 
@@ -154,7 +160,7 @@ private:
   std::unique_ptr<PendingSample> activeSample_;
   std::unique_ptr<SampleRequest> queuedSample_;
   quint64 sampleSequence_{};
-  bool samplePinRequested_{};
+  int sampleSize_{1};
   std::vector<std::unique_ptr<Pending>> pending_;
   std::optional<formaview::TaskHandle> cleanup_;
   std::shared_ptr<const ImagePixels> pixels_;
@@ -172,7 +178,7 @@ private:
   bool busy_{};
   bool refining_{};
   bool polling_{};
-  bool samplePinned_{};
+  bool sampleLocked_{};
   bool playing_{}, loop_{true}, loopOverride_{}, exporting_{};
   QString exportError_;
   std::optional<formaview::TaskHandle> exportTask_;

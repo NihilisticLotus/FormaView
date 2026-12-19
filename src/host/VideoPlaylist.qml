@@ -15,21 +15,24 @@ Rectangle {
     signal trashRequested(var paths)
     property bool explicitSelection: false
     function actionPaths() {
+        if (!controller || !controller.videos) return []
         return explicitSelection ? controller.videos.visibleSelection() : selectedFilePath ? [selectedFilePath] : []
     }
     function selectRow(row: int, modifiers: int): void {
+        if (!controller || !controller.videos) return
         items.currentIndex = row
         controller.videos.select(row, modifiers)
         explicitSelection = true
         items.forceActiveFocus()
     }
     function removeSelected(): void {
+        if (!controller) return
         for (const path of actionPaths()) controller.removePlaylistVideo(path)
     }
     Connections {
         target: root.controller?.videos ?? null
         function onModelReset() {
-            if (!root.controller.videos.visibleSelection().length) root.explicitSelection = false
+            if (!root.controller?.videos?.visibleSelection().length) root.explicitSelection = false
         }
     }
     signal collapse()
@@ -48,11 +51,11 @@ Rectangle {
         AppMenuItem {
             objectName: "playlistRevealFile"
             text: Theme.t("在文件资源管理器中显示", "Show in File Explorer", "在檔案總管中顯示")
-            onTriggered: root.controller.reveal(contextMenu.targetPath)
+            onTriggered: if (root.controller) root.controller.reveal(contextMenu.targetPath)
         }
         AppMenuItem {
             text: Theme.t("复制文件路径", "Copy file path", "複製檔案路徑")
-            onTriggered: root.controller.copy(contextMenu.targetPath)
+            onTriggered: if (root.controller) root.controller.copy(contextMenu.targetPath)
         }
         MenuSeparator {}
         AppMenuItem {
@@ -63,7 +66,7 @@ Rectangle {
         AppMenuItem {
             objectName: "playlistTrashFile"
             text: Theme.t("移到回收站", "Move to Recycle Bin", "移至資源回收筒") + KeyBindings.hint("trashFile")
-            enabled: contextMenu.visible && root.controller.canManageSourceFile(contextMenu.targetPath)
+            enabled: contextMenu.visible && !!root.controller && root.controller.canManageSourceFile(contextMenu.targetPath)
             onTriggered: root.trashRequested(root.actionPaths())
         }
     }
@@ -125,6 +128,7 @@ Rectangle {
             keyNavigationEnabled: true
             Keys.onPressed: event => {
                 if (event.matches(StandardKey.SelectAll)) {
+                    if (!root.controller?.videos) return
                     root.controller.videos.selectAll()
                     root.explicitSelection = true
                     event.accepted = true

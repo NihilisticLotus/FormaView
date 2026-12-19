@@ -88,7 +88,7 @@ struct ImageEndpoint::Impl {
         return image_error_json(skeletal::Failure(ErrorCode::Conflict, "Idempotency key was used for another plan"));
     }
     if (!groups || (operation != "list_jobs" && !grouped)) return service->request(request, stop);
-    if (grouped && !QStringList{"get_plan", "get_plan_summary", "get_job", "get_job_progress", "list_jobs", "cancel",
+    if (grouped && !QStringList{"get_plan", "get_plan_outputs", "get_plan_summary", "get_job", "get_job_progress", "list_jobs", "cancel",
                                 "submit", "retry_plan", "pause", "resume"}.contains(operation))
       return image_error_json(skeletal::Failure(ErrorCode::InvalidArgument,
                                                 "Operation is not available through the grouped endpoint"));
@@ -103,25 +103,29 @@ struct ImageEndpoint::Impl {
       return image_error_json(skeletal::Failure(ErrorCode::InvalidArgument, "Invalid result page"));
     QJsonArray all;
     if (operation == "list_jobs") {
-      auto page = request; page["offset"] = 0; page["limit"] = 1;
+      const auto start = static_cast<qint64>(offset);
+      auto page = request;
+      page["offset"] = start;
+      page["limit"] = static_cast<int>(limit);
       result = service->request(page, stop);
-      if (result.contains("error")) return result;
+      if (result.contains("error")) {
+        if (result["error"].toObject()["code"] != "invalid_argument")
+          return result;
+        page["offset"] = 0;
+        page["limit"] = 1;
+        result = service->request(page, stop);
+        if (result.contains("error")) return result;
+        result["items"] = QJsonArray{};
+      }
       const auto groupedResult = groups->request(request, stop);
       if (groupedResult.contains("error")) return groupedResult;
       const auto groupItems = groupedResult["items"].toArray();
-      auto ordinaryCount = result["total"].toInteger();
-      auto total = ordinaryCount + groupItems.size();
+      const auto ordinaryCount = result["total"].toInteger();
+      const auto total = ordinaryCount + groupItems.size();
       if (offset > total)
         return image_error_json(skeletal::Failure(ErrorCode::InvalidArgument, "Invalid result page"));
-      const auto start = static_cast<qint64>(offset);
-      if (start < ordinaryCount) {
-        page["offset"] = start; page["limit"] = static_cast<int>(limit);
-        const auto ordinary = service->request(page, stop);
-        if (ordinary.contains("error")) return ordinary;
-        ordinaryCount = ordinary["total"].toInteger();
-        total = ordinaryCount + groupItems.size();
-        for (const auto &row : ordinary["items"].toArray()) all.append(row);
-      }
+      if (start < ordinaryCount)
+        for (const auto &row : result["items"].toArray()) all.append(row);
       for (auto i = std::max<qint64>(0, start - ordinaryCount);
            i < groupItems.size() && all.size() < limit; ++i)
         all.append(groupItems[i]);
@@ -221,7 +225,7 @@ struct ImageEndpoint::Impl {
                     });
                     return;
                   }
-                  if (QStringList{"get_plan", "get_plan_summary", "get_job", "get_job_progress", "list_jobs",
+                  if (QStringList{"get_plan", "get_plan_outputs", "get_plan_summary", "get_job", "get_job_progress", "list_jobs",
                                   "get_discovery", "cancel", "pause", "resume"}
                           .contains(operation)) {
                     const auto result = dispatch(request);
@@ -258,7 +262,7 @@ struct ImageEndpoint::Impl {
                     return TaskResult{};
                   };
                   const bool heavyRequest = (groups && operation == "create_plan" && request["items"].toArray().size() > 64) ||
-                      operation == "inspect" || operation == "pixel" || operation == "discover" ||
+                      operation == "inspect" || operation == "pixel" || operation == "region" || operation == "discover" ||
                       (operation == "retry_plan" && groups && groups->contains(request.value("id").toString()));
                   auto &lane = heavyRequest ? heavy : control;
                   const auto accepted = lane.submit(std::move(task));
@@ -290,7 +294,10 @@ struct ImageEndpoint::Impl {
   void stop() {
     server.close();
     for (auto *socket : server.findChildren<QLocalSocket *>()) {
-      socket->disconnect(&server);
+      if (socket->disconnect(&server)) {
+        if (clients > 0) --clients;
+        socket->deleteLater();
+      }
       socket->abort();
     }
     for (const auto &r : requests)

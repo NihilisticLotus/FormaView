@@ -1,4 +1,5 @@
 #include "flv_seek_index.hpp"
+#include "windows_file_path.hpp"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -6,8 +7,13 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QtEndian>
+#include <algorithm>
 #include <bit>
 #include <vector>
+#ifdef Q_OS_WIN
+#include <io.h>
+#include <windows.h>
+#endif
 
 namespace {
 struct Anchor { quint32 ms; qint64 offset; };
@@ -46,19 +52,46 @@ QByteArray scriptTag(const std::vector<Anchor> &anchors) {
 unsigned size24(const char *p) {
     return (quint8(p[0]) << 16) | (quint8(p[1]) << 8) | quint8(p[2]);
 }
+QByteArray sourceStamp(QFile &source, const QString &sourcePath, qint64 length) {
+#ifdef Q_OS_WIN
+    const auto fd = source.handle();
+    if (fd >= 0) {
+        const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        if (handle != INVALID_HANDLE_VALUE) {
+            FILE_ID_INFO id{};
+            FILE_BASIC_INFO basic{};
+            FILE_STANDARD_INFO standard{};
+            if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id)) &&
+                GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) &&
+                GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) &&
+                basic.ChangeTime.QuadPart != 0 &&
+                std::any_of(std::begin(id.FileId.Identifier), std::end(id.FileId.Identifier),
+                            [](BYTE b) { return b != 0; })) {
+                return QByteArray::number(qulonglong(id.VolumeSerialNumber)) + ':' +
+                       QByteArray(reinterpret_cast<const char *>(id.FileId.Identifier), 16).toHex() + ':' +
+                       QByteArray::number(qlonglong(basic.ChangeTime.QuadPart)) + ':' +
+                       QByteArray::number(qlonglong(basic.LastWriteTime.QuadPart)) + ':' +
+                       QByteArray::number(qlonglong(standard.EndOfFile.QuadPart));
+            }
+        }
+    }
+#endif
+    const QFileInfo info(extendedWindowsFilePath(sourcePath));
+    return QByteArray::number(length) + '/' + QByteArray::number(info.lastModified().toMSecsSinceEpoch());
+}
 }
 
 QByteArray flvSeekMetadata(QFile &source, const QString &sourcePath, const std::atomic_bool &cancelled) {
-    const QFileInfo info(sourcePath);
-    const auto length = info.size();
+    const auto length = source.size();
     if (length < minIndexedFlvSize || !source.seek(0)) return {};
     const QByteArray head = source.read(13);
     if (head.size() != 13 || !head.startsWith("FLV\x01") ||
         qFromBigEndian<quint32>(head.constData()+5) != 9 ||
         qFromBigEndian<quint32>(head.constData()+9) != 0) return {};
 
-    const auto identity = info.absoluteFilePath().toUtf8() + '\0' + QByteArray::number(length)
-        + '/' + QByteArray::number(info.lastModified().toMSecsSinceEpoch());
+    const auto stamp = sourceStamp(source, sourcePath, length);
+    const auto identity = QFileInfo(extendedWindowsFilePath(sourcePath)).absoluteFilePath().toUtf8()
+        + '\0' + stamp;
     QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
     const auto key = QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex();
     const auto path = cache.filePath("flv-seek-v1/" + QString::fromLatin1(key));
@@ -111,7 +144,7 @@ QByteArray flvSeekMetadata(QFile &source, const QString &sourcePath, const std::
     if (pos != length || anchors.size() < 2 || !source.seek(length - 4)) return {};
     const auto tail = source.read(4);
     if (tail.size() != 4 || qFromBigEndian<quint32>(tail.constData()) != previousSize ||
-        source.size() != length || QFileInfo(sourcePath).lastModified() != info.lastModified() || cancelled.load())
+        source.size() != length || sourceStamp(source, sourcePath, length) != stamp || cancelled.load())
         return {};
     const auto tag = scriptTag(anchors);
     if (cache.mkpath("flv-seek-v1")) {

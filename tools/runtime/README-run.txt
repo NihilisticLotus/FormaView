@@ -58,6 +58,7 @@ MCP（可选 / optional）
   每条请求最多 1 MiB。超过 64 项仍只需确认整份计划一次，按 next_offset 翻页即可检查全部目标。
   用 get_image_plan 核对计划中的目标和损失后提交 submit_image_job，再用 get_image_job 查看实际输出。
   get_image_plan 的 summary_only=true 可一次查看整份计划的损失、错误及预计覆盖、跳过、改名和新建数量。用各类别的 first_index 作为分页 offset 可定位样例。
+  设置 outputs_only=true 可分页对照源文件、请求目标与预检分配的路径。加上 output_action="overwrite" 可只看预计覆盖项。
   set_export_job_paused 可在文件之间暂停或恢复同一个任务。get_image_job 的 summary_only=true 返回整份任务的状态与计数。
   在“软件设置 → MCP 与权限”打开开关。输入/输出默认使用文档目录下的 FormaView/MCP/Input 与 Output；
   也可在开启前更改目录。首次点击“复制连接配置”，把它添加到支持 stdio 的客户端；之后可重复开关。
@@ -71,7 +72,9 @@ MCP（可选 / optional）
   目录须已存在。适配器随连接启动同一包的 formaview.exe，断开后退出。后台视频默认暂停，使用无声输出。
   open_asset 返回 asset_id。用 control_video 播放、暂停、定位、调速和调音量；用 step_video_frame 单帧前进或后退。
   capture_video_frame 将当前视频帧写入授权目录的新 PNG。传 at_seconds 可在一次调用中暂停、定位并截图；完成后停在该帧。requested_seconds 和 player_position 分别记录请求时间和实际定位时间，两帧之间的时间可能不同。输出同时返回宽高、字节数和 SHA-256。
+  export_video_contact_sheet 将 1–16 个源视频画面排成一张带时间标注的 PNG。默认均匀取 9 帧，可传 sample_count 更改数量，或用 times 指定时间与顺序。columns 控制每行 1–4 格。导出到已授权目录中的新文件。
   read_texture_pixel(path,x,y,subresource) 可直接读取贴图源通道。
+  read_texture_region(path,x,y,width,height,subresource) 返回矩形内各通道的原始值和解释值统计。x、y 相对所选数据窗口的左上角，宽高各为 1–256 像素。
   video_playlist 可分页查看当前目录的视频，按索引选集或切换上一部、下一部；切换后使用返回的新 asset_id。
   list_video_tracks 枚举音轨与字幕，select_video_track 切换对应类型的 ID（0 为关闭）。
   load_video_subtitle 在输入授权范围内加载 SRT、ASS、SSA 或 VTT。video_ab_loop 按绝对秒数设置或清除 A–B。

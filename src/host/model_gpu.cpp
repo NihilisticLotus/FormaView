@@ -79,6 +79,7 @@ std::shared_ptr<const ModelGpuGeometry> buildPairPreview(const ModelDocument &d,
   base->revision=revision; base->lines=false; base->lit=true; base->cacheable=false;
   base->rgba={.62F,.66F,.71F,1.F}; base->sourcePoints=mesh.points.size();
   appendModelGuides(*base,d);
+  skin->morphRanges.assign(base->vertices.size(), {0, 0});
   base->skin=std::move(skin);
   out->frames.model=base; out->frames.uv=base;
   out->view.bounds=out->bounds;out->view.sourcePoints=base->sourcePoints;out->view.sourceTriangles=base->sourceTriangles;
@@ -286,44 +287,46 @@ std::shared_ptr<const ModelGpuGeometry> buildModelGpuGeometry(
     // the dense buffer, so the CPU fallback does not first exhaust memory.
     if (texels > (128ULL * 1024 * 1024) / (4 * sizeof(float)))
       throw std::runtime_error("GPU morph memory budget exceeded; CPU preview retained");
-    skin->morph.assign(static_cast<std::size_t>(texels) * 4, 0.F);
-    skin->morphStride = morphStride;
-    skin->morphPaletteBase = static_cast<std::uint32_t>(out->clusters.size()) * 4;
-    for (std::size_t mi = 0; mi < d.meshes.size(); ++mi) {
-      const auto &mesh = d.meshes[mi];
-      const auto targets = std::min<std::size_t>(mesh.morphTargets.size(), morphStride);
-      if (targets == 0) continue;
-      for (std::size_t t = 0; t < targets; ++t) {
-        const auto &target = mesh.morphTargets[t];
-        const bool positions = target.positionDeltas.size() == mesh.raw.size();
-        const bool normals = target.normalDeltas.size() == mesh.raw.size();
-        if (!positions && !normals) continue;
-        for (std::size_t p = 0; p < mesh.raw.size(); ++p) {
-          const auto at = static_cast<std::size_t>(
-              (2ULL * (pointBase[mi] + p) * morphStride + 2ULL * t) * 4);
-          if (positions) {
-            skin->morph[at + 0] = static_cast<float>(target.positionDeltas[p].x);
-            skin->morph[at + 1] = static_cast<float>(target.positionDeltas[p].y);
-            skin->morph[at + 2] = static_cast<float>(target.positionDeltas[p].z);
-          }
-          if (normals) {
-            skin->morph[at + 4] = static_cast<float>(target.normalDeltas[p].x);
-            skin->morph[at + 5] = static_cast<float>(target.normalDeltas[p].y);
-            skin->morph[at + 6] = static_cast<float>(target.normalDeltas[p].z);
+    if (texels > 0) {
+      skin->morph.assign(static_cast<std::size_t>(texels) * 4, 0.F);
+      skin->morphStride = morphStride;
+      skin->morphPaletteBase = static_cast<std::uint32_t>(out->clusters.size()) * 4;
+      for (std::size_t mi = 0; mi < d.meshes.size(); ++mi) {
+        const auto &mesh = d.meshes[mi];
+        const auto targets = std::min<std::size_t>(mesh.morphTargets.size(), morphStride);
+        if (targets == 0) continue;
+        for (std::size_t t = 0; t < targets; ++t) {
+          const auto &target = mesh.morphTargets[t];
+          const bool positions = target.positionDeltas.size() == mesh.raw.size();
+          const bool normals = target.normalDeltas.size() == mesh.raw.size();
+          if (!positions && !normals) continue;
+          for (std::size_t p = 0; p < mesh.raw.size(); ++p) {
+            const auto at = static_cast<std::size_t>(
+                (2ULL * (pointBase[mi] + p) * morphStride + 2ULL * t) * 4);
+            if (positions) {
+              skin->morph[at + 0] = static_cast<float>(target.positionDeltas[p].x);
+              skin->morph[at + 1] = static_cast<float>(target.positionDeltas[p].y);
+              skin->morph[at + 2] = static_cast<float>(target.positionDeltas[p].z);
+            }
+            if (normals) {
+              skin->morph[at + 4] = static_cast<float>(target.normalDeltas[p].x);
+              skin->morph[at + 5] = static_cast<float>(target.normalDeltas[p].y);
+              skin->morph[at + 6] = static_cast<float>(target.normalDeltas[p].z);
+            }
           }
         }
       }
-    }
-    for (std::size_t vi = 0; vi < base->vertices.size(); ++vi) {
-      const auto [mi, corner] = base->sourceCorners.at(vi);
-      const auto &mesh = d.meshes.at(mi);
-      const auto targets = std::min<std::size_t>(mesh.morphTargets.size(), morphStride);
-      if (targets == 0) continue;
-      const auto point = mesh.corners.at(corner);
-      skin->morphRanges[vi] = {
-          static_cast<std::uint32_t>(2ULL * (pointBase[mi] + point) * morphStride),
-          static_cast<std::uint32_t>(targets) |
-              (static_cast<std::uint32_t>(mi) << 16)};
+      for (std::size_t vi = 0; vi < base->vertices.size(); ++vi) {
+        const auto [mi, corner] = base->sourceCorners.at(vi);
+        const auto &mesh = d.meshes.at(mi);
+        const auto targets = std::min<std::size_t>(mesh.morphTargets.size(), morphStride);
+        if (targets == 0) continue;
+        const auto point = mesh.corners.at(corner);
+        skin->morphRanges[vi] = {
+            static_cast<std::uint32_t>(2ULL * (pointBase[mi] + point) * morphStride),
+            static_cast<std::uint32_t>(targets) |
+                (static_cast<std::uint32_t>(mi) << 16)};
+      }
     }
   }
   // Precompute exact transparent draw centroids as weighted cluster moments.
@@ -458,7 +461,9 @@ ModelFrames buildModelGpuPose(const ModelDocument &d, const ModelGpuGeometry &g,
     // always emitted (zeros when a mesh has no channel) so the palette
     // texture size is stable across poses.
     const auto stride = g.frames.model->skin->morphStride;
-    const auto weights = d.morphWeightsAt(static_cast<std::size_t>(clip), seconds);
+    const auto weights = clip >= 0
+        ? d.morphWeightsAt(static_cast<std::size_t>(clip), seconds)
+        : std::vector<std::vector<double>>{};
     bool outOfRange = false;
     for (std::size_t mi = 0; mi < d.meshes.size(); ++mi)
       if (mi < weights.size())

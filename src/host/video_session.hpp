@@ -17,6 +17,7 @@ class VideoSession : public QQuickItem {
   Q_PROPERTY(QString source READ source WRITE setSource NOTIFY sourceChanged)
   Q_PROPERTY(bool repeatCurrent READ repeatCurrent NOTIFY repeatCurrentChanged)
   Q_PROPERTY(QVariantMap status READ status NOTIFY statusChanged)
+  Q_PROPERTY(QVariantList chapters READ chapters NOTIFY chaptersChanged)
   Q_PROPERTY(QVariantList tracks READ tracks NOTIFY tracksChanged)
   Q_PROPERTY(QVariantMap playbackInfo READ playbackInfo NOTIFY playbackInfoChanged)
   Q_PROPERTY(bool clipExportAvailable READ clipExportAvailable CONSTANT)
@@ -30,12 +31,18 @@ public:
   QString source() const { return source_; }
   bool repeatCurrent() const { return repeatCurrent_; }
   QVariantMap status() const { return status_; }
+  QVariantList chapters() const { return status_.value("chapter-list").toList(); }
+  Q_INVOKABLE int chapterAt(double seconds) const;
+  Q_INVOKABLE void seekChapter(int index, bool relative = false);
   QVariantList tracks() const { return status_.value("track-list").toList(); }
   QVariantMap playbackInfo() const { return playbackInfo_; }
   Q_INVOKABLE void samplePlaybackInfo();
   Q_INVOKABLE void clearPlaybackInfo();
   QString error() const { return error_; }
-  void enableBackgroundPlayback() { background_ = true; }
+  void enableBackgroundPlayback(QSize captureViewport = {}) {
+    background_ = true;
+    captureViewport_ = captureViewport;
+  }
   bool seekPending() const { return pendingSeekTarget_.has_value(); }
   std::optional<double> settledSeekPosition() const { return settledSeekPosition_; }
   quint64 navigationRevision() const { return navigationRevision_; }
@@ -68,6 +75,7 @@ signals:
   void playbackFinished();
   void loopRangeChanged(double first, double last);
   void tracksChanged();
+  void chaptersChanged();
   void playbackInfoChanged();
   void errorChanged();
   void clipExportingChanged();
@@ -86,18 +94,21 @@ private:
   void prepareReviewFrames();
   void alignReview();
   void reviewReady();
-  void loadVideo();
+  void loadVideo(bool queueError = false);
   bool playbackKeysEnabled_ = false;
   QVariantMap playbackBindings_;
   QPointer<QQuickWindow> shortcutWindow_;
   bool clipExporting_ = false;
   bool background_ = false;
+  QSize captureViewport_;
   bool repeatCurrent_ = false;
   std::unique_ptr<QWindow> backgroundTarget_;
   QTimer alignmentTimer_;
   QTimer prefetchTimer_;
   bool prefetchDeferred_ = false;
   quint64 videoEpoch_=0;
+  quint64 sessionEpoch_ = 0;
+  bool pollingEvents_ = false;
   quint64 navigationRevision_ = 0;
   std::optional<double> settledSeekPosition_;
   qint64 reviewTick_ = -1, alignTick_ = -1;

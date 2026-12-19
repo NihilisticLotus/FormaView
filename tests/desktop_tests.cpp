@@ -48,6 +48,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
 #include <QQmlIncubationController>
+#include <QLineF>
 #include <QQuickItem>
 #include <QQuickItemGrabResult>
 #include <QQuickStyle>
@@ -984,6 +985,111 @@ private slots:
     desktop_->clearAsset();
   }
 #endif
+  void imageCanvasReadability() {
+#ifdef FORMAVIEW_IMAGE_UI
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto primaryPath = dir.filePath("bright.png");
+    const auto referencePath = dir.filePath("dark.png");
+    QImage fixture(100, 80, QImage::Format_RGB32);
+    fixture.fill(Qt::white);
+    QVERIFY(fixture.save(primaryPath));
+    fixture.fill(Qt::black);
+    QVERIFY(fixture.save(referencePath));
+    const auto restore = qScopeGuard([&] {
+      desktop_->preference("imageCanvasInfo", true);
+      desktop_->preference("appearance", "light");
+      desktop_->clearAsset();
+    });
+    window_->resize(1280, 800);
+    desktop_->openPath(primaryPath);
+    QTRY_VERIFY(item("imagePane") && item("primaryCanvasInfo"));
+    auto *pane = item("imagePane");
+    pane->setProperty("referencePath", referencePath);
+    QTRY_VERIFY(item("comparisonViewport") && item("comparisonCanvasInfo"));
+    auto *view = qobject_cast<ImageView *>(item("imageViewport"));
+    auto *reference = qobject_cast<ImageView *>(item("comparisonViewport"));
+    QTRY_COMPARE(reference->session()->path(), referencePath);
+    auto *session = view->session();
+    const auto tiled = session->display().value("tiled");
+    const auto restoreTiling = qScopeGuard([&] { session->setting("tiled", tiled); });
+    view->session()->setting("tiled", true);
+    QTRY_VERIFY(reference->session()->display().value("tiled").toBool());
+
+    // Sample rendered glyphs and their immediate backing, excluding rounded corners.
+    const auto readoutContrast = [&](const QImage &frame, QQuickItem *label) {
+      const auto rect = label->mapRectToScene(label->boundingRect().adjusted(7, 4, -7, -4));
+      const qreal scale = qreal(frame.width()) / window_->width();
+      const auto physical = QRectF(rect.topLeft() * scale, rect.size() * scale).toAlignedRect().intersected(frame.rect());
+      std::vector<double> light;
+      const auto linear = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
+      for (int y = physical.top(); y <= physical.bottom(); ++y)
+        for (int x = physical.left(); x <= physical.right(); ++x) {
+          const auto c = frame.pixelColor(x, y);
+          light.push_back(.2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF()));
+        }
+      if (light.empty()) return 0.;
+      std::sort(light.begin(), light.end());
+      return (light[light.size() * 95 / 100] + .05) / (light[light.size() / 10] + .05);
+    };
+    for (const auto &theme : {QString("light"), QString("dark")}) {
+      desktop_->preference("appearance", theme);
+      auto *primaryInfo = item("primaryCanvasInfo");
+      auto *referenceInfo = item("comparisonCanvasInfo");
+      QVERIFY(primaryInfo && referenceInfo);
+      const auto readable = [&] {
+        const auto frame = window_->grabWindow();
+        return !frame.isNull() && readoutContrast(frame, primaryInfo) >= 4.5 &&
+               readoutContrast(frame, referenceInfo) >= 4.5;
+      };
+      QTRY_VERIFY(readable());
+      const auto rendered = window_->grabWindow();
+      evidence_["canvas_contrast_" + theme] = QJsonObject{
+          {"primary", readoutContrast(rendered, primaryInfo)},
+          {"reference", readoutContrast(rendered, referenceInfo)}};
+      save("image-canvas-" + theme);
+      view->forceActiveFocus();
+      QTest::keyClick(window_, Qt::Key_I);
+      QTRY_VERIFY(!item("primaryCanvasInfo") && !item("comparisonCanvasInfo"));
+      QCOMPARE(QSettings{}.value("preferences").toMap().value("imageCanvasInfo").toBool(), false);
+      const auto noOverlay = window_->grabWindow();
+      QVERIFY(!noOverlay.isNull());
+      for (auto *label : {primaryInfo, referenceInfo}) {
+        const auto pt = label->mapToScene(label->boundingRect().center()) * (qreal(noOverlay.width()) / window_->width());
+        const auto c = noOverlay.pixelColor(pt.toPoint());
+        QVERIFY(label == primaryInfo ? c.red() > 240 : c.red() < 15);
+      }
+      auto *more = item("imageMoreButton");
+      QVERIFY(more);
+      QTest::mouseClick(window_, Qt::LeftButton, {}, more->mapToScene(more->boundingRect().center()).toPoint());
+      QTRY_VERIFY(item("toggleImageCanvasInfo"));
+      // The Menu's ListView lays out its delegates on the next rendered frame.
+      QSignalSpy menuFrame(window_, &QQuickWindow::frameSwapped);
+      window_->update();
+      QTRY_VERIFY(!menuFrame.isEmpty());
+      auto *toggle = item("toggleImageCanvasInfo");
+      QVERIFY(toggle);
+      QVERIFY(!toggle->property("checked").toBool());
+      const auto target = toggle->mapToScene(toggle->boundingRect().center()).toPoint();
+      QVERIFY(window_->contentItem()->boundingRect().contains(target));
+      QSignalSpy triggered(toggle, SIGNAL(triggered()));
+      QTest::mouseClick(window_, Qt::LeftButton, {}, target);
+      QCOMPARE(triggered.size(), 1);
+      QTRY_VERIFY(item("primaryCanvasInfo") && item("comparisonCanvasInfo"));
+    }
+    view->forceActiveFocus();
+    QTest::keyClick(window_, Qt::Key_I);
+    QTRY_VERIFY(!item("primaryCanvasInfo"));
+    pane->setProperty("referencePath", "");
+    QTRY_VERIFY(!item("comparisonViewport"));
+    pane->setProperty("referencePath", dir.filePath("missing.png"));
+    QTRY_VERIFY(item("comparisonCanvasNotice"));
+    QTRY_VERIFY(item("comparisonCanvasNotice") && item("comparisonCanvasNotice")->property("warning").toBool());
+    QVERIFY(!item("comparisonCanvasInfo"));
+#else
+    QSKIP("Requires image preview");
+#endif
+  }
   void previewCropExport() {
 #ifdef FORMAVIEW_IMAGE_UI
     QTemporaryDir dir;
@@ -1129,6 +1235,135 @@ private slots:
     const QImage gifCrop(outGif);
     QCOMPARE(gifCrop.size(), QSize(2, 2));
     QCOMPARE(gifCrop.pixelColor(1, 1), QColor(Qt::blue));
+#else
+    QSKIP("Requires image preview");
+#endif
+  }
+  void compareFolderImages() {
+#ifdef FORMAVIEW_IMAGE_UI
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto original = dir.filePath("原图.png");
+    const auto revised = dir.filePath("导出.png");
+    QImage source(160, 80, QImage::Format_RGB32), converted(80, 120, QImage::Format_RGB32);
+    source.fill(Qt::red);
+    converted.fill(Qt::green);
+    QVERIFY(source.save(original) && converted.save(revised));
+    desktop_->openPath(original);
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); });
+    QTRY_COMPARE(desktop_->count(), 2);
+    auto *files = static_cast<FileList *>(desktop_->files());
+    QTRY_VERIFY(files->indexOf(revised) >= 0);
+    desktop_->select(files->indexOf(revised), Qt::ControlModifier);
+    QTRY_COMPARE(desktop_->selectedImages().size(), 2);
+    QTRY_VERIFY(item("imageCompareToggle") && item("imageCompareToggle")->isEnabled());
+    QVERIFY(QMetaObject::invokeMethod(item("imageCompareToggle"), "clicked"));
+    auto *primary = qobject_cast<ImageView *>(item("imageViewport"));
+    QVERIFY(primary);
+    QTRY_VERIFY(item("comparisonViewport"));
+    auto *reference = qobject_cast<ImageView *>(item("comparisonViewport"));
+    QVERIFY(reference && reference->session());
+    QTRY_COMPARE(reference->session()->path(), revised);
+    QTRY_VERIFY_WITH_TIMEOUT(reference->width() > 20 && !reference->imageRect().isEmpty(), 3000);
+    QVERIFY(primary->fitMode() && reference->fitMode());
+    primary->session()->setting("channel", 1);
+    QTRY_COMPARE(reference->session()->display()["channel"].toInt(), 1);
+    primary->session()->setting("channel", -1);
+    QTRY_COMPARE(reference->session()->display()["channel"].toInt(), -1);
+    const auto centre = [](ImageView *v) {
+      const auto rect = v->imageRect();
+      const auto relative = v->boundingRect().center() - rect.topLeft();
+      return QPointF(relative.x() / rect.width(), relative.y() / rect.height());
+    };
+    const auto aligned = [&] {
+      return std::abs(reference->pixelScale() - primary->pixelScale()) < 1e-6 &&
+             QLineF(centre(reference), centre(primary)).length() < 1e-6;
+    };
+    primary->actual();
+    primary->setPan(QPointF(8, -12));
+    QTRY_VERIFY(aligned());
+    QVERIFY(primary->pixelScale() > .999 && primary->pixelScale() < 1.001);
+    const QPointF cursor = reference->mapToScene(reference->boundingRect().center() + QPointF(10, 4));
+    QWheelEvent wheel(cursor, window_->mapToGlobal(cursor.toPoint()), {}, QPoint(0, 120),
+                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(window_, &wheel);
+    QTRY_VERIFY(primary->pixelScale() > 1.1 && aligned());
+    const auto before = centre(primary);
+    QTest::mousePress(window_, Qt::LeftButton, Qt::NoModifier, cursor.toPoint());
+    QTest::mouseMove(window_, cursor.toPoint() + QPoint(12, 8));
+    QTest::mouseRelease(window_, Qt::LeftButton, Qt::NoModifier, cursor.toPoint() + QPoint(12, 8));
+    QTRY_VERIFY(aligned() && QLineF(before, centre(primary)).length() > .01);
+    primary->fit();
+    QTRY_VERIFY(reference->fitMode());
+    const auto frame = window_->grabWindow();
+    QVERIFY(!frame.isNull());
+    const auto colorAt = [&](ImageView *v) {
+      const auto pt = v->mapToScene(v->boundingRect().center());
+      return frame.pixelColor(qRound(pt.x() * frame.width() / window_->width()),
+                              qRound(pt.y() * frame.height() / window_->height()));
+    };
+    const auto left = colorAt(primary), right = colorAt(reference);
+    QVERIFY(left.red() > 200 && left.green() < 35 && left.blue() < 35);
+    QVERIFY(right.green() > 200 && right.red() < 35 && right.blue() < 35);
+    QVERIFY(QMetaObject::invokeMethod(item("imageCompareToggle"), "clicked"));
+    QTRY_VERIFY(!item("comparisonViewport"));
+    QCOMPARE(desktop_->asset().value("path").toString(), original);
+    QCOMPARE(primary->session()->path(), original);
+    // Exercise the file picker's result path separately from the two-row selection.
+    auto *picker = window_->findChild<QObject *>("imageComparisonPicker");
+    QVERIFY(picker);
+    const auto damaged = dir.filePath("损坏.png");
+    QFile file(damaged);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("invalid"), 7);
+    file.close();
+    QVERIFY(picker->setProperty("selectedFile", QUrl::fromLocalFile(damaged)));
+    QVERIFY(QMetaObject::invokeMethod(picker, "accepted"));
+    QTRY_VERIFY(item("comparisonViewport"));
+    auto *failed = qobject_cast<ImageView *>(item("comparisonViewport"));
+    QVERIFY(failed && failed->session());
+    QTRY_VERIFY(!failed->session()->error().isEmpty());
+    QCOMPARE(primary->session()->path(), original);
+    desktop_->openPath(revised);
+    QTRY_COMPARE(primary->session()->path(), revised);
+    QTRY_VERIFY(!item("comparisonViewport"));
+#else
+    QSKIP("Requires image preview");
+#endif
+  }
+  void folderImageNavigation() {
+#ifdef FORMAVIEW_IMAGE_UI
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const auto first = folder.filePath("item2.png");
+    const auto last = folder.filePath("item10.png");
+    QImage pixel(8, 8, QImage::Format_RGB32);
+    pixel.fill(Qt::red);
+    QVERIFY(pixel.save(first));
+    QVERIFY(pixel.save(last));
+    QVERIFY(QFile::copy(QFINDTESTDATA("fixtures/seek-clock.mp4"), folder.filePath("item3.mp4")));
+    QVERIFY(QDir().mkpath(folder.filePath("item5.png")));
+    desktop_->openPath(first);
+    QTRY_COMPARE(desktop_->nextImage(), last);
+    QTRY_VERIFY(item("nextFolderImage") && item("nextFolderImage")->isEnabled());
+    QVERIFY(!item("previousFolderImage")->isEnabled());
+    auto *next = item("nextFolderImage");
+    QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
+                      next->mapToScene(next->boundingRect().center()).toPoint());
+    QTRY_COMPARE(desktop_->asset().value("path").toString(), last);
+    QVERIFY(!item("nextFolderImage")->isEnabled());
+    auto *view = item("imageViewport");
+    QVERIFY(view);
+    view->forceActiveFocus();
+    QTest::keyClick(window_, Qt::Key_PageUp);
+    QTRY_COMPARE(desktop_->asset().value("path").toString(), first);
+    desktop_->filter("", 0, 1);
+    QTRY_COMPARE(desktop_->previousImage(), last);
+    QVERIFY(desktop_->nextImage().isEmpty());
+    desktop_->filter("item2", 0, 0);
+    QTRY_VERIFY(!desktop_->busy());
+    QVERIFY(desktop_->previousImage().isEmpty() && desktop_->nextImage().isEmpty());
+    desktop_->clearAsset();
 #else
     QSKIP("Requires image preview");
 #endif
@@ -2501,6 +2736,27 @@ private slots:
     for (int row = 0; row < list->rowCount(); ++row)
       QVERIFY(list->data(list->index(row, 0), FileList::Path).toString() != playing);
   }
+  void videoAudioDelayInSettings() {
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); });
+    desktop_->openPath(QFINDTESTDATA("fixtures/audio-choice.mkv"));
+    QTRY_VERIFY(item("videoSession"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    QVERIFY(session);
+    QTRY_VERIFY(!session->tracks().isEmpty());
+    session->setOption("pause", "yes");
+    QTRY_VERIFY(session->status().value("pause").toBool());
+    auto *dialog = window_->findChild<QObject *>("videoPlaybackSettings");
+    QVERIFY(dialog && QMetaObject::invokeMethod(dialog, "open"));
+    QTRY_VERIFY(item("videoAudioDelay") && item("videoAudioDelay")->isEnabled());
+    auto *field = item("videoAudioDelay");
+    field->forceActiveFocus();
+    QTest::keyClick(window_, Qt::Key_Up);
+    QTRY_COMPARE(session->status().value("audio-delay").toDouble(), .05);
+    session->setOption("audio-delay", -.125);
+    QTRY_COMPARE(field->property("value").toInt(), -125);
+    QVERIFY(session->status().value("pause").toBool());
+    QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+  }
   void videoAudioTracksAndSimpleControls() {
     if (!QFileInfo::exists(QCoreApplication::applicationDirPath() + "/libmpv-2.dll"))
       QSKIP("Requires the video runtime");
@@ -2729,13 +2985,70 @@ private slots:
     auto *pane = item("videoPlayerPane");
     pane->setProperty("controlsShown", true);
     QTRY_VERIFY(item("videoSubtitleTrackButton"));
+    window_->requestActivate();
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window_);
     click(item("videoSubtitleTrackButton"));
-    QTRY_VERIFY(item("videoSubtitleRow1"));
+    QTRY_VERIFY(item("videoSubtitleRowList"));
+    auto *openList = item("videoSubtitleRowList");
+    if (openList->property("count").toInt() >= 9 || sample.isEmpty()) {
+      QTRY_VERIFY(item("videoSubtitleRowSearch"));
+      auto *search = item("videoSubtitleRowSearch");
+      QTRY_VERIFY(search->hasActiveFocus());
+      click(search);
+      QTRY_VERIFY(search->hasActiveFocus());
+      const auto searchOrigin = search->mapToScene(QPointF());
+      const auto fullListHeight = openList->height();
+      QTest::keyClick(window_, Qt::Key_Z);
+      QTest::keyClick(window_, Qt::Key_Z);
+      QTest::keyClick(window_, Qt::Key_Z);
+      QTRY_COMPARE(openList->property("count").toInt(), 0);
+      QTRY_VERIFY(item("videoSubtitleRowNoMatches"));
+      const auto before = selected()["id"];
+      QTest::keyClick(window_, Qt::Key_Return);
+      QCOMPARE(selected()["id"], before);
+      QVERIFY(search->hasActiveFocus());
+      QTest::keyClick(window_, Qt::Key_A, Qt::ControlModifier);
+      QInputMethodEvent commit;
+      commit.setCommitString("繁體");
+      QCoreApplication::sendEvent(QGuiApplication::focusObject(), &commit);
+      QTRY_COMPARE(search->property("text").toString(), QString("繁體"));
+      QTRY_COMPARE(openList->property("count").toInt(), 1);
+      QVERIFY(!item("videoSubtitleRowNoMatches"));
+      QTRY_VERIFY(openList->height() < fullListHeight / 2);
+      const auto currentOrigin = [&] { return search->mapToScene(QPointF()); };
+      QTRY_VERIFY2(QLineF(searchOrigin, currentOrigin()).length() < 2,
+                   qPrintable(QString("Search moved from (%1, %2) to (%3, %4)")
+                     .arg(searchOrigin.x()).arg(searchOrigin.y()).arg(currentOrigin().x()).arg(currentOrigin().y())));
+      save("subtitle-track-search");
+      QTest::keyClick(window_, Qt::Key_Down);
+      QTRY_VERIFY(!search->hasActiveFocus());
+      QTest::keyClick(window_, Qt::Key_Return);
+      QTRY_VERIFY(selected()["title"].toString().contains("繁體"));
+      QTRY_VERIFY(!item("videoSubtitleRowSearch"));
+      QVERIFY(s->status().value("pause").toBool());
+      pane->setProperty("controlsShown", true);
+      click(item("videoSubtitleTrackButton"));
+      QTRY_VERIFY(item("videoSubtitleRowSearch"));
+      QCOMPARE(item("videoSubtitleRowSearch")->property("text").toString(), QString());
+      QTRY_VERIFY(item("videoSubtitleRowSearch")->hasActiveFocus());
+      const auto activeIndex = pane->property("subtitleIndex").toInt();
+      QVERIFY(activeIndex > 0);
+      QTest::keyClick(window_, Qt::Key_Space);
+      QTest::keyClick(window_, Qt::Key_Return);
+      QTRY_VERIFY(!item("videoSubtitleRowSearch"));
+      pane->setProperty("controlsShown", true);
+      click(item("videoSubtitleTrackButton"));
+      QTRY_VERIFY(item("videoSubtitleRowSearch"));
+      QCOMPARE(pane->property("subtitleIndex").toInt(), activeIndex);
+      QVERIFY(s->status().value("pause").toBool());
+    }
     // On a long list the active Chinese track is near the bottom. Scroll to
     // the first language through the menu before clicking its actual row.
-    auto *row = item("videoSubtitleRow1");
-    auto *list = row->parentItem()->parentItem();
+    auto *list = item("videoSubtitleRowList");
+    QVERIFY(list);
     QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtBeginning"));
+    QTRY_VERIFY(item("videoSubtitleRow1"));
+    auto *row = item("videoSubtitleRow1");
     QTRY_VERIFY(row->mapToScene(row->boundingRect().center()).y() >
                 list->mapToScene(QPointF()).y());
     click(row);
@@ -3015,6 +3328,92 @@ private slots:
     QVERIFY2(playError/channels < 2.0, "Playing and paused native output must agree at the same PTS");
     QVERIFY2(error/channels < 2.0, "Cached review must agree with playback output at the same PTS");
   }
+  void videoChapterNavigation() {
+    if (!QFileInfo::exists(QCoreApplication::applicationDirPath() + "/libmpv-2.dll"))
+      QSKIP("Requires the video runtime");
+    auto *prefs = engine_->singletonInstance<QObject *>("FormaView.TestUI", "VideoPreferences");
+    const auto savedLayout = prefs->property("simpleControls");
+    const auto restore = qScopeGuard([&] {
+      prefs->setProperty("simpleControls", savedLayout);
+      desktop_->clearAsset();
+    });
+    desktop_->openPath(QFINDTESTDATA("fixtures/chapter-navigation.mkv"));
+    QTRY_VERIFY(item("videoSession"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    QTRY_COMPARE_WITH_TIMEOUT(session->chapters().size(), 3, 10000);
+    session->setOption("pause", "yes");
+    QTRY_VERIFY(session->status().value("pause").toBool());
+    QCOMPARE(session->chapterAt(.99), -1);
+    QCOMPARE(session->chapterAt(1.), 0);
+    QCOMPARE(session->chapterAt(3.), 1);
+    QCOMPARE(session->chapterAt(7.9), 2);
+    const auto position = [&] { return session->status().value("time-pos", -1).toDouble(); };
+    session->seek(0, false);
+    QTRY_VERIFY(!session->seekPending() && position() == 0);
+    auto *pane = item("videoPlayerPane");
+    item("videoViewport")->forceActiveFocus();
+    pane->setProperty("controlsShown", false);
+    for (const auto &[key, seconds] : {std::pair{Qt::Key_PageDown, 1.}, {Qt::Key_PageDown, 3.},
+                                       {Qt::Key_PageUp, 1.}, {Qt::Key_PageUp, 1.}}) {
+      QTest::keyClick(window_, key);
+      QTRY_VERIFY(!session->seekPending() && position() == seconds);
+      QVERIFY(session->status().value("pause").toBool());
+      QVERIFY(!pane->property("controlsShown").toBool());
+    }
+    QTest::keyClick(window_, Qt::Key_PageDown);
+    QTest::keyClick(window_, Qt::Key_PageDown);
+    QTRY_VERIFY(!session->seekPending() && position() == 5.);
+    QTest::keyClick(window_, Qt::Key_PageDown);
+    QVERIFY(!session->seekPending());
+    const auto moveOver = [&](double fraction) {
+      QVERIFY(QMetaObject::invokeMethod(pane, "revealControls"));
+      QSignalSpy rendered(window_, &QQuickWindow::frameSwapped);
+      window_->update();
+      QVERIFY(rendered.wait(3000));
+      QTRY_VERIFY(item("videoSeekTrack"));
+      auto *track = item("videoSeekTrack");
+      QTest::mouseMove(window_, track->mapToScene({track->width() * fraction, track->height()/2}).toPoint());
+    };
+    const auto tooltipText = [&] {
+      auto *label = item("videoTimelineTooltipText");
+      return label ? label->property("text").toString() : QString{};
+    };
+    for (int layout = 0; layout < 2; ++layout) {
+      moveOver(.5);
+      QTRY_VERIFY(item("videoChapterMarker"));
+      QTRY_VERIFY(tooltipText().contains("<b>第二章</b>"));
+      moveOver(.25);
+      QTRY_VERIFY2_WITH_TIMEOUT(tooltipText().contains("Opening"),
+                                qPrintable(QString("layout %1: %2").arg(layout).arg(tooltipText())), 900);
+      moveOver(.8);
+      const auto thirdTitle = session->chapters().at(2).toMap().value("title").toString().trimmed();
+      QTRY_VERIFY(tooltipText().section("·", 1).contains(thirdTitle.isEmpty() ? QStringLiteral("3") : thirdTitle));
+      moveOver(.05);
+      QTRY_VERIFY(!tooltipText().isEmpty() && !tooltipText().contains("·"));
+      auto *track = item("videoSeekTrack");
+      const auto point = [&](double fraction) {
+        return track->mapToScene({track->width() * fraction, track->height()/2}).toPoint();
+      };
+      QTest::mousePress(window_, Qt::LeftButton, Qt::NoModifier, point(.05));
+      QTest::mouseMove(window_, point(.5), 30);
+      const bool updated = QTest::qWaitFor([&] { return tooltipText().contains("<b>第二章</b>"); }, 1000);
+      QTest::mouseRelease(window_, Qt::LeftButton, Qt::NoModifier, point(.5));
+      QVERIFY2(updated, "Scrub feedback should follow the handle across chapter boundaries");
+      QTRY_VERIFY(!session->seekPending() && std::abs(position() - 4.) <= .15);
+      QVERIFY(QMetaObject::invokeMethod(pane, "toggleControlsLayout"));
+    }
+    desktop_->openPath(QFINDTESTDATA("fixtures/seek-clock.mp4"));
+    QTRY_VERIFY(item("videoSession") && item("videoPlayerPane"));
+    session = qobject_cast<VideoSession *>(item("videoSession"));
+    pane = item("videoPlayerPane");
+    QTRY_COMPARE(session->status().value("duration").toDouble(), 60.);
+    moveOver(.5);
+    QTRY_VERIFY(!tooltipText().isEmpty());
+    QVERIFY(!tooltipText().contains("·"));
+    QVERIFY(!item("videoChapterMarker"));
+    QCOMPARE(session->chapterAt(30.), -1);
+  }
+
   void videoReviewAcrossChapterAndSubtitles() {
     const auto clip = qEnvironmentVariable("FORMAVIEW_CHAPTER_REVIEW_FIXTURE");
     if (clip.isEmpty())
@@ -5899,7 +6298,8 @@ private slots:
     QVERIFY(view);
     item("pixelToggle")->setProperty("checked", true);
     QTest::qWait(100);
-    auto *pane = view->parentItem()->parentItem();
+    auto *pane = item("imagePane");
+    QVERIFY(pane);
     session->setSamplePinned(false);
     view->fit();
     const auto height = view->height();
@@ -5952,7 +6352,8 @@ private slots:
     QTRY_VERIFY(!session->busy());
     QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
                      view->mapToScene(view->imageRect().center()).toPoint());
-    auto *pane = view->parentItem()->parentItem();
+    auto *pane = item("imagePane");
+    QVERIFY(pane);
     QTRY_VERIFY(pane->property("fixedSample").toBool());
     const auto sample = session->pixel();
     auto *loader = pane->parentItem();
@@ -5964,7 +6365,8 @@ private slots:
     QVERIFY(loader->setProperty("active", true));
     QTRY_VERIFY(item("imageViewport"));
     view = qobject_cast<ImageView *>(item("imageViewport"));
-    pane = view->parentItem()->parentItem();
+    pane = item("imagePane");
+    QVERIFY(pane);
     QVERIFY2(pane->property("fixedSample").toBool(),
              "A replacement image pane must retain the session's pinned sample");
     QTest::mouseMove(window_, view->mapToScene(view->imageRect().topLeft() + QPointF(4, 4)).toPoint());
@@ -6088,7 +6490,12 @@ private slots:
       QVERIFY2(view->renderError().isEmpty(),qPrintable(view->renderError()));
       save("bounded-actual-"+file.fileName());
       view->pinAt(view->width()/2,view->height()/2);
+      const auto clickedX = session->pixel().value("x");
+      const auto clickedY = session->pixel().value("y");
+      view->pick(view->width()/2 + 5, view->height()/2 + 5);
       QTRY_VERIFY_WITH_TIMEOUT(session->samplePinned(),20000);
+      QCOMPARE(session->pixel().value("x"), clickedX);
+      QCOMPARE(session->pixel().value("y"), clickedY);
       const auto sample=session->pixel();
       view->setPan(QPointF(200,100));
       QTest::qWait(500);
@@ -6230,7 +6637,9 @@ private slots:
   void pinnedSampleRepickAndWindowStates() {
     auto *session = qobject_cast<ImageSession *>(desktop_->image());
     const auto path = small_ + "/唯一图片.png";
+    const auto revision = desktop_->sessionRevision();
     desktop_->openPath(path);
+    QTRY_VERIFY(desktop_->sessionRevision() > revision);
     QTRY_VERIFY(session->path() == path && session->available() && !session->busy());
     auto *view = qobject_cast<ImageView *>(item("imageViewport"));
     QVERIFY(view);
@@ -6241,7 +6650,8 @@ private slots:
                        view->mapToScene(point).toPoint());
     };
     click(view->imageRect().center());
-    auto *pane = view->parentItem()->parentItem();
+    auto *pane = item("imagePane");
+    QVERIFY(pane);
     QVERIFY(pane->property("fixedSample").toBool());
     const auto first = session->pixel();
     click(view->imageRect().center() + QPointF(20, 10));
@@ -6417,6 +6827,88 @@ private slots:
     QTRY_VERIFY(panel() && panel()->height() > 60);
     toggle->setProperty("checked", false);
   }
+  void imageRegionSampling() {
+    auto *session = qobject_cast<ImageSession *>(desktop_->image());
+    QVERIFY(session);
+    window_->resize(1440, 900);
+    // Width forces the large-image path while keeping the fixture small.
+    for (int width : {32, 4097}) {
+      QImage image(width, 32, QImage::Format_RGBA8888);
+      for (int y = 0; y < image.height(); ++y)
+        for (int x = 0; x < width; ++x)
+          image.setPixelColor(x, y, QColor((x + y * 2) % 251, 60, 100, 123));
+      const auto path = small_ + "/sample-region-" + QString::number(width) + ".png";
+      QVERIFY(image.save(path));
+      desktop_->openPath(path);
+      QTRY_VERIFY(session->available() && session->path() == path && !session->busy());
+      QTRY_VERIFY(item("pixelToggle"));
+      item("pixelToggle")->setProperty("checked", true);
+      auto *view = qobject_cast<ImageView *>(item("imageViewport"));
+      QVERIFY(view);
+      QTRY_VERIFY(!session->refining() && view->imageRect().isValid());
+      QTest::mouseClick(window_, Qt::LeftButton, {}, view->mapToScene(view->imageRect().center()).toPoint());
+      QTRY_VERIFY(session->samplePinned() && session->pixel()["valid"].toBool());
+      for (int size : {3, 5, 1}) {
+        auto *button = item(("pixelSampleSize" + QByteArray::number(size)).constData());
+        QVERIFY(button && button->isVisible());
+        QTest::mouseClick(window_, Qt::LeftButton, {}, button->mapToScene(button->boundingRect().center()).toPoint());
+        QTRY_COMPARE(session->sampleSize(), size);
+        QTRY_VERIFY(session->pixel()["valid"].toBool());
+        QVERIFY(session->samplePinned());
+        if (size == 1) {
+          QVERIFY(!session->pixel().contains("region"));
+          continue;
+        }
+        for (const auto point : {QPoint(0,0), QPoint(width / 2,12), QPoint(width - 1,31)}) {
+          session->sample(point.x(), point.y());
+          QTRY_VERIFY(session->pixel()["valid"].toBool());
+          const auto region = session->pixel()["region"].toMap();
+          const auto expected = QRect(point - QPoint(size/2,size/2), QSize(size,size)).intersected(image.rect());
+          QCOMPARE(region["x"].toInt(), expected.x());
+          QCOMPARE(region["y"].toInt(), expected.y());
+          QCOMPARE(region["width"].toInt(), expected.width());
+          QCOMPARE(region["height"].toInt(), expected.height());
+          const auto red = region["channels"].toList().front().toMap();
+          QCOMPARE(red["name"].toString(), QString("R"));
+          const auto raw = red["raw"].toMap();
+          int sum = 0;
+          for (int y = expected.top(); y <= expected.bottom(); ++y)
+            for (int x = expected.left(); x <= expected.right(); ++x)
+              sum += image.pixelColor(x,y).red();
+          const int count = expected.width() * expected.height();
+          QCOMPARE(raw["finite_count"].toInt(), count);
+          QVERIFY(qAbs(raw["mean"].toDouble() - double(sum) / count) < 1e-9);
+          auto *readout = item("pixelRegionStats");
+          QVERIFY(readout && readout->property("value").toString().contains("R:"));
+          if (width == 32 && size == 5 && point.x() == width / 2)
+            save("pixel-region-5x5");
+          QVERIFY(QJsonDocument::fromJson(session->pixelReport().toUtf8()).object()["region"].isObject());
+        }
+      }
+      item("pixelToggle")->setProperty("checked", false);
+    }
+    // Two 4x4 frames, red then green, check which frame the clipboard identifies.
+    QFile gif(small_ + "/sample-region.gif");
+    QVERIFY(gif.open(QIODevice::WriteOnly));
+    const auto bytes = QByteArray::fromBase64(
+        "R0lGODlhBAAEAIEAAP8AAAD/AAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAUAAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh"
+        "+QQBUAABACwAAAAABAAEAIEA/wAAAAAAAAAAAAAICQABCBxIsCCAgAA7");
+    QCOMPARE(gif.write(bytes), bytes.size());
+    gif.close();
+    desktop_->openPath(gif.fileName());
+    QTRY_VERIFY(session->path() == gif.fileName() && session->animated());
+    session->stepFrame(1);
+    QTRY_COMPARE(session->frame(), 1);
+    session->setSampleSize(3);
+    session->sample(1, 1);
+    QTRY_VERIFY(session->pixel()["valid"].toBool());
+    const auto report = QJsonDocument::fromJson(session->pixelReport().toUtf8()).object();
+    QCOMPARE(report["subresource"].toInt(), 1);
+    const auto channels = report["region"].toObject()["channels"].toArray();
+    QCOMPARE(channels.at(1).toObject()["name"].toString(), QString("G"));
+    QCOMPARE(channels.at(1).toObject()["raw"].toObject()["mean"].toDouble(), 255.0);
+    session->setSampleSize(1);
+  }
   void imagePrecisionAndViewport() {
     using namespace formaview;
     auto *session = qobject_cast<ImageSession *>(desktop_->image());
@@ -6456,6 +6948,14 @@ private slots:
     QVERIFY(view);
     QCOMPARE(view->session(), session);
     QCOMPARE(session->info()["dataWindow"].toMap()["x"].toLongLong(), -3LL);
+    session->setSampleSize(5);
+    session->sample(-3, 7);
+    const auto corner = session->pixel().value("region").toMap();
+    QCOMPARE(corner["x"].toInt(), -3);
+    QCOMPARE(corner["y"].toInt(), 7);
+    QCOMPARE(corner["width"].toInt(), 3);
+    QCOMPARE(corner["height"].toInt(), 3);
+    session->setSampleSize(1);
     session->sample(-3, 7);
     QVERIFY(session->pixel()["valid"].toBool());
     const auto sourceRows = session->pixel()["source"].toList();
@@ -15822,10 +16322,10 @@ private slots:
 
   void imageViewSurvivesSessionDestruction() {
 #ifdef FORMAVIEW_IMAGE_UI
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const auto pngPath = dir.filePath("view-session-destroy.png");
-    QImage img(128, 96, QImage::Format_RGBA8888);
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString pngPath = temp.filePath("view-session-lifetime.png");
+    QImage img(64, 64, QImage::Format_RGBA8888);
     img.fill(QColor(40, 120, 200, 180));
     QVERIFY(img.save(pngPath, "PNG"));
 
@@ -15859,15 +16359,187 @@ private slots:
     QVERIFY(!view.pinAt(100, 100));
     view.setSize(QSizeF(400, 300));
     QVERIFY(view.imageRect().isEmpty());
+
     // Self-destruction inside viewChanged() emitted from refresh()->fit() must
     // not dereference a freed ImageView in subsequent update() calls.
     auto victim = std::make_unique<ImageView>();
     QPointer<ImageView> victimGuard(victim.get());
+    victim->setSize(QSizeF(320, 240));
     QObject::connect(victim.get(), &ImageView::viewChanged, victim.get(), [&] {
       victim.reset();
     });
     victim->fit();
-    QVERIFY(victimGuard.isNull());
+    QVERIFY(!victimGuard);
+#endif
+  }
+
+  void imageViewGuardsAndReentrancy() {
+#ifdef FORMAVIEW_IMAGE_UI
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString pathA = temp.filePath("guard-a.png");
+    const QString pathB = temp.filePath("guard-b.png");
+    QImage imgA(64, 64, QImage::Format_RGBA8888);
+    imgA.fill(QColor(40, 120, 200, 180));
+    QImage imgB(48, 48, QImage::Format_RGBA8888);
+    imgB.fill(QColor(200, 90, 50, 255));
+    QVERIFY(imgA.save(pathA, "PNG"));
+    QVERIFY(imgB.save(pathB, "PNG"));
+
+    auto sessionA = std::make_unique<ImageSession>();
+    auto sessionB = std::make_unique<ImageSession>();
+    sessionA->open(pathA);
+    sessionB->open(pathB);
+    QTRY_VERIFY_WITH_TIMEOUT(sessionA->available() && !sessionA->busy() &&
+                                 sessionB->available() && !sessionB->busy(),
+                             5000);
+
+    ImageView primary;
+    primary.setSize(QSizeF(320, 240));
+    primary.setSession(sessionA.get());
+    ImageView other;
+    other.setSize(QSizeF(320, 240));
+    other.setSession(sessionB.get());
+    QVERIFY(!primary.imageRect().isEmpty());
+    QVERIFY(!other.imageRect().isEmpty());
+
+    // alignWith() rejects invalid/empty targets and non-finite/non-positive zoom inputs.
+    other.setZoom(2.0);
+    primary.alignWith(&other);
+    QCOMPARE(primary.zoom(), 2.0);
+    QVERIFY(std::isfinite(primary.pan().x()) && std::isfinite(primary.pan().y()));
+    const double savedZoom = primary.zoom();
+    const QPointF savedPan = primary.pan();
+    other.setZoom((std::numeric_limits<double>::quiet_NaN)());
+    QCOMPARE(other.zoom(), 2.0);
+    primary.alignWith(&other);
+    QCOMPARE(primary.zoom(), savedZoom);
+    QCOMPARE(primary.pan(), savedPan);
+    other.setZoom(0.0);
+    other.setZoom(-2.0);
+    QVERIFY(std::isfinite(other.zoom()) && other.zoom() > 0.0);
+    primary.alignWith(&other);
+    QVERIFY(std::isfinite(primary.zoom()) && primary.zoom() > 0.0);
+    QVERIFY(std::isfinite(primary.pan().x()) && std::isfinite(primary.pan().y()));
+    other.setZoom(2.0);
+    primary.alignWith(&other);
+    QCOMPARE(primary.zoom(), savedZoom);
+    QCOMPARE(primary.pan(), savedPan);
+
+    ImageView emptyView;
+    emptyView.setSize(QSizeF(320, 240));
+    emptyView.setZoom(3.0);
+    emptyView.alignWith(&other);
+    QCOMPARE(emptyView.zoom(), 3.0);
+    QCOMPARE(emptyView.pan(), QPointF{});
+    primary.alignWith(&emptyView);
+    QCOMPARE(primary.zoom(), savedZoom);
+    QCOMPARE(primary.pan(), savedPan);
+    primary.alignWith(nullptr);
+    primary.alignWith(&primary);
+
+    // zoomAt() rejects NaN/Inf cursor coordinates and factor without poisoning pan_.
+    primary.zoomAt(1.5, (std::numeric_limits<double>::quiet_NaN)(), 100.0);
+    primary.zoomAt(1.5, 100.0, std::numeric_limits<double>::infinity());
+    primary.zoomAt((std::numeric_limits<double>::quiet_NaN)(), 100.0, 100.0);
+    QCOMPARE(primary.zoom(), savedZoom);
+    QCOMPARE(primary.pan(), savedPan);
+    QVERIFY(std::isfinite(primary.pan().x()) && std::isfinite(primary.pan().y()));
+
+    // Swapping view.session synchronously inside pixelChanged during pinAt()
+    // must NOT pin the replacement session.
+    ImageView pickerView;
+    pickerView.setSize(QSizeF(320, 240));
+    pickerView.setSession(sessionA.get());
+    bool swapped = false;
+    QObject::connect(sessionA.get(), &ImageSession::pixelChanged, &pickerView,
+                     [&] {
+                       if (!swapped) {
+                         swapped = true;
+                         pickerView.setSession(sessionB.get());
+                       }
+                     });
+    const QRectF rectA = pickerView.imageRect();
+    QVERIFY(!rectA.isEmpty());
+    QVERIFY(pickerView.pinAt(rectA.center().x(), rectA.center().y()));
+    QVERIFY(swapped);
+    QCOMPARE(pickerView.session(), sessionB.get());
+    QVERIFY(sessionA->sampleLocked());
+    QVERIFY(!sessionB->sampleLocked());
+
+    // Self-destruction inside viewChanged() emitted from itemChange(ItemSceneChange)
+    // must not dereference a freed ImageView in a trailing update() call.
+    struct ProbeView final : ImageView {
+      void triggerSceneChange() {
+        QQuickItem::ItemChangeData data(static_cast<QQuickWindow *>(nullptr));
+        itemChange(QQuickItem::ItemSceneChange, data);
+      }
+    };
+    auto probe = std::make_unique<ProbeView>();
+    QPointer<ImageView> probeGuard(probe.get());
+    probe->setSize(QSizeF(320, 240));
+    QObject::connect(probe.get(), &ImageView::viewChanged, probe.get(), [&] {
+      probe.reset();
+    });
+    probe->triggerSceneChange();
+    QVERIFY(!probeGuard);
+#endif
+  }
+
+  void imagePaneRepeatedOpenGcSoak() {
+#ifdef FORMAVIEW_IMAGE_UI
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString pathA = temp.filePath("soak-a.png");
+    const QString pathB = temp.filePath("soak-b.png");
+    QImage imgA(64, 64, QImage::Format_RGBA8888);
+    imgA.fill(QColor(30, 140, 210, 255));
+    QImage imgB(48, 48, QImage::Format_RGBA8888);
+    imgB.fill(QColor(210, 100, 40, 200));
+    QVERIFY(imgA.save(pathA, "PNG"));
+    QVERIFY(imgB.save(pathB, "PNG"));
+
+    auto *session = qobject_cast<ImageSession *>(desktop_->image());
+    QVERIFY(session);
+    const QPointer<ImageSession> sessionGuard(session);
+    const auto cleanup = qScopeGuard([sessionGuard] {
+      if (sessionGuard)
+        sessionGuard->clear();
+    });
+    QQmlComponent component(engine_.get());
+    component.loadFromModule("FormaView.TestUI", "ImagePane");
+    QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+    for (int i = 0; i < 16; ++i) {
+      std::unique_ptr<QObject> pane(component.createWithInitialProperties(
+          {{"controller", QVariant::fromValue(desktop_.get())}}));
+      QVERIFY(pane);
+      auto *view = pane->findChild<ImageView *>("imageViewport");
+      QVERIFY(view);
+      view->setSize(QSizeF(320, 240));
+      const QString &path = (i % 2 == 0) ? pathA : pathB;
+      session->open(path);
+      QTRY_VERIFY_WITH_TIMEOUT(session->available() && !session->busy() &&
+                                   session->path() == path,
+                               5000);
+      const QRectF rect = view->imageRect();
+      QVERIFY(!rect.isEmpty());
+      const bool picked = view->pick(rect.center().x(), rect.center().y());
+      if (!workflowHeadless())
+        QVERIFY(picked);
+      const double center = (i % 2 == 0) ? 32.0 : 24.0;
+      session->sample(center, center);
+      QTRY_VERIFY_WITH_TIMEOUT(session->pixel().value("valid").toBool(), 5000);
+      pane.reset();
+      if ((i % 4) == 3)
+        session->clear();
+      engine_->collectGarbage();
+      QCoreApplication::processEvents();
+    }
+    session->clear();
+    engine_->collectGarbage();
+    QCoreApplication::processEvents();
+    QVERIFY(!session->available());
 #endif
   }
 
@@ -15929,7 +16601,7 @@ int main(int argc, char **argv) {
   QCoreApplication::setOrganizationName("FormaViewTests");
   QCoreApplication::setApplicationName("Desktop");
   if (workflowHeadless()) {
-    const QSet<QString> allowed{"modelAnimationCapability", "modelAnimationAvailability", "desktopQuickNavigation", "fileViewPreferenceCompatibility", "fileViewModes", "fileViewResetDuringIncubation", "iconAlignment", "quickExportWorkflow", "settingsDirtyLeaveCallbacks", "conversionEditorPlanBinding", "imageJobsCancelAndShutdown", "folderMenuIsolationAndPaths", "folderNavigationInteraction", "imageHistoryBeyondTwoPages", "preparedModelTreesTransferOwnership", "convertOnlyInputsAndFutureFormats", "abcGeometryCachePreview", "abcCurrentFrameExport", "filesPaneSplitterCanBeDraggedAndPersistsWidth", "imageViewSurvivesSessionDestruction"};
+    const QSet<QString> allowed{"modelAnimationCapability", "modelAnimationAvailability", "desktopQuickNavigation", "fileViewPreferenceCompatibility", "fileViewModes", "fileViewResetDuringIncubation", "iconAlignment", "quickExportWorkflow", "settingsDirtyLeaveCallbacks", "conversionEditorPlanBinding", "imageJobsCancelAndShutdown", "folderMenuIsolationAndPaths", "folderNavigationInteraction", "imageHistoryBeyondTwoPages", "preparedModelTreesTransferOwnership", "convertOnlyInputsAndFutureFormats", "abcGeometryCachePreview", "abcCurrentFrameExport", "filesPaneSplitterCanBeDraggedAndPersistsWidth", "imageViewSurvivesSessionDestruction", "imageViewGuardsAndReentrancy", "imagePaneRepeatedOpenGcSoak"};
     auto selected = 0;
     const auto arguments = app.arguments();
     for (auto i = 1; i < arguments.size(); ++i) {

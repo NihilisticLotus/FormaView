@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <utility>
 
 namespace formaview::imaging {
 namespace {
@@ -223,7 +224,7 @@ ImageFile ImageFile::open(const std::filesystem::path &path, Limits limits,
       cancel(stop);
       const auto count =
           std::min<std::size_t>(1024 * 1024, p->bytes.size() - offset);
-      if (!file.read(reinterpret_cast<char *>(p->bytes.data() + offset),
+      if (!file.read(reinterpret_cast<char *>(p->bytes.writable_data() + offset),
                      static_cast<std::streamsize>(count)))
         throw skeletal::Failure(ErrorCode::Io, "Short image read");
       offset += count;
@@ -276,7 +277,7 @@ ImageFile ImageFile::open(const std::filesystem::path &path, Limits limits,
         b.element_count = s.data_window.width * s.data_window.height;
         s.channels.push_back({c.name(), std::move(b)});
       }
-      budget(s.channels.size() <= limits.channels);
+      budget(s.channels.size() <= limits.channels && !s.channels.empty());
       p->desc.subresources.push_back(std::move(s));
     }
     // Alpha and color interpretation may vary by layer/part. No global guess.
@@ -372,12 +373,15 @@ ImageFile ImageFile::open(const std::filesystem::path &path, Limits limits,
           std::max<std::size_t>(1, meta.height >> m), row, slice));
       const auto planes =
           meta.arraySize * std::max<std::size_t>(1, meta.depth >> m);
-      budget(planes <= limits.subresources &&
+      budget(planes > 0 && planes <= limits.subresources &&
              (limits.preview || slice <= limits.decoded_bytes / planes));
-      resident += slice * planes;
+      if (!limits.preview) {
+        const auto level_bytes = slice * planes;
+        budget(level_bytes <= limits.decoded_bytes - resident);
+        resident += level_bytes;
+      }
       count += planes;
-      budget((limits.preview || resident <= limits.decoded_bytes) &&
-             count <= limits.subresources);
+      budget(count <= limits.subresources);
     }
     if (!limits.preview) {
       if (p->tga)
@@ -447,15 +451,19 @@ ImageFile ImageFile::open(const std::filesystem::path &path, Limits limits,
             hr(DirectX::ComputePitch(meta.format, view.width, view.height,
                                      view.rowPitch, view.slicePitch));
             if (p->legacy_expanded) {
-              view.rowPitch = view.width * (p->legacy_bits/8);
+              const auto bpp = p->legacy_bits / 8;
+              budget(bpp > 0 && view.width <= SIZE_MAX / bpp);
+              view.rowPitch = view.width * bpp;
+              budget(view.height == 0 || view.rowPitch <= SIZE_MAX / view.height);
               view.slicePitch = view.rowPitch * view.height;
             }
             if (!p->tga && !p->hdr) {
               if (offset > p->bytes.size() ||
                   view.slicePitch > p->bytes.size() - offset)
                 fail("Truncated DDS surface");
-              view.pixels =
-                  reinterpret_cast<std::uint8_t *>(p->bytes.data() + offset);
+              view.pixels = const_cast<std::uint8_t *>(
+                  reinterpret_cast<const std::uint8_t *>(
+                      std::as_const(p->bytes).data() + offset));
               offset += view.slicePitch;
             }
             p->surfaces.push_back(view);
@@ -492,12 +500,18 @@ ImageSubresource ImageFile::decode(std::size_t index,
     throw skeletal::Failure(ErrorCode::InvalidArgument,
                             "Subresource out of range");
   auto s = impl_->desc.subresources[index];
-  const auto pixels = s.data_window.width * s.data_window.height;
+  const auto window_w = s.data_window.width, window_h = s.data_window.height;
+  budget(window_h == 0 || window_w <= UINT64_MAX / window_h);
+  const auto pixels = window_w * window_h;
   if (impl_->is_exr) {
+    budget(!s.channels.empty());
     std::uint64_t total = 0;
     for (auto &c : s.channels) {
-      total += pixels * scalar_size(c.samples.scalar);
-      budget(total <= impl_->limits.decoded_bytes);
+      const auto stride = scalar_size(c.samples.scalar);
+      budget(pixels <= impl_->limits.decoded_bytes / stride);
+      const auto channel_bytes = pixels * stride;
+      budget(channel_bytes <= impl_->limits.decoded_bytes - total);
+      total += channel_bytes;
     }
     MemoryStream stream(impl_->bytes);
     exr::MultiPartInputFile input(stream, 1);
@@ -534,6 +548,8 @@ ImageSubresource ImageFile::decode(std::size_t index,
   } else {
     const auto idx = impl_->indices[index];
     const auto *native = impl_->dds.GetImage(idx[0], idx[1], idx[2]);
+    if (!native)
+      fail("Missing DDS subresource");
     budget(pixels <= impl_->limits.decoded_bytes / 32 &&
            native->slicePitch <= impl_->limits.decoded_bytes - pixels * 32);
     s.encoded_blocks.resize(native->slicePitch);
@@ -775,7 +791,8 @@ ImageSubresource ImageFile::decode_preview(std::size_t index,
       if (h.type() == exr::TILEDIMAGE) {
         exr::TiledInputPart part(input, static_cast<int>(descriptor.part));
         const auto tw = part.tileXSize(), th = part.tileYSize();
-        budget(std::uint64_t(tw) * th <= 64ULL * 1024 * 1024 / pixelBytes);
+        budget(tw > 0 && th > 0 && pixelBytes > 0 &&
+               std::uint64_t(tw) * th <= 64ULL * 1024 * 1024 / pixelBytes);
         std::uint64_t previousY = UINT64_MAX;
         for (std::uint64_t y = 0; y < oh; ++y) {
           const auto ty = r.sy(y) / th;
@@ -925,12 +942,7 @@ ImageSubresource ImageFile::decode_preview(std::size_t index,
       for (std::uint64_t y = 0; y < height; ++y) {
         cancel(stop);
         const auto sy = top ? y : height - 1 - y;
-        bool wanted = false;
-        for (std::uint64_t py = 0; py < oh; ++py)
-          if (r.sy(py) == sy) {
-            wanted = true;
-            break;
-          }
+        const bool wanted = r.first_y(sy) < r.first_y(sy + 1);
         if (!hdr && type < 9 && !wanted) {
           const auto bytes = w * unsigned(bits / 8);
           if (cursor > length || bytes > length - cursor)
@@ -1165,6 +1177,8 @@ ImageSubresource ImageFile::decode_preview(std::size_t index,
             hr(DirectX::Decompress(encoded, DXGI_FORMAT_R32G32B32A32_FLOAT,
                                    decoded));
             patch = decoded.GetImage(0, 0, 0);
+            if (!patch)
+              fail("DDS block decompression returned no image");
           }
           pixel = patch->pixels + (sy % 4) * patch->rowPitch + (sx % 4) * 16;
         } else

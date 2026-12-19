@@ -1,5 +1,6 @@
 #include "formaview/image_requests.hpp"
 #include "formaview/image_preview.hpp"
+#include "formaview/image_region_statistics.hpp"
 #ifdef FORMAVIEW_MODEL_EXPORT
 #include "formaview/model_export.hpp"
 #endif
@@ -399,7 +400,7 @@ QJsonObject execute_image_request(
     const std::filesystem::path &approved_output) {
   keys(request, {"version", "operation", "input", "output", "options",
                  "conflict", "approval_digest", "acknowledge_losses", "output_tree_root",
-                 "subresource", "offset", "limit", "inventory_only", "x", "y"});
+                 "subresource", "offset", "limit", "inventory_only", "x", "y", "width", "height"});
   if (integer(request, "version", 0) != 1)
     invalid("Request version must be 1");
   const auto operation = string(request, "operation");
@@ -411,16 +412,20 @@ QJsonObject execute_image_request(
     keys(request, {"version", "operation"});
     return image_capabilities();
   }
-  if (operation != "pixel" && (request.contains("x") || request.contains("y")))
+  const bool region = operation == "region";
+  const bool sampling = operation == "pixel" || region;
+  if (!region && (request.contains("width") || request.contains("height")))
+    invalid("Sample dimensions apply only to region statistics");
+  if (!sampling && (request.contains("x") || request.contains("y")))
     invalid("Coordinates apply only to pixel sampling");
   if (operation != "inspect" && request.contains("inventory_only"))
     invalid("Inventory pages apply only to image inspection");
   const bool inventory_only = boolean(request, "inventory_only");
-  if (operation != "inspect" && operation != "pixel" && operation != "preflight" &&
+  if (operation != "inspect" && !sampling && operation != "preflight" &&
       operation != "convert")
     invalid("Unsupported image operation");
 #ifdef FORMAVIEW_MODEL_EXPORT
-  if (operation != "pixel" && model_export::handles(request)) {
+  if (!sampling && model_export::handles(request)) {
     if (inventory_only) invalid("Subresource inventory requires an image");
     skeletal::Limits model_limits;
     model_limits.input_bytes = limits.input_bytes;
@@ -432,7 +437,7 @@ QJsonObject execute_image_request(
   auto lease = InputLease::open(scope, path(string(request, "input")),
                                 limits.input_bytes, stop);
   const auto &input = lease.snapshot();
-  if (operation == "pixel") limits.preview = true;
+  if (sampling) limits.preview = true;
   auto document = ImageDocument::open(input.resolved_path, limits, stop, inventory_only);
   const auto &description = document.description();
   // Preview readers map the already leased file without hashing it a second time.
@@ -440,8 +445,9 @@ QJsonObject execute_image_request(
   if ((!(limits.preview || inventory_only) || !decodedHash.empty()) && decodedHash != input.content_sha256)
     throw skeletal::Failure(ErrorCode::InputChanged,
                             "Decoded source differs from held snapshot");
-  if (operation == "pixel") {
-    keys(request, {"version", "operation", "input", "subresource", "x", "y"});
+  if (sampling) {
+    if (region) keys(request, {"version", "operation", "input", "subresource", "x", "y", "width", "height"});
+    else keys(request, {"version", "operation", "input", "subresource", "x", "y"});
     if (!request.contains("x") || !request.contains("y"))
       invalid("Supply integer pixel coordinates relative to the selected data window");
     const auto x = integer(request, "x", 0), y = integer(request, "y", 0);
@@ -449,6 +455,23 @@ QJsonObject execute_image_request(
     if (index >= description.subresources.size()) invalid("Invalid subresource");
     const auto &bounds = description.subresources[index].data_window;
     if (x >= bounds.width || y >= bounds.height) invalid("Pixel outside selected data window");
+    if (region) {
+      const auto width = integer(request, "width", 0, 256);
+      const auto height = integer(request, "height", 0, 256);
+      if (!width || !height || width > bounds.width - x || height > bounds.height - y)
+        invalid("Supply a rectangle inside the data window with dimensions from 1 to 256");
+      const auto patch = document.decode_preview(index, {x, y, width, height, width, height}, stop);
+      QJsonArray channels;
+      for (const auto &channel : patch.channels) {
+        auto stats = channel_region_statistics(channel, width, 0, 0, width, height);
+        stats["name"] = QString::fromStdString(channel.name);
+        stats["scalar"] = scalar(channel.samples.scalar);
+        channels.append(stats);
+      }
+      return {{"version", 1}, {"input", snapshot(input)}, {"subresource", qint64(index)},
+              {"data_window", window(bounds)}, {"x", qint64(x)}, {"y", qint64(y)},
+              {"width", qint64(width)}, {"height", qint64(height)}, {"channels", channels}};
+    }
     const auto pixel = document.decode_preview(index, {x, y, 1, 1, 1, 1}, stop);
     const auto jsonNumber = [](double v) -> QJsonValue {
       if (std::isfinite(v)) return v;

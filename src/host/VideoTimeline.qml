@@ -8,6 +8,9 @@ Item {
     required property real position
     required property real pointA
     required property real pointB
+    required property var chapters
+    required property var chapterAt
+    required property var chapterName
     required property var formatTime
     signal seekRequested(real seconds)
     signal endpointMoved(string point, real seconds)
@@ -59,6 +62,26 @@ Item {
                 radius: 2
                 color: "#ffa764"
             }
+            Repeater {
+                model: {
+                    const marks = []
+                    if (root.duration <= 0) return marks
+                    for (const chapter of root.chapters) {
+                        const x = Math.round(track.width * chapter.time / root.duration)
+                        if (x > 1 && x < track.width - 1 && (!marks.length || x - marks[marks.length - 1] >= 5))
+                            marks.push(x)
+                    }
+                    return marks
+                }
+                Rectangle {
+                    required property real modelData
+                    objectName: "videoChapterMarker"
+                    x: modelData - 1
+                    width: 2
+                    height: track.height
+                    color: "#25252b"
+                }
+            }
             Rectangle {
                 visible: root.pointA >= 0 && root.pointB > root.pointA
                 x: parent.width * root.pointA / scrub.to
@@ -88,18 +111,25 @@ Item {
         z: 2
         x: Math.min(root.width - width, Math.max(0, (scrub.pressed ? scrub.handle.x + scrub.handle.width / 2 : hover.point.position.x) - width / 2))
         y: -height - 2
-        width: hoverTime.implicitWidth + 14
+        width: Math.min(root.width, hoverTime.implicitWidth + 14)
         height: hoverTime.implicitHeight + 8
         radius: 5
         color: "#ed202228"
         border.color: Theme.line
         Label {
             id: hoverTime
+            objectName: "videoTimelineTooltipText"
+            readonly property real seconds: scrub.pressed ? scrub.value :
+                Math.max(0, Math.min(1, (hover.point.position.x - track.x) / Math.max(1, track.width))) * root.duration
+            readonly property int chapter: tooltip.visible && root.chapters.length ? root.chapterAt(seconds) : -1
             anchors.centerIn: parent
+            width: Math.max(0, tooltip.width - 14)
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
             font.family: "Consolas"
-            color: Theme.text
-            text: root.formatTime(scrub.pressed ? scrub.value :
-                Math.max(0, Math.min(1, (hover.point.position.x - track.x) / Math.max(1, track.width))) * root.duration)
+            color: "#f5f5f7"
+            text: root.formatTime(seconds) + (chapter >= 0 && chapter < root.chapters.length
+                    ? "  ·  " + root.chapterName(root.chapters[chapter], chapter) : "")
         }
     }
     Repeater {

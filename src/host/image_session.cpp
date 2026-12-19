@@ -4,6 +4,7 @@
 #include "formaview/image_batch.hpp"
 #include "formaview/image_path.hpp"
 #include "formaview/image_preview.hpp"
+#include "formaview/image_region_statistics.hpp"
 #include "formaview/gif_decoder.hpp"
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -80,6 +81,14 @@ QString scalarName(ScalarType s) {
   }
   return {};
 }
+// Clip the neighbourhood to this data window, including when displaying tiled copies.
+QRect sampleRect(int x, int y, int width, int height, int size) {
+  const auto r = size / 2;
+  const int left = std::max(0, x - r), top = std::max(0, y - r);
+  return {left, top, x - left + 1 + std::min(r, width - x - 1),
+                     y - top + 1 + std::min(r, height - y - 1)};
+}
+
 QString number(double v) {
   if (std::isnan(v))
     return "NaN";
@@ -207,18 +216,20 @@ struct ImageSession::SampleRequest {
   QString path;
   QString sourceStamp;
   int index{};
-  double localX{};
-  double localY{};
-  double x{};
-  double y{};
-  int tileX{};
-  int tileY{};
+  QRect rect;
+  formaview::ImageWindow logical;
+  double x{}, y{};
+  int tileX{}, tileY{};
+  int size{1};
   bool sameTarget(const SampleRequest &other) const {
     return generation == other.generation && path == other.path &&
            sourceStamp == other.sourceStamp && index == other.index &&
-           std::floor(localX) == std::floor(other.localX) &&
-           std::floor(localY) == std::floor(other.localY) && x == other.x &&
-           y == other.y && tileX == other.tileX && tileY == other.tileY;
+           rect == other.rect && logical.x == other.logical.x &&
+           logical.y == other.logical.y &&
+           logical.width == other.logical.width &&
+           logical.height == other.logical.height && x == other.x &&
+           y == other.y && tileX == other.tileX && tileY == other.tileY &&
+           size == other.size;
   }
 };
 struct ImageSession::PendingSample {
@@ -450,7 +461,6 @@ void ImageSession::load(const QString &path, int index, QStringList mapping,
   if (!preserveSample) {
     ++contentGeneration_;
     ++sampleSequence_;
-    samplePinRequested_ = false;
     cancelPendingSamples();
   }
   for (const auto &job : pending_)
@@ -465,7 +475,7 @@ void ImageSession::load(const QString &path, int index, QStringList mapping,
   error_.clear();
   if (!preserveSample) {
     pixel_.clear();
-    samplePinned_ = false;
+    sampleLocked_ = false;
   }
   auto result = std::make_shared<std::shared_ptr<const ImagePixels>>();
   auto request = TaskRequest{};
@@ -479,15 +489,16 @@ void ImageSession::load(const QString &path, int index, QStringList mapping,
       const auto file = QFileInfo(path);
       if (!file.exists() || !file.isFile())
         throw skeletal::Failure(ErrorCode::Io, "Image file is unavailable");
-#ifdef Q_OS_WIN
-      const ImageReadLease lease(path);
-#endif
-      const auto stamp = fileStamp(path, stop);
-      // A replaced file needs a fresh overview, never old overview + new detail.
-      if (!region.isEmpty() && stamp != baseStamp)
-        region = {};
+      const auto requestedRegion = region;
       if (QFileInfo(path).suffix().compare("gif", Qt::CaseInsensitive) == 0) {
         const auto admission = ImageAdmission(true, stop);
+#ifdef Q_OS_WIN
+        const ImageReadLease lease(path);
+#endif
+        const auto stamp = fileStamp(path, stop);
+        // A replaced file needs a fresh overview, never old overview + new detail.
+        if (!region.isEmpty() && stamp != baseStamp)
+          region = {};
         cache->document.reset();
         cache->documentKey.clear();
         const auto key = path + '\n' + stamp +
@@ -519,28 +530,59 @@ void ImageSession::load(const QString &path, int index, QStringList mapping,
         *result = std::move(gifResult);
         return TaskResult{};
       }
-      cache->gifReader.reset();
-      cache->gifKey.clear();
-      const auto key =
-          path + '\n' + stamp + '\n' + QString::number(index) + '\n' +
-          QString("%1,%2,%3,%4,%5,%6\n")
-              .arg(region.x())
-              .arg(region.y())
-              .arg(region.width())
-              .arg(region.height())
-              .arg(target.width())
-              .arg(target.height()) +
-          QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(mapping))
-                                .toJson(QJsonDocument::Compact));
-      for (auto it = cache->entries.begin(); it != cache->entries.end(); ++it)
-        if (it->key == key) {
-          *result = it->pixels;
-          std::rotate(cache->entries.begin(), it, std::next(it));
-          return TaskResult{};
-        }
-      const auto documentKey = path + '\n' + stamp;
+      const auto makeKey = [&](const QString &currentStamp, const QRect &currentRegion) {
+        return path + '\n' + currentStamp + '\n' + QString::number(index) + '\n' +
+               QString("%1,%2,%3,%4,%5,%6\n")
+                   .arg(currentRegion.x())
+                   .arg(currentRegion.y())
+                   .arg(currentRegion.width())
+                   .arg(currentRegion.height())
+                   .arg(target.width())
+                   .arg(target.height()) +
+               QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(mapping))
+                                     .toJson(QJsonDocument::Compact));
+      };
+      const auto findCached = [&](const QString &cacheKey) {
+        for (auto it = cache->entries.begin(); it != cache->entries.end(); ++it)
+          if (it->key == cacheKey) {
+            *result = it->pixels;
+            std::rotate(cache->entries.begin(), it, std::next(it));
+            return true;
+          }
+        return false;
+      };
+#ifdef Q_OS_WIN
+      std::optional<ImageReadLease> lease;
+      lease.emplace(path);
+#endif
+      auto stamp = fileStamp(path, stop);
+      // A replaced file needs a fresh overview, never old overview + new detail.
+      if (!region.isEmpty() && stamp != baseStamp)
+        region = {};
+      auto key = makeKey(stamp, region);
+      if (findCached(key))
+        return TaskResult{};
+#ifdef Q_OS_WIN
+      // Release the read-only file lease before waiting on the process-wide gate
+      // so external writers are never blocked behind a queued batch decode.
+      lease.reset();
+#endif
       // A validated cache hit uses no decoder and must not queue behind a batch encode.
       const auto admission = ImageAdmission(true, stop);
+#ifdef Q_OS_WIN
+      lease.emplace(path);
+#endif
+      const auto currentStamp = fileStamp(path, stop);
+      if (currentStamp != stamp) {
+        stamp = currentStamp;
+        region = (!requestedRegion.isEmpty() && stamp != baseStamp) ? QRect{} : requestedRegion;
+        key = makeKey(stamp, region);
+        if (findCached(key))
+          return TaskResult{};
+      }
+      cache->gifReader.reset();
+      cache->gifKey.clear();
+      const auto documentKey = path + '\n' + stamp;
       auto opened = cache->documentKey == documentKey ? cache->document : nullptr;
       if (!opened) {
         opened = std::make_shared<ImageDocument>(
@@ -901,6 +943,10 @@ ImageSession::PollSignals ImageSession::pollOnce() {
       if (job->preserveSample) {
         previewRegion_ = {};
         previewTarget_ = QSize(2048, 2048);
+        if (sampleLocked_) {
+          sampleLocked_ = false;
+          emitFlags.pixel = true;
+        }
       }
       error_ = text(state.result->error->message);
       playing_ = false;
@@ -916,10 +962,11 @@ ImageSession::PollSignals ImageSession::pollOnce() {
                loaded->info.value("sourceStamp"))) {
         ++contentGeneration_;
         ++sampleSequence_;
-        samplePinRequested_ = false;
         cancelPendingSamples();
+        previewRegion_ = {};
+        previewTarget_ = QSize(2048, 2048);
         pixel_.clear();
-        samplePinned_ = false;
+        sampleLocked_ = false;
         emitFlags.pixel = true;
       }
       pixels_ = loaded;
@@ -977,6 +1024,10 @@ ImageSession::PollSignals ImageSession::pollOnce() {
       if (job->preserveSample) {
         previewRegion_ = {};
         previewTarget_ = QSize(2048, 2048);
+        if (sampleLocked_) {
+          sampleLocked_ = false;
+          emitFlags.pixel = true;
+        }
       }
       error_ = QStringLiteral("Image decoding returned no pixels");
       playing_ = false;
@@ -989,8 +1040,8 @@ ImageSession::PollSignals ImageSession::pollOnce() {
 
   const auto sampleMatchesCurrent = [&](const SampleRequest &req) {
     return req.generation == contentGeneration_ &&
-           req.sequence == sampleSequence_ && pixels_ && !busy() &&
-           error_.isEmpty() && req.path == pixels_->path &&
+           req.sequence == sampleSequence_ && req.size == sampleSize_ &&
+           pixels_ && !busy() && error_.isEmpty() && req.path == pixels_->path &&
            req.sourceStamp == pixels_->info.value("sourceStamp").toString() &&
            req.index == (animated() ? frame_ : selected_);
   };
@@ -1001,14 +1052,9 @@ ImageSession::PollSignals ImageSession::pollOnce() {
           *completedSample->result) {
         applySample(req.x, req.y, req.tileX, req.tileY,
                     *completedSample->result);
-        if (samplePinRequested_) {
-          samplePinRequested_ = false;
-          samplePinned_ = pixel_.value("valid").toBool() && !busy();
-        }
         emitFlags.pixel = true;
-      } else if (samplePinRequested_ || samplePinned_) {
-        samplePinRequested_ = false;
-        samplePinned_ = false;
+      } else if (sampleLocked_) {
+        sampleLocked_ = false;
         emitFlags.pixel = true;
       }
     }
@@ -1019,9 +1065,8 @@ ImageSession::PollSignals ImageSession::pollOnce() {
     const auto nextReq = *queuedSample_;
     queuedSample_.reset();
     if (sampleMatchesCurrent(nextReq)) {
-      if (!submitSample(nextReq) && (samplePinRequested_ || samplePinned_)) {
-        samplePinRequested_ = false;
-        samplePinned_ = false;
+      if (!submitSample(nextReq) && sampleLocked_) {
+        sampleLocked_ = false;
         emitFlags.pixel = true;
       }
     }
@@ -1042,7 +1087,6 @@ void ImageSession::clear() {
   QPointer<ImageSession> self(this);
   ++contentGeneration_;
   ++sampleSequence_;
-  samplePinRequested_ = false;
   cancelPendingSamples();
   cancelExport();
   ++generation_;
@@ -1060,7 +1104,7 @@ void ImageSession::clear() {
   error_.clear();
   requested_.clear();
   pixel_.clear();
-  samplePinned_ = false;
+  sampleLocked_ = false;
   playing_ = false;
   playbackTimer_.stop();
   frame_ = 0;
@@ -1143,9 +1187,8 @@ bool ImageSession::submitSample(const SampleRequest &req) {
   TaskRequest taskRequest;
   taskRequest.priority = Priority::Foreground;
   const auto cache = cache_;
-  taskRequest.work = [cache, path = req.path, index = req.index,
-                      localX = req.localX, localY = req.localY,
-                      expected = req.sourceStamp, x = req.x, y = req.y,
+  taskRequest.work = [cache, path = req.path, index = req.index, rect = req.rect,
+                      logical = req.logical, expected = req.sourceStamp,
                       result](std::stop_token stop) {
     TaskResult r;
     try {
@@ -1158,10 +1201,7 @@ bool ImageSession::submitSample(const SampleRequest &req) {
                                 "Image changed; reopen it before sampling");
       std::shared_ptr<ImagePixels> p;
       if (QFileInfo(path).suffix().compare("gif", Qt::CaseInsensitive) == 0) {
-        formaview::imaging::GifDecoder reader(
-            path, stop,
-            QRect(int(std::floor(localX)), int(std::floor(localY)), 1, 1),
-            QSize(1, 1));
+        formaview::imaging::GifDecoder reader(path, stop, rect, rect.size());
         int next = 0;
         p = gifPixels(reader, next, path, index, 0, stop);
       } else {
@@ -1180,14 +1220,15 @@ bool ImageSession::submitSample(const SampleRequest &req) {
           }
         }
         p = std::make_shared<ImagePixels>();
-        p->source =
-            opened->decode_preview(static_cast<std::size_t>(index),
-                                   {quint64(std::floor(localX)),
-                                    quint64(std::floor(localY)), 1, 1, 1, 1},
-                                   stop);
+        p->source = opened->decode_preview(
+            static_cast<std::size_t>(index),
+            {quint64(rect.x()), quint64(rect.y()), quint64(rect.width()),
+             quint64(rect.height()), quint64(rect.width()),
+             quint64(rect.height())},
+            stop);
       }
-      p->source.data_window.x = int(std::floor(x));
-      p->source.data_window.y = int(std::floor(y));
+      p->source.data_window.x = logical.x + rect.x();
+      p->source.data_window.y = logical.y + rect.y();
       if (fileStamp(path, stop) != expected)
         throw skeletal::Failure(ErrorCode::InputChanged,
                                 "Image changed during sampling");
@@ -1208,17 +1249,47 @@ bool ImageSession::submitSample(const SampleRequest &req) {
   return true;
 }
 void ImageSession::setSamplePinned(bool pinned) {
-  if (hasPendingSample() && pinned) {
-    samplePinRequested_ = true;
+  pinned = pinned && !busy() &&
+           (pixel_.value("valid").toBool() || hasPendingSample());
+  if (sampleLocked_ == pinned)
     return;
-  }
-  samplePinRequested_ = false;
-  pinned = pinned && pixel_.value("valid").toBool() && !busy();
-  if (samplePinned_ == pinned)
-    return;
-  samplePinned_ = pinned;
+  sampleLocked_ = pinned;
   emit pixelChanged();
 }
+void ImageSession::setSampleSize(int size) {
+  if (size == sampleSize_ || (size != 1 && size != 3 && size != 5))
+    return;
+  QPointer<ImageSession> self(this);
+  const auto gen = contentGeneration_;
+  const auto seq = sampleSequence_;
+  const bool hadPending = !busy() && hasPendingSample();
+  double x = pixel_.value("x").toDouble();
+  double y = pixel_.value("y").toDouble();
+  int tileX = pixel_.value("tileX").toInt();
+  int tileY = pixel_.value("tileY").toInt();
+  const bool hadValid = pixel_.value("valid").toBool();
+  if (queuedSample_ && queuedSample_->generation == contentGeneration_ &&
+      queuedSample_->sequence == sampleSequence_) {
+    x = queuedSample_->x;
+    y = queuedSample_->y;
+    tileX = queuedSample_->tileX;
+    tileY = queuedSample_->tileY;
+  } else if (activeSample_ &&
+             activeSample_->request.generation == contentGeneration_ &&
+             activeSample_->request.sequence == sampleSequence_) {
+    x = activeSample_->request.x;
+    y = activeSample_->request.y;
+    tileX = activeSample_->request.tileX;
+    tileY = activeSample_->request.tileY;
+  }
+  sampleSize_ = size;
+  emit sampleSizeChanged();
+  if (!self || contentGeneration_ != gen || sampleSequence_ != seq)
+    return;
+  if (hadValid || hadPending)
+    sample(x, y, tileX, tileY);
+}
+
 void ImageSession::sample(double x, double y, int tileX, int tileY) {
   if (!pixels_ || busy() || !error_.isEmpty() || !std::isfinite(x) ||
       !std::isfinite(y)) {
@@ -1228,9 +1299,8 @@ void ImageSession::sample(double x, double y, int tileX, int tileY) {
               {"tileX", tileX},
               {"tileY", tileY}};
     ++sampleSequence_;
-    samplePinRequested_ = false;
     cancelPendingSamples();
-    samplePinned_ = false;
+    sampleLocked_ = false;
     emit pixelChanged();
     return;
   }
@@ -1250,23 +1320,26 @@ void ImageSession::sample(double x, double y, int tileX, int tileY) {
                 {"tileX", tileX},
                 {"tileY", tileY}};
       ++sampleSequence_;
-      samplePinRequested_ = false;
       cancelPendingSamples();
-      samplePinned_ = false;
+      sampleLocked_ = false;
       emit pixelChanged();
       return;
     }
+    const auto rect = sampleRect(int(localX), int(localY),
+                                 pixels_->previewFull.width(),
+                                 pixels_->previewFull.height(), sampleSize_);
     SampleRequest req;
     req.generation = contentGeneration_;
     req.path = pixels_->path;
     req.sourceStamp = pixels_->info.value("sourceStamp").toString();
     req.index = animated() ? frame_ : selected_;
-    req.localX = localX;
-    req.localY = localY;
+    req.rect = rect;
+    req.logical = logical;
     req.x = x;
     req.y = y;
     req.tileX = tileX;
     req.tileY = tileY;
+    req.size = sampleSize_;
     if (activeSample_ && !queuedSample_ &&
         activeSample_->request.sameTarget(req) &&
         activeSample_->request.sequence == sampleSequence_ &&
@@ -1280,11 +1353,10 @@ void ImageSession::sample(double x, double y, int tileX, int tileY) {
               {"tileX", tileX},
               {"tileY", tileY}};
     req.sequence = ++sampleSequence_;
-    samplePinRequested_ = false;
     cancelPendingSamples();
     if (!activeSample_) {
       if (!submitSample(req))
-        samplePinned_ = false;
+        sampleLocked_ = false;
     } else {
       // Keep at most one active sample task in the scheduler; rapid pointer
       // movement coalesces onto the single latest queued request.
@@ -1295,7 +1367,6 @@ void ImageSession::sample(double x, double y, int tileX, int tileY) {
     return;
   }
   ++sampleSequence_;
-  samplePinRequested_ = false;
   cancelPendingSamples();
   applySample(x, y, tileX, tileY, pixels_);
   emit pixelChanged();
@@ -1306,7 +1377,7 @@ void ImageSession::applySample(
   pixel_ = {
       {"valid", false}, {"x", x}, {"y", y}, {"tileX", tileX}, {"tileY", tileY}};
   if (!pixels_ || !sourcePixels) {
-    samplePinned_ = false;
+    sampleLocked_ = false;
     return;
   }
   const auto &s = sourcePixels->source;
@@ -1316,7 +1387,7 @@ void ImageSession::applySample(
              py = std::floor(y) - static_cast<double>(logical.y);
   if (px < 0 || py < 0 || px >= s.data_window.width ||
       py >= s.data_window.height) {
-    samplePinned_ = false;
+    sampleLocked_ = false;
     return;
   }
   const auto i = static_cast<std::size_t>(py) * s.data_window.width +
@@ -1328,6 +1399,25 @@ void ImageSession::applySample(
                     {"type", scalarName(c.samples.scalar)},
                     {"source", number(value(c, i))},
                     {"interpreted", number(interpreted_value(c, i))}});
+  if (sampleSize_ > 1) {
+    const auto rect = sampleRect(int(px), int(py), int(s.data_window.width),
+                                 int(s.data_window.height), sampleSize_);
+    QVariantList channels;
+    for (const auto &channel : s.channels) {
+      auto stats =
+          channel_region_statistics(channel, s.data_window.width, rect.x(),
+                                    rect.y(), rect.width(), rect.height())
+              .toVariantMap();
+      stats["name"] = text(channel.name);
+      channels.append(stats);
+    }
+    pixel_["region"] = QVariantMap{{"x", qint64(logical.x + rect.x())},
+                                   {"y", qint64(logical.y + rect.y())},
+                                   {"width", rect.width()},
+                                   {"height", rect.height()},
+                                   {"requestedSize", sampleSize_},
+                                   {"channels", channels}};
+  }
   std::array<double, 4> v{0, 0, 0, 1};
   for (std::size_t c = 0; c < 4; ++c) {
     const int mapped = pixels_->mapping[c];
@@ -1379,17 +1469,24 @@ void ImageSession::seekFrame(int frame) {
 }
 
 void ImageSession::stepFrame(int frames) {
-  if (!animated() || frames == 0)
+  if (!animated() || frames == 0 || !pixels_)
     return;
   QPointer<ImageSession> self(this);
+  const auto from =
+      busy_ && !pending_.empty() && pending_.back()->generation == generation_
+          ? pending_.back()->index
+          : frame_;
+  const int target = static_cast<int>(
+      std::clamp<qint64>(qint64(from) + frames, 0, frameCount_ - 1));
+  const auto gen = generation_;
+  const auto contentGen = contentGeneration_;
   playing_ = false;
   playbackTimer_.stop();
   emit animationChanged();
-  if (!self || !animated())
+  if (!self || generation_ != gen || contentGeneration_ != contentGen ||
+      !animated() || !pixels_)
     return;
-  const auto from = busy_ && !pending_.empty() && pending_.back()->generation == generation_
-                        ? pending_.back()->index : frame_;
-  seekFrame(static_cast<int>(std::clamp<qint64>(qint64(from) + frames, 0, frameCount_ - 1)));
+  seekFrame(target);
 }
 
 void ImageSession::togglePlay() {

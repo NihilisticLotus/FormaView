@@ -54,14 +54,23 @@ int main(int argc, char **argv) {
         }
       }
       QByteArray response;
-      socket.setReadBufferSize(4 * 1024 * 1024 + 1);
-      while (!response.contains('\n')) {
+      constexpr qsizetype maxPayloadBytes = 4 * 1024 * 1024;
+      socket.setReadBufferSize(maxPayloadBytes + 2);
+      bool complete = false;
+      while (!complete) {
         if (!socket.bytesAvailable() && !socket.waitForReadyRead(300000) &&
             !socket.bytesAvailable())
           throw formaview::skeletal::Failure(formaview::ErrorCode::Io,
                                              "Service response interrupted");
-        response += socket.readAll();
-        if (response.size() > 4 * 1024 * 1024)
+        const auto block = socket.read(64 * 1024);
+        response += block;
+        complete = block.contains('\n');
+        auto payloadSize = response.size();
+        if (response.endsWith("\r\n"))
+          payloadSize -= 2;
+        else if (response.endsWith('\n') || (!complete && response.endsWith('\r')))
+          --payloadSize; // A final CR may be the first byte of a split CRLF.
+        if (payloadSize > maxPayloadBytes)
           throw formaview::skeletal::Failure(
               formaview::ErrorCode::ResourceLimit,
               "Service response exceeds four MiB");

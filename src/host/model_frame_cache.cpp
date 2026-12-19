@@ -38,14 +38,24 @@ QByteArray ModelSession::stateKey(const ModelRenderState &state) const {
   if (document_ && document_->geometryCache)
     stream << static_cast<quint64>(document_->cacheSample);
   for (std::size_t i = 0; i < state.bindings.size(); ++i) {
-    stream << state.bindings[i] << state.uvs[i];
-    const auto &item = state.classes[i];
-    stream << item.group << item.level << item.collision << state.visible[i];
-    stream << static_cast<quint64>(state.textures[i].size());
-    for (const auto &[slot, link] : state.textures[i])
-      stream << slot << link.uv << link.path
-             << static_cast<quint64>(
-                    reinterpret_cast<std::uintptr_t>(link.pixels.get()));
+    stream << state.bindings[i]
+           << (i < state.uvs.size() ? state.uvs[i] : 0);
+    if (i < state.classes.size()) {
+      const auto &item = state.classes[i];
+      stream << item.group << item.level << item.collision;
+    } else {
+      stream << QString{} << 0 << false;
+    }
+    stream << (i < state.visible.size() ? state.visible[i] : true);
+    if (i < state.textures.size()) {
+      stream << static_cast<quint64>(state.textures[i].size());
+      for (const auto &[slot, link] : state.textures[i])
+        stream << slot << link.uv << link.path
+               << static_cast<quint64>(
+                      reinterpret_cast<std::uintptr_t>(link.pixels.get()));
+    } else {
+      stream << quint64{0};
+    }
   }
   for (const auto &[group, level] : state.levels)
     stream << group << level;
@@ -60,11 +70,16 @@ QByteArray ModelSession::gpuStateKey(const ModelRenderState &state) const {
   QDataStream stream(&bytes, QIODevice::WriteOnly);
   stream << QByteArrayLiteral("N") << state.mode;
   for (std::size_t i = 0; i < state.uvs.size(); ++i) {
-    stream << state.uvs[i] << state.classes[i].collision;
-    stream << static_cast<quint64>(state.textures[i].size());
-    for (const auto &[slot, link] : state.textures[i])
-      stream << slot << link.uv << link.path
-             << static_cast<quint64>(reinterpret_cast<std::uintptr_t>(link.pixels.get()));
+    stream << state.uvs[i]
+           << (i < state.classes.size() ? state.classes[i].collision : false);
+    if (i < state.textures.size()) {
+      stream << static_cast<quint64>(state.textures[i].size());
+      for (const auto &[slot, link] : state.textures[i])
+        stream << slot << link.uv << link.path
+               << static_cast<quint64>(reinterpret_cast<std::uintptr_t>(link.pixels.get()));
+    } else {
+      stream << quint64{0};
+    }
   }
   return bytes;
 }
@@ -86,7 +101,9 @@ void ModelSession::cacheFrame() {
             (frame->vertices.capacity() + frame->guides.capacity()) *
                 sizeof(formaview::render::Vertex) +
             frame->draws.capacity() * sizeof(formaview::render::DrawRange) +
-            frame->rgba.capacity() * sizeof(float) +
+            (frame->rgba.capacity() + frame->palette.capacity()) * sizeof(float) +
+            frame->worlds.capacity() * sizeof(formaview::Matrix4) +
+            frame->sourceCorners.capacity() * sizeof(std::array<std::uint32_t, 2>) +
             frame->deformation.capacity() * sizeof(formaview::render::DeformedVertex) +
             frame->streamSignature.capacity());
         // Charge shared static ABC data conservatively to every cached frame.
@@ -96,7 +113,8 @@ void ModelSession::cacheFrame() {
                   base->draws.capacity()*sizeof(formaview::render::DrawRange) +
                   base->rgba.capacity()*sizeof(float);
         for (const auto &texture : frame->textures)
-          size += texture->rgba.capacity() * sizeof(float);
+          if (texture)
+            size += texture->rgba.capacity() * sizeof(float);
         return size;
       };
   const auto size = bytes(frames_.model) + bytes(frames_.uv);

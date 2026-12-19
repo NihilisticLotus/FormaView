@@ -3,6 +3,7 @@
 #include "image_jobs.hpp"
 #include "image_session.hpp"
 #include "video_session.hpp"
+#include "video_contact_sheet.hpp"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -23,9 +24,15 @@
 #include <QUuid>
 #include <QWinEventNotifier>
 #include <windows.h>
+#include <atomic>
 #include <cmath>
-#include <future>
+#include <exception>
+#include <limits>
 #include <map>
+#include <mutex>
+#include <stop_token>
+#include <thread>
+#include <utility>
 #include <iostream>
 
 namespace {
@@ -56,6 +63,69 @@ double numeric(const QJsonObject &r, const char *field) {
           ErrorCode::InvalidArgument, "A finite numeric value is required");
   return r[field].toDouble();
 }
+int strictInt(const QJsonObject &r, const char *field) {
+  const auto v = numeric(r, field);
+  require(std::floor(v) == v && v >= (std::numeric_limits<int>::min)() &&
+              v <= (std::numeric_limits<int>::max)(),
+          ErrorCode::InvalidArgument, "An integer value is required");
+  return static_cast<int>(v);
+}
+struct BackgroundJob {
+  struct State {
+    std::mutex mutex;
+    std::atomic<bool> done{false};
+    std::stop_source stop;
+    std::optional<QJsonObject> value;
+    std::exception_ptr error;
+  };
+  std::shared_ptr<State> state = std::make_shared<State>();
+  std::thread thread;
+
+  template <typename Fn>
+  explicit BackgroundJob(Fn &&fn) {
+    thread = std::thread([s = state, work = std::forward<Fn>(fn)]() mutable {
+      try {
+        auto result = work(s->stop.get_token());
+        const std::lock_guard lock(s->mutex);
+        s->value.emplace(std::move(result));
+      } catch (...) {
+        const std::lock_guard lock(s->mutex);
+        s->error = std::current_exception();
+      }
+      s->done.store(true, std::memory_order_release);
+    });
+  }
+  ~BackgroundJob() { cancel(); }
+  BackgroundJob(const BackgroundJob &) = delete;
+  BackgroundJob &operator=(const BackgroundJob &) = delete;
+
+  std::optional<QJsonObject> takeIfReady() {
+    if (!state->done.load(std::memory_order_acquire))
+      return std::nullopt;
+    if (thread.joinable())
+      thread.join();
+    std::optional<QJsonObject> result;
+    std::exception_ptr error;
+    {
+      const std::lock_guard lock(state->mutex);
+      error = std::exchange(state->error, nullptr);
+      result = std::exchange(state->value, std::nullopt);
+    }
+    if (error)
+      std::rethrow_exception(error);
+    return result;
+  }
+
+  void cancel() {
+    state->stop.request_stop();
+    if (!thread.joinable())
+      return;
+    if (state->done.load(std::memory_order_acquire))
+      thread.join();
+    else
+      thread.detach();
+  }
+};
 double position(const QVariantMap &state) {
   return state.value("visible-time", state.value("time-pos", -1)).toDouble();
 }
@@ -88,7 +158,7 @@ QVariantMap selectedTrack(const QVariantMap &s, const QString &type) {
 class Session final : public QObject {
   Desktop &desktop;
   QPointer<QQuickWindow> window;
-  VideoSession *background;
+  QPointer<VideoSession> background;
   AccessScope scope;
   QString assetId, path, kind;
   quint64 revision = 0;
@@ -96,11 +166,21 @@ class Session final : public QObject {
   std::map<QString, InputIdentityLease> subtitles;
   QTimer timer;
   QElapsedTimer clock;
+  int timeoutMs = 15000;
   Reply reply;
   std::function<Result()> poll;
+  std::shared_ptr<BackgroundJob> activeJob;
+
+  void cancelActive() {
+    if (activeJob) {
+      activeJob->cancel();
+      activeJob.reset();
+    }
+  }
 
   VideoSession *video() const {
-    return background ? background : window ? window->findChild<VideoSession *>("videoSession") : nullptr;
+    return background ? background.data()
+                      : (window ? window->findChild<VideoSession *>("videoSession") : nullptr);
   }
   QJsonObject state() const {
     QJsonObject result{{"asset_id", assetId}, {"kind", kind}, {"path", path},
@@ -115,11 +195,18 @@ class Session final : public QObject {
       result["volume"] = s.value("volume").toDouble();
       result["muted"] = s.value("mute").toBool();
       result["subtitles_visible"] = s.value("sub-visibility").toBool();
+      result["audio_delay_ms"] = qRound64(s.value("audio-delay").toDouble() * 1000);
       result["subtitle_delay_ms"] = qRound64(s.value("sub-delay").toDouble() * 1000);
       result["repeat_file"] = s.value("loop-file").toString() == "inf";
-      result["chapter"] = s.value("chapter", -1).toInt();
+      const auto chapters = video()->chapters();
+      const int chapter = video()->chapterAt(position(s));
+      const auto entry = chapters.value(chapter).toMap();
+      result["chapter"] = chapter;
+      result["chapter_count"] = static_cast<int>(chapters.size());
+      result["chapter_title"] = QJsonValue::fromVariant(entry.value("title"));
+      result["chapter_start"] = QJsonValue::fromVariant(entry.value("time"));
       result["indexed"] = s.value("indexed-review").toBool();
-      result["filters"] = filterValues(s, background);
+      result["filters"] = filterValues(s, !background.isNull());
       result["loop_a"] = loopTime(s, "ab-loop-a");
       result["loop_b"] = loopTime(s, "ab-loop-b");
       result["audio_id"] = selectedTrack(s, "audio").value("id", 0).toInt();
@@ -226,13 +313,14 @@ class Session final : public QObject {
     Result result;
     try {
       result = poll();
-      if (!result && clock.elapsed() >= 15000)
+      if (!result && clock.elapsed() >= timeoutMs)
         result = failure(ErrorCode::Cancelled, "Timed out waiting for the player or asset");
     } catch (const skeletal::Failure &e) { result = image_error_json(e); }
       catch (const std::exception &e) { result = failure(ErrorCode::Io, e.what()); }
     if (!result) return;
     timer.stop();
     poll = {};
+    cancelActive();
     auto done = std::move(reply);
     done(*result);
   }
@@ -263,7 +351,7 @@ class Session final : public QObject {
         if (!v || v->source() != path) return {};
         require(v->error().isEmpty(), ErrorCode::Io, qPrintable(v->error()));
         const auto s = v->status();
-        if (s.value("video-params").toMap().isEmpty() || !s.contains("time-pos") ||
+        if (!s.value("frame-ready").toBool() || s.value("video-params").toMap().isEmpty() || !s.contains("time-pos") ||
             !s.contains("pause") || s.value("duration").toDouble() <= 0) return {};
         if (paused && s.value("pause").toBool() != *paused) {
           if (!pauseRequested) v->setOption("pause", *paused ? "yes" : "no");
@@ -305,20 +393,20 @@ class Session final : public QObject {
     connect(v, &VideoSession::screenshotFailed, guard.get(), [dir, error](const QString &file, const QString &reason) {
       if (QFileInfo(file).absolutePath() == dir->path()) *error = reason;
     });
+    connect(v, &VideoSession::errorChanged, guard.get(), [v = QPointer<VideoSession>(v), error] {
+      if (v && !v->error().isEmpty()) *error = v->error();
+    });
     if (target) {
-      connect(v, &VideoSession::errorChanged, guard.get(), [v, error] {
-        if (!v->error().isEmpty()) *error = v->error();
-      });
       if (!v->status().value("pause").toBool()) v->setOption("pause", "yes");
     }
-    auto worker = std::make_shared<std::future<QJsonObject>>();
-    poll = [this, v = QPointer<VideoSession>(v), saved, error, dir, guard, output, snapshot, worker, target,
+    auto job = std::make_shared<std::shared_ptr<BackgroundJob>>();
+    poll = [this, v = QPointer<VideoSession>(v), saved, error, dir, guard, output, snapshot, job, target,
             subtitles = r["subtitles"].toBool(), navigation = std::optional<quint64>{},
             shotRequested = false, settled = -1.]() mutable -> Result {
       current();
       require(v && video() == v, ErrorCode::InputChanged, "Player changed during capture");
       require(error->isEmpty(), ErrorCode::Io, qPrintable(*error));
-      if (target && !worker->valid()) {
+      if (target && !*job) {
         const auto status = v->status();
         if (!navigation) {
           if (!status.value("pause").toBool()) return {};
@@ -342,34 +430,112 @@ class Session final : public QObject {
         v->screenshot(QUrl::fromLocalFile(dir->path()), subtitles);
       }
       if (saved->isEmpty()) return {};
-      if (!worker->valid()) {
-        *worker = std::async(std::launch::async, [s = scope, file = *saved, dir, output, snapshot] {
+      if (!*job) {
+        *job = std::make_shared<BackgroundJob>([s = scope, file = *saved, dir, output, snapshot](std::stop_token stop) {
+          if (stop.stop_requested())
+            throw skeletal::Failure(ErrorCode::Cancelled, "Screenshot capture cancelled");
           QFile png(file);
           require(png.open(QIODevice::ReadOnly) && png.size() > 0 && png.size() <= 256 * 1024 * 1024,
                   ErrorCode::Io, "Cannot read bounded screenshot");
           const auto bytes = png.readAll();
+          if (stop.stop_requested())
+            throw skeletal::Failure(ErrorCode::Cancelled, "Screenshot capture cancelled");
           require(bytes.size() == png.size() && bytes.size() >= 33 && bytes.startsWith("\x89PNG\r\n\x1a\n") &&
                   bytes.sliced(12, 4) == "IHDR",
                   ErrorCode::Io, "Incomplete PNG screenshot");
           OutputTransaction transaction(s, output, snapshot, ConflictPolicy::Skip);
-          transaction.write(std::as_bytes(std::span(bytes.constData(), size_t(bytes.size()))));
-          const auto commit = transaction.commit();
+          transaction.write(std::as_bytes(std::span(bytes.constData(), size_t(bytes.size()))), stop);
+          const auto commit = transaction.commit(stop);
           require(!commit.skipped, ErrorCode::Conflict, "Screenshot destination was taken");
           return QJsonObject{{"output", QString::fromStdWString(commit.path.wstring())}, {"bytes", bytes.size()},
                              {"width", qint64(qFromBigEndian<quint32>(bytes.constData() + 16))},
                              {"height", qint64(qFromBigEndian<quint32>(bytes.constData() + 20))},
                              {"output_sha256", QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())}};
         });
+        activeJob = *job;
       }
-      if (worker->wait_for(std::chrono::seconds(0)) != std::future_status::ready) return {};
-      auto result = worker->get();
+      auto result = (*job)->takeIfReady();
+      if (!result) return {};
+      job->reset();
+      activeJob.reset();
       if (target) {
-        result["requested_seconds"] = *target;
-        result["player_position"] = settled;
+        (*result)["requested_seconds"] = *target;
+        (*result)["player_position"] = settled;
       }
       return result;
     };
   }
+  void contactSheet(VideoSession *v, const QJsonObject &r) {
+    require(r["output"].isString() &&
+                QFileInfo(r["output"].toString()).suffix().compare("png", Qt::CaseInsensitive) == 0,
+            ErrorCode::InvalidArgument, "Supply a PNG output path");
+    const auto output = std::filesystem::path(r["output"].toString().toStdWString());
+    const int columns = r.contains("columns") ? strictInt(r, "columns") : -1;
+    require(columns >= 1 && columns <= 4, ErrorCode::InvalidArgument, "Choose 1 to 4 columns");
+    const double duration = v->status().value("duration").toDouble();
+    require(std::isfinite(duration) && duration > 0, ErrorCode::InvalidArgument, "Video duration unavailable");
+    QList<double> times;
+    if (r.contains("times")) {
+      require(r["times"].isArray() && !r.contains("sample_count"),
+              ErrorCode::InvalidArgument, "Supply 1 to 16 times or a sample count");
+      const auto stamps = r["times"].toArray();
+      require(!stamps.isEmpty() && stamps.size() <= 16,
+              ErrorCode::InvalidArgument, "Supply 1 to 16 times or a sample count");
+      for (const auto &stamp : stamps) {
+        require(stamp.isDouble() && std::isfinite(stamp.toDouble()),
+                ErrorCode::InvalidArgument, "Sample time outside video");
+        const double t = stamp.toDouble();
+        require(t >= 0 && t < duration, ErrorCode::InvalidArgument, "Sample time outside video");
+        times.append(t);
+      }
+    } else {
+      const int count = r.contains("sample_count") ? strictInt(r, "sample_count") : 9;
+      require(count >= 1 && count <= 16, ErrorCode::InvalidArgument, "Choose 1 to 16 samples");
+      for (int i = 0; i < count; ++i) times.append((i + 0.5) * duration / count);
+    }
+    const auto snapshot = input->snapshot();
+    require(!inspect_output(scope, output, snapshot, ConflictPolicy::Skip).exists,
+            ErrorCode::Conflict, "Contact sheet destination already exists");
+    const int usedColumns = qMin(columns, int(times.size()));
+    timeoutMs += 10000 * int(times.size());
+    auto sheet = std::make_shared<VideoContactSheet>(path, std::move(times), usedColumns);
+    auto job = std::make_shared<std::shared_ptr<BackgroundJob>>();
+    poll = [this, sheet, job, output, snapshot, usedColumns]() mutable -> Result {
+      current();
+      if (!*job) {
+        const auto bytes = sheet->poll();
+        if (!bytes) return {};
+        const auto sheetSize = sheet->size();
+        const auto frames = sheet->frames();
+        sheet.reset();
+        *job = std::make_shared<BackgroundJob>(
+            [s = scope, payload = *bytes, output, snapshot, sheetSize, usedColumns, frames](std::stop_token stop) {
+              if (stop.stop_requested())
+                throw skeletal::Failure(ErrorCode::Cancelled, "Contact sheet export cancelled");
+              OutputTransaction transaction(s, output, snapshot, ConflictPolicy::Skip);
+              transaction.write(std::as_bytes(std::span(payload.constData(), size_t(payload.size()))), stop);
+              const auto commit = transaction.commit(stop);
+              require(!commit.skipped, ErrorCode::Conflict, "Contact sheet destination was taken");
+              return QJsonObject{
+                  {"output", QString::fromStdWString(commit.path.wstring())},
+                  {"bytes", payload.size()},
+                  {"width", sheetSize.width()},
+                  {"height", sheetSize.height()},
+                  {"columns", usedColumns},
+                  {"frames", frames},
+                  {"output_sha256",
+                   QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex())}};
+            });
+        activeJob = *job;
+      }
+      auto result = (*job)->takeIfReady();
+      if (!result) return {};
+      job->reset();
+      activeJob.reset();
+      return result;
+    };
+  }
+
   void playback(const QString &op, const QJsonObject &r) {
     require(!assetId.isEmpty() && r["asset_id"].toString() == assetId, ErrorCode::InputChanged,
             "Use the asset_id returned by open_asset");
@@ -377,6 +543,7 @@ class Session final : public QObject {
     require(kind == "video", ErrorCode::InvalidArgument, "This operation requires an open video");
     auto *v = video();
     if (op == "desktop.state") { poll = [this] { return state(); }; return; }
+    if (op == "desktop.contact_sheet") { contactSheet(v, r); return; }
     if (op == "desktop.capture" || op == "desktop.capture_at") { capture(v, r); return; }
     const auto before = v->status();
     const auto start = position(before);
@@ -423,7 +590,9 @@ class Session final : public QObject {
         const auto t = entry.toMap();
         if (t.value("type") != "audio" && t.value("type") != "sub") continue;
         QJsonObject row;
-        for (auto key : {"type", "id", "title", "lang", "codec", "selected", "external"})
+        for (auto key : {"type", "id", "title", "lang", "codec", "selected", "external",
+                         "default", "forced", "hearing-impaired", "visual-impaired",
+                         "demux-channel-count", "demux-channels", "demux-samplerate"})
           if (t.contains(key)) row[key] = QJsonValue::fromVariant(t.value(key));
         tracks.append(row);
       }
@@ -484,27 +653,36 @@ class Session final : public QObject {
               value >= -100 && value <= 100 && value == std::round(value)), ErrorCode::InvalidArgument, "Invalid filter or value");
       const bool changed = filterValues(before,background)[name].toDouble() != value;
       if (changed) v->setOption(name,value);
-      ready = [this,v,name,value,start, refresh = changed && background && before.value("pause").toBool()](const auto &s) mutable {
-        if (std::abs(filterValues(s,background)[name].toDouble()-value)>1e-6) return false;
+      ready = [this, v = QPointer<VideoSession>(v), name, value, start,
+               refresh = changed && background && before.value("pause").toBool()](const auto &s) mutable {
+        require(v && video() == v, ErrorCode::InputChanged, "Player changed during filter update");
+        if (std::abs(filterValues(s, !background.isNull())[name].toDouble() - value) > 1e-6) return false;
         if (refresh) {
           refresh = false;
-          v->seek(start,false);
+          v->seek(start, false);
           return false;
         }
         return !v->seekPending();
       };
     } else if (op == "desktop.chapters") {
-      const auto chapters = before.value("chapter-list").toList();
+      const auto chapters = v->chapters();
       if (action == "list") {
-        poll = [chapters, before] { return QJsonObject{
-          {"chapters", QJsonArray::fromVariantList(chapters)}, {"current", before.value("chapter", -1).toInt()}}; };
+        poll = [chapters, index = v->chapterAt(position(before))] { return QJsonObject{
+          {"chapters", QJsonArray::fromVariantList(chapters)}, {"current", index}}; };
         return;
       }
-      const int index = r["index"].toInt(-1);
-      require(action == "select" && index >= 0 && index < chapters.size(),
+      require(action == "select", ErrorCode::InvalidArgument, "Chapter index outside the current video");
+      const int index = strictInt(r, "index");
+      require(index >= 0 && index < chapters.size(),
               ErrorCode::InvalidArgument, "Chapter index outside the current video");
-      v->seek(chapters.at(index).toMap().value("time").toDouble(), false);
-      ready = [v,index](const auto &s) { return !v->seekPending() && s.value("chapter", -1).toInt() == index; };
+      v->seekChapter(index);
+      ready = [this, v = QPointer<VideoSession>(v)](const auto &) {
+        require(v && video() == v, ErrorCode::InputChanged, "Player changed during chapter seek");
+        if (v->seekPending()) return false;
+        // A chapter shorter than one frame can have no visible frame of its own.
+        require(v->settledSeekPosition().has_value(), ErrorCode::Io, "Player did not confirm the chapter seek");
+        return true;
+      };
     } else if (op == "desktop.toggle") {
       const auto name = r["name"].toString();
       require((name == "mute" || name == "sub-visibility" || name == "loop-file") && r["enabled"].isBool(),
@@ -514,12 +692,15 @@ class Session final : public QObject {
       ready = [name,enabled](const auto &s) {
         return s.contains(name) && (name == "loop-file" ? s.value(name).toString() == "inf" : s.value(name).toBool()) == enabled;
       };
-    } else if (op == "desktop.control" && action == "subtitle_delay_ms") {
+    } else if (op == "desktop.control" && (action == "audio_delay_ms" || action == "subtitle_delay_ms")) {
       const auto value = numeric(r, "value");
       require(value >= -60000 && value <= 60000 && value == std::round(value),
-              ErrorCode::InvalidArgument, "Subtitle delay must be an integer in milliseconds from -60000 to 60000");
-      v->setOption("sub-delay", value / 1000);
-      ready = [value](const auto &s) { return s.contains("sub-delay") && qRound64(s.value("sub-delay").toDouble()*1000) == value; };
+              ErrorCode::InvalidArgument, "Delay must be an integer in milliseconds from -60000 to 60000");
+      const QString property = action == "audio_delay_ms" ? "audio-delay" : "sub-delay";
+      v->setOption(property, value / 1000);
+      ready = [value,property](const auto &s) {
+        return s.contains(property) && qRound64(s.value(property).toDouble() * 1000) == value;
+      };
     } else if (op == "desktop.step") {
       require(before.value("pause").toBool(), ErrorCode::InvalidArgument, "Pause before frame stepping");
       const auto forward = r["direction"].toString() == "next";
@@ -527,7 +708,8 @@ class Session final : public QObject {
       require(forward ? !before.value("eof-reached").toBool() : start > 0, ErrorCode::InvalidArgument, "At video boundary");
       v->step(forward);
       const auto target = v->indexedStepTarget();
-      ready = [start, forward, target, v](const auto &s) {
+      ready = [this, v = QPointer<VideoSession>(v), start, forward, target](const auto &s) {
+        require(v && video() == v, ErrorCode::InputChanged, "Player changed during frame step");
         const auto seconds = position(s);
         // mpv can publish the old PTS again with a different double rounding.
         // An indexed step is complete only at the requested source frame.
@@ -543,14 +725,18 @@ class Session final : public QObject {
       const auto seconds = action == "seek_relative" ? start + offset : offset;
       require(seconds >= 0 && seconds < before.value("duration").toDouble(), ErrorCode::InvalidArgument, "Seek outside duration");
       v->seek(seconds, false);
-      ready = [v](const auto &) { return !v->seekPending(); };
+      ready = [this, v = QPointer<VideoSession>(v)](const auto &) {
+        require(v && video() == v, ErrorCode::InputChanged, "Player changed during seek");
+        return !v->seekPending();
+      };
     } else if (op == "desktop.control" && (action == "speed" || action == "volume")) {
       const auto value = numeric(r, "value");
       const bool rate = action == "speed";
       require(rate ? value >= .1 && value <= 8 : value >= 0 && value <= 100,
               ErrorCode::InvalidArgument, "Speed must be 0.1 to 8 or volume 0 to 100");
       v->setOption(action, value);
-      ready = [v, action, value](const auto &s) {
+      ready = [this, v = QPointer<VideoSession>(v), action, value](const auto &s) {
+        require(v && video() == v, ErrorCode::InputChanged, "Player changed during control update");
         return !v->optionPending(action) && std::abs(s.value(action).toDouble() - value) < .0001;
       };
     } else throw skeletal::Failure(ErrorCode::InvalidArgument, "Unknown playback operation");
@@ -575,12 +761,20 @@ public:
       }
     });
   }
+  ~Session() override {
+    timer.stop();
+    poll = {};
+    cancelActive();
+  }
   void request(const QJsonObject &r, Reply done) {
     if (reply) { done(failure(ErrorCode::Conflict, "Another desktop operation is pending")); return; }
     try {
+      timeoutMs = 15000;
       require(r["version"] == 1, ErrorCode::InvalidArgument, "Desktop request version must be 1");
       const auto op = r["operation"].toString();
       if (op == "desktop.close" && (background || QCoreApplication::arguments().contains("--mcp-window"))) {
+        poll = {};
+        cancelActive();
         done({{"closing", true}});
         QTimer::singleShot(0, qApp, &QCoreApplication::quit);
         return;
@@ -629,9 +823,11 @@ QJsonObject readScope(const QString &scopePath) {
 void startEndpoint(Desktop &desktop, const QJsonObject &policy) {
   auto *jobs = static_cast<ImageJobs *>(desktop.imageJobs());
   auto enabling = std::make_shared<bool>(false);
-  const auto enable = [jobs, enabling] {
+  auto connection = std::make_shared<QMetaObject::Connection>();
+  const auto enable = [jobs, enabling, connection] {
     if (*enabling || jobs->busy()) return;
     *enabling = true;
+    QObject::disconnect(*connection);
     if (jobs->configured()) jobs->setMcpEnabled(true);
     if (!jobs->mcpEnabled()) {
       std::cerr << jobs->error().toUtf8().constData() << '\n';
@@ -641,7 +837,7 @@ void startEndpoint(Desktop &desktop, const QJsonObject &policy) {
     std::cout << QJsonDocument(QJsonObject{{"endpoint", jobs->endpoint()}}).toJson(QJsonDocument::Compact).constData() << std::endl;
   };
   jobs->configureScope(policy.toVariantMap());
-  QObject::connect(jobs, &ImageJobs::changed, jobs, enable);
+  *connection = QObject::connect(jobs, &ImageJobs::changed, jobs, enable);
   QTimer::singleShot(0, jobs, enable);
 }
 }
