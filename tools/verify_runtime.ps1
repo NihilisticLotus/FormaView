@@ -106,7 +106,7 @@ $dumpbin = Get-ChildItem -Path (Join-Path $vs 'VC\Tools\MSVC') -Recurse -Filter 
 $system = Join-Path $env:WINDIR 'System32'
 $missing = [System.Collections.Generic.HashSet[string]]::new()
 $inspectionFailures = [System.Collections.Generic.List[string]]::new()
-Get-ChildItem -LiteralPath $RunDir -Recurse -Include *.exe, *.dll | ForEach-Object {
+Get-ChildItem -LiteralPath $RunDir -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object {
     $owner = $_.Name
     $imports = & $dumpbin /dependents $_.FullName
     if ($LASTEXITCODE -ne 0) {

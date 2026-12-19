@@ -74,7 +74,7 @@ $crt = Get-ChildItem -Path (Join-Path $vs 'VC\Redist\MSVC') -Recurse -Directory 
 if (-not $crt) { throw 'Microsoft.VC143.CRT x64 redistributable files were not found.' }
 Copy-Item -Path (Join-Path $crt.FullName '*.dll') -Destination $OutDir
 $queue = [System.Collections.Generic.Queue[string]]::new()
-Get-ChildItem -LiteralPath $OutDir -Recurse -Include *.exe, *.dll | ForEach-Object { $queue.Enqueue($_.FullName) }
+Get-ChildItem -LiteralPath $OutDir -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object { $queue.Enqueue($_.FullName) }
 $seen = @{}
 $unresolved = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 while ($queue.Count) {
