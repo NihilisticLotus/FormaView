@@ -1,5 +1,6 @@
 // QCoreApplication only: CPU/session measurements are not GPU or UI paint
 // timings.
+#include "formaview/image_batch.hpp"
 #include "formaview/image_preview.hpp"
 #include "image_session.hpp"
 #include "image_file_stamp.hpp"
@@ -987,27 +988,101 @@ QJsonObject regression(const QString &directory) {
                       expectedPngChannel(finalX, finalY, 90, true),
               "Rapid mouse-sweep sampling converged to exact final pixel");
 
-      // Switch image while async sample is in flight: stale A sample must never
-      // commit onto B.
-      s.sample(120, 140);
-      s.setSamplePinned(true);
-      s.open(largePngB);
-      waitFor(s);
-      QElapsedTimer settle;
-      settle.start();
-      while (settle.elapsed() < 80) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-        QThread::msleep(1);
+      // Nested event loop inside changed() waiting for a newly opened file
+      // must still receive completions (verifies PollGuard does not span Phase 3).
+      {
+        ImageSession nested;
+        bool nestedDone = false;
+        int outerCount = 0;
+        QObject::connect(&nested, &ImageSession::changed, &nested, [&] {
+          if (nested.busy())
+            return;
+          if (outerCount == 0 && nested.path() == png1024A) {
+            outerCount = 1;
+            nested.open(png1024B);
+            waitFor(nested);
+            nestedDone = (nested.path() == png1024B && nested.error().isEmpty());
+          }
+        });
+        nested.open(png1024A);
+        waitFor(nested);
+        require(outerCount == 1 && nestedDone && nested.path() == png1024B &&
+                    nested.error().isEmpty(),
+                "Nested event loop inside changed() must deliver B completion");
+        ++cases;
       }
-      require(s.path() == largePngB && !s.pixel().value("valid").toBool() &&
-                  !s.samplePinned(),
-              "In-flight sample from old image must not leak after open()");
-      s.sample(120, 140);
-      awaitSample([&] { return s.pixel().value("valid").toBool(); });
-      const auto rowsB = s.pixel().value("source").toList();
-      require(rowsB[0].toMap().value("source").toInt() ==
-                  expectedPngChannel(120, 140, 200, false),
-              "Sample after image switch reads new image pixels");
+      // exportChanged() reentrancy: opening another file inside exportChanged()
+      // when frame export finishes must leave session state consistent.
+      {
+        ImageSession exportSession;
+        exportSession.open(animGif);
+        waitFor(exportSession);
+        bool switchedOnExport = false;
+        QObject::connect(&exportSession, &ImageSession::exportChanged,
+                         &exportSession, [&] {
+          if (!switchedOnExport && !exportSession.exporting() &&
+              exportSession.exportError().isEmpty()) {
+            switchedOnExport = true;
+            exportSession.open(png1024A);
+          }
+        });
+        exportSession.exportFrames(temp.filePath("gif-reenter-export"), "e-",
+                                   "overwrite");
+        QElapsedTimer deadline;
+        deadline.start();
+        while ((!switchedOnExport || exportSession.busy() ||
+                exportSession.path() != png1024A) &&
+               deadline.elapsed() < 15000) {
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+          QThread::msleep(1);
+        }
+        require(switchedOnExport && !exportSession.exporting() &&
+                    !exportSession.busy() && exportSession.path() == png1024A &&
+                    exportSession.error().isEmpty(),
+                "Reentrant open() inside exportChanged() settled cleanly");
+        ++cases;
+      }
+      // Switch image while async sample is in flight (deterministically gated
+      // with ImageAdmission so the stale A sample executes after open(B)).
+      {
+        auto gate = std::make_unique<ImageAdmission>(true);
+        s.sample(120, 140);
+        s.setSamplePinned(true);
+        s.open(largePngB);
+        gate.reset();
+        waitFor(s);
+        // Submit and await a later FIFO barrier sample on B so any prior sample
+        // task queued ahead of it must already have been reaped by poll().
+        s.sample(121, 141);
+        awaitSample([&] {
+          return s.pixel().value("valid").toBool() &&
+                 s.pixel().value("x").toInt() == 121;
+        });
+        const auto rowsB = s.pixel().value("source").toList();
+        require(s.path() == largePngB &&
+                    rowsB[0].toMap().value("source").toInt() ==
+                        expectedPngChannel(121, 141, 200, false),
+                "In-flight sample from old image must not leak after open()");
+      }
+
+      // Duplicate identical in-flight sample() must not spam pixelChanged().
+      {
+        auto gate = std::make_unique<ImageAdmission>(true);
+        s.sample(222, 333);
+        int duplicateEmits = 0;
+        const auto conn =
+            QObject::connect(&s, &ImageSession::pixelChanged, &s,
+                             [&] { ++duplicateEmits; });
+        s.sample(222, 333);
+        QObject::disconnect(conn);
+        require(duplicateEmits == 0,
+                "Duplicate identical in-flight sample must not emit pixelChanged");
+        gate.reset();
+        awaitSample([&] {
+          return s.pixel().value("valid").toBool() &&
+                 s.pixel().value("x").toInt() == 222;
+        });
+      }
 
       // viewport() while async sample is in flight (unchanged file preserves sample).
       s.sample(900, 700);
@@ -1025,33 +1100,42 @@ QJsonObject regression(const QString &directory) {
       // stale sample must be invalidated when new sourceStamp arrives.
       s.open(largePngA);
       waitFor(s);
-      s.sample(300, 300);
-      s.setSamplePinned(true);
-      makeTransparentPng(largePngA, 3072, 2304, 150, 150, 150, 250);
-      s.viewport(QRect(200, 200, 512, 512), QSize(512, 512));
-      waitFor(s);
-      settle.restart();
-      while (settle.elapsed() < 80) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-        QThread::msleep(1);
+      {
+        auto gate = std::make_unique<ImageAdmission>(true);
+        s.sample(300, 300);
+        s.setSamplePinned(true);
+        makeTransparentPng(largePngA, 3072, 2304, 150, 150, 150, 250);
+        s.viewport(QRect(200, 200, 512, 512), QSize(512, 512));
+        gate.reset();
+        waitFor(s);
+        // Drain one full event-loop cycle after FIFO viewport completion.
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        require(!s.samplePinned() && !s.pixel().value("valid").toBool(),
+                "Replaced file during viewport invalidates stale sample");
       }
-      require(!s.samplePinned() && !s.pixel().value("valid").toBool(),
-              "Replaced file during viewport invalidates stale sample");
 
-      // clear() while async sample is in flight.
+      // clear() while async sample is in flight (gated deterministically).
       s.open(largePngB);
       waitFor(s);
-      s.sample(800, 800);
-      s.setSamplePinned(true);
-      s.clear();
-      settle.restart();
-      while (settle.elapsed() < 80) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-        QThread::msleep(1);
+      {
+        auto gate = std::make_unique<ImageAdmission>(true);
+        s.sample(800, 800);
+        s.setSamplePinned(true);
+        s.clear();
+        gate.reset();
+        // Wait until the cancelled sample is reaped and the session stays clear.
+        QElapsedTimer drain;
+        drain.start();
+        while (drain.elapsed() < 2000) {
+          QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+          if (drain.elapsed() >= 50)
+            break;
+          QThread::msleep(1);
+        }
+        require(!s.available() && !s.busy() && !s.samplePinned() &&
+                    !s.pixel().value("valid").toBool(),
+                "clear() during sample discards late sample result");
       }
-      require(!s.available() && !s.busy() && !s.samplePinned() &&
-                  !s.pixel().value("valid").toBool(),
-              "clear() during sample discards late sample result");
       ++cases;
     }
 
@@ -1132,11 +1216,30 @@ QJsonObject regression(const QString &directory) {
                 "Rapid animation seek settled cleanly");
       }
 
+      // Direct PNG & JPEG pre-cancelled and mid-decode cancellation paths
+      // (verifies noinline setjmp/longjmp boundaries return Cancelled reliably).
       const Limits previewLimits{512ULL * 1024 * 1024, 512ULL * 1024 * 1024,
                                  INT_MAX, 65536, 256, true};
       for (const QString &file : {largePngB, largeJpg}) {
         auto doc = ImageDocument::open(
             std::filesystem::path(file.toStdWString()), previewLimits);
+        // 1. Deterministic pre-cancelled token must always throw Cancelled.
+        {
+          std::stop_source preStop;
+          preStop.request_stop();
+          bool gotCancelled = false;
+          try {
+            static_cast<void>(
+                doc.decode_preview(0, {0, 0, 2048, 1536, 1024, 768},
+                                   preStop.get_token()));
+          } catch (const skeletal::Failure &e) {
+            gotCancelled = (e.error.code == ErrorCode::Cancelled);
+          }
+          require(gotCancelled,
+                  "Pre-cancelled PNG/JPEG preview must deterministically report Cancelled");
+        }
+        // 2. Concurrent mid-decode cancellation must never crash and, if caught
+        //    mid-stream, must report ErrorCode::Cancelled cleanly.
         std::stop_source stop;
         std::atomic<bool> started{false};
         std::thread canceller([&] {

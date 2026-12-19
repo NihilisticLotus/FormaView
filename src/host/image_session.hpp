@@ -136,6 +136,7 @@ private:
   struct Pending;
   struct SampleRequest;
   struct PendingSample;
+  struct PollSignals;
   struct Cache;
   void load(const QString &, int, QStringList, bool preserveSample = false,
             bool notifyAnimation = false);
@@ -145,7 +146,7 @@ private:
   void applySample(double x, double y, int tileX, int tileY,
                    const std::shared_ptr<const ImagePixels> &sourcePixels);
   void poll();
-  void pollOnce(const QPointer<ImageSession> &self);
+  PollSignals pollOnce();
   formaview::Scheduler scheduler_;
   std::shared_ptr<Cache> cache_;
   QRect previewRegion_;
@@ -171,7 +172,6 @@ private:
   bool busy_{};
   bool refining_{};
   bool polling_{};
-  bool pollPending_{};
   bool samplePinned_{};
   bool playing_{}, loop_{true}, loopOverride_{}, exporting_{};
   QString exportError_;

@@ -87,11 +87,24 @@ inline void png_preview_init(PngPreviewState &state) {
 
 #ifdef _MSC_VER
 #pragma warning(push)
-// Isolated libpng setjmp boundaries below hold only trivially destructible
-// locals. Non-trivial C++ objects live in PngPreviewState above these frames.
+// Explicitly non-inlined libpng setjmp boundaries below hold only trivially
+// destructible locals; non-trivial C++ objects live in PngPreviewState above.
 #pragma warning(disable : 4611)
+#define FORMAVIEW_SETJMP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define FORMAVIEW_SETJMP_NOINLINE __attribute__((noinline))
+#else
+#define FORMAVIEW_SETJMP_NOINLINE
 #endif
-inline bool png_read_space_c(PngPreviewState *state) {
+inline void png_setup_reader_c(PngPreviewState *state) {
+  auto *png = state->png;
+  png_set_user_limits(png, INT_MAX, INT_MAX);
+  png_set_chunk_malloc_max(png, 1024 * 1024);
+  png_set_chunk_cache_max(png, 128);
+  png_set_read_fn(png, state, png_preview_read);
+  png_read_info(png, state->info);
+}
+FORMAVIEW_SETJMP_NOINLINE inline bool png_read_space_c(PngPreviewState *state) {
   auto *png = state->png;
   auto *info = state->info;
   auto *jump = png_set_longjmp_fn(png, longjmp, sizeof(jmp_buf));
@@ -101,11 +114,7 @@ inline bool png_read_space_c(PngPreviewState *state) {
   }
   if (setjmp(*jump))
     return false;
-  png_set_user_limits(png, INT_MAX, INT_MAX);
-  png_set_chunk_malloc_max(png, 1024 * 1024);
-  png_set_chunk_cache_max(png, 128);
-  png_set_read_fn(png, state, png_preview_read);
-  png_read_info(png, info);
+  png_setup_reader_c(state);
   png_charp name{};
   int compression{};
   png_bytep profile{};
@@ -132,7 +141,8 @@ inline bool png_read_space_c(PngPreviewState *state) {
   }
   return true;
 }
-inline bool png_prepare_preview_c(PngPreviewState *state) {
+FORMAVIEW_SETJMP_NOINLINE inline bool
+png_prepare_preview_c(PngPreviewState *state) {
   auto *png = state->png;
   auto *info = state->info;
   auto *jump = png_set_longjmp_fn(png, longjmp, sizeof(jmp_buf));
@@ -142,11 +152,7 @@ inline bool png_prepare_preview_c(PngPreviewState *state) {
   }
   if (setjmp(*jump))
     return false;
-  png_set_user_limits(png, INT_MAX, INT_MAX);
-  png_set_chunk_malloc_max(png, 1024 * 1024);
-  png_set_chunk_cache_max(png, 128);
-  png_set_read_fn(png, state, png_preview_read);
-  png_read_info(png, info);
+  png_setup_reader_c(state);
   state->width = png_get_image_width(png, info);
   state->height = png_get_image_height(png, info);
   state->bitDepth = png_get_bit_depth(png, info);
@@ -176,7 +182,8 @@ inline bool png_prepare_preview_c(PngPreviewState *state) {
   state->component = state->bitDepth == 16 ? 2U : 1U;
   return true;
 }
-inline bool png_decode_rows_c(PngPreviewState *state, const PreviewRequest *r) {
+FORMAVIEW_SETJMP_NOINLINE inline bool
+png_decode_rows_c(PngPreviewState *state, const PreviewRequest *r) {
   auto *png = state->png;
   auto *jump = png_set_longjmp_fn(png, longjmp, sizeof(jmp_buf));
   if (!jump) {
@@ -220,6 +227,7 @@ inline bool png_decode_rows_c(PngPreviewState *state, const PreviewRequest *r) {
   png_read_end(png, nullptr);
   return true;
 }
+#undef FORMAVIEW_SETJMP_NOINLINE
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif

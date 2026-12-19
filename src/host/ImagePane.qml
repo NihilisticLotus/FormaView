@@ -9,17 +9,32 @@ ColumnLayout {
     id: root; objectName: "imagePane"
     required property var controller
     readonly property var session: controller ? controller.image : null
-    readonly property var mapping: session && session.info ? (session.info.mapping || ["", "", "", ""]) : ["", "", "", ""]
+    readonly property var sessionInfo: session && session.info ? session.info : ({})
+    readonly property var sessionDisplay: session && session.display ? session.display : ({})
+    readonly property var sessionChannels: session && session.channels ? session.channels : []
+    readonly property var sessionPixel: session && session.pixel ? session.pixel : ({})
+    readonly property var mapping: sessionInfo.mapping || ["", "", "", ""]
     readonly property bool fixedSample: !!session && session.samplePinned
+    readonly property bool sessionAvailable: !!session && session.available
+    readonly property bool sessionBusy: !!session && session.busy
+    readonly property string sessionError: session ? session.error : ""
+    readonly property bool sessionExporting: !!session && session.exporting
+    readonly property string sessionExportError: session ? session.exportError : ""
+    readonly property bool sessionAnimated: !!session && session.animated
+    readonly property bool sessionPlaying: !!session && session.playing
+    readonly property int sessionFrame: session ? session.frame : 0
+    readonly property int sessionFrameCount: session ? session.frameCount : 0
+    readonly property int sessionFrameDelay: session ? session.frameDelay : 0
+    readonly property int sessionExportProgress: session ? session.exportProgress : 0
     readonly property string primaryPath: controller && controller.asset ? (controller.asset.path || "") : ""
     property bool cropAdjustable: false
     property bool cropping: false
     property bool cropSubmitted: false
     property rect crop: Qt.rect(0, 0, 0, 0)
-    readonly property int sourceWidth: session && session.info && session.info.dataWindow ? (session.info.dataWindow.width || 0) : 0
-    readonly property int sourceHeight: session && session.info && session.info.dataWindow ? (session.info.dataWindow.height || 0) : 0
+    readonly property int sourceWidth: sessionInfo.dataWindow ? (sessionInfo.dataWindow.width || 0) : 0
+    readonly property int sourceHeight: sessionInfo.dataWindow ? (sessionInfo.dataWindow.height || 0) : 0
     readonly property string cropSource: session ? JSON.stringify([primaryPath, session.requested, session.path,
-                        session.selected, session.frame, session.info ? session.info.sourceStamp : ""]) : ""
+                        session.selected, session.frame, sessionInfo.sourceStamp]) : ""
     onCropSourceChanged: { cropping = false; cropSubmitted = false }
     function startCrop(): void {
         if (!session) return
@@ -69,35 +84,35 @@ ColumnLayout {
                 required property string modelData
                 required property int index
                 objectName: "imageChannel" + index
-                text: modelData; checked: enabled && root.session.display.channel === index - 1
+                text: modelData; checked: enabled && root.sessionDisplay.channel === index - 1
                 primary: checked
                 enabled: index === 0 ? !!root.mapping[0] && !!root.mapping[1] && !!root.mapping[2] : !!root.mapping[index - 1]
                 hint: enabled ? modelData : Theme.t("缺少源通道；可在检查区映射", "Source channel absent; map in Inspect", "缺少來源通道；可在檢查區映射")
-                onClicked: { root.session.setting("channel", index - 1); view.forceActiveFocus() }
+                onClicked: if (root.session) { root.session.setting("channel", index - 1); view.forceActiveFocus() }
             }
         }
         Tool {
             text: Theme.t("Alpha 合成", "Composite alpha", "Alpha 合成")
-            checkable: true; checked: root.session.display.composite
-            enabled: root.session.display.channel === -1 && !!root.mapping[3] && root.session.display.alpha >= 2
-            onClicked: root.session.setting("composite", checked)
+            checkable: true; checked: !!root.sessionDisplay.composite
+            enabled: root.sessionDisplay.channel === -1 && !!root.mapping[3] && (root.sessionDisplay.alpha || 0) >= 2
+            onClicked: if (root.session) root.session.setting("composite", checked)
         }
         Tool { text: Theme.t("适合", "Fit", "適合") + KeyBindings.hint("imageFit"); onClicked: view.fit() }
         Tool { text: "100%" + KeyBindings.hint("actual"); onClicked: view.actual() }
-        Tool { text: Theme.t("平铺", "Tile", "平鋪") + KeyBindings.hint("tile"); checked: root.session.display.tiled; onClicked: root.session.setting("tiled", !checked) }
+        Tool { text: Theme.t("平铺", "Tile", "平鋪") + KeyBindings.hint("tile"); checked: !!root.sessionDisplay.tiled; onClicked: if (root.session) root.session.setting("tiled", !checked) }
         ExposureSpinBox {
             objectName: "imageExposure"
-            visible: root.session.channels.some(c => ["half", "float", "double"].includes(c.type))
-            value: Math.round(root.session.display.exposure * 100)
-            enabled: root.session.display.colour && root.session.display.channel < 0
+            visible: root.sessionChannels.some(c => ["half", "float", "double"].includes(c.type))
+            value: Math.round((root.sessionDisplay.exposure || 0) * 100)
+            enabled: !!root.sessionDisplay.colour && root.sessionDisplay.channel < 0
             Accessible.name: Theme.t("曝光 EV · 仅显示", "Exposure EV · Display only", "曝光 EV · 僅顯示")
             ToolTip.visible: hovered; ToolTip.text: Accessible.name
-            onValueModified: root.session.setting("exposure", realValue)
+            onValueModified: if (root.session) root.session.setting("exposure", realValue)
         }
         Tool {
             objectName: "imageCropButton"
             text: Theme.t("裁剪导出…", "Crop and export…", "裁剪匯出…")
-            enabled: root.session.available && !root.session.busy && !root.session.error && !root.session.exporting
+            enabled: root.sessionAvailable && !root.sessionBusy && !root.sessionError && !root.sessionExporting
             onClicked: root.startCrop()
         }
         Tool {
@@ -110,13 +125,13 @@ ColumnLayout {
                 AppMenuItem { text: Theme.t("向右平移", "Pan right", "向右平移"); onTriggered: view.pan = Qt.point(view.pan.x + 64, view.pan.y) }
                 AppMenuItem { text: Theme.t("向上平移", "Pan up", "向上平移"); onTriggered: view.pan = Qt.point(view.pan.x, view.pan.y - 64) }
                 AppMenuItem { text: Theme.t("向下平移", "Pan down", "向下平移"); onTriggered: view.pan = Qt.point(view.pan.x, view.pan.y + 64) }
-                AppMenuItem { text: Theme.t("使用 displayWindow", "Use displayWindow", "使用 displayWindow"); checkable: true; checked: root.session.display.displayWindow; onTriggered: { root.session.setting("displayWindow", checked); view.fit() } }
+                AppMenuItem { text: Theme.t("使用 displayWindow", "Use displayWindow", "使用 displayWindow"); checkable: true; checked: !!root.sessionDisplay.displayWindow; onTriggered: if (root.session) { root.session.setting("displayWindow", checked); view.fit() } }
                 AppPopupMenu {
                     title: Theme.t("透明合成背景", "Alpha composite background", "透明合成背景")
-                    AppMenuItem { text: Theme.t("棋盘格", "Checkerboard", "棋盤格"); checkable: true; checked: root.session.display.background === 0; onTriggered: root.session.setting("background", 0) }
-                    AppMenuItem { text: Theme.t("黑色", "Black", "黑色"); checkable: true; checked: root.session.display.background === 1; onTriggered: root.session.setting("background", 1) }
-                    AppMenuItem { text: Theme.t("白色", "White", "白色"); checkable: true; checked: root.session.display.background === 2; onTriggered: root.session.setting("background", 2) }
-                    AppMenuItem { text: Theme.t("中灰", "Mid grey", "中灰"); checkable: true; checked: root.session.display.background === 3; onTriggered: root.session.setting("background", 3) }
+                    AppMenuItem { text: Theme.t("棋盘格", "Checkerboard", "棋盤格"); checkable: true; checked: root.sessionDisplay.background === 0; onTriggered: if (root.session) root.session.setting("background", 0) }
+                    AppMenuItem { text: Theme.t("黑色", "Black", "黑色"); checkable: true; checked: root.sessionDisplay.background === 1; onTriggered: if (root.session) root.session.setting("background", 1) }
+                    AppMenuItem { text: Theme.t("白色", "White", "白色"); checkable: true; checked: root.sessionDisplay.background === 2; onTriggered: if (root.session) root.session.setting("background", 2) }
+                    AppMenuItem { text: Theme.t("中灰", "Mid grey", "中灰"); checkable: true; checked: root.sessionDisplay.background === 3; onTriggered: if (root.session) root.session.setting("background", 3) }
                 }
             }
         }
@@ -145,21 +160,21 @@ ColumnLayout {
         }
         Tool {
             text: Theme.t("导出裁剪区域…", "Export selection…", "匯出裁剪區域…"); primary: true
-            enabled: !root.session.exporting && !root.session.busy && !root.session.error
-            onClicked: {
+            enabled: !!root.session && !root.sessionExporting && !root.sessionBusy && !root.sessionError
+            onClicked: if (root.controller) {
                 cropPicker.currentFolder = root.controller.existingFolderUrl(root.controller.directory)
                 cropPicker.present()
             }
         }
         Tool { text: Theme.t("取消", "Cancel", "取消"); onClicked: {
-            if (root.cropSubmitted && root.session.exporting) root.session.cancelExport()
+            if (root.cropSubmitted && root.sessionExporting && root.session) root.session.cancelExport()
             root.cropping = false
         } }
     }
     Label {
         Layout.fillWidth: true; wrapMode: Text.Wrap; color: Theme.error
-        visible: root.cropping && root.cropSubmitted && !!root.session.exportError
-        text: root.session.exportError
+        visible: root.cropping && root.cropSubmitted && !!root.sessionExportError
+        text: root.sessionExportError
     }
     Item {
         Layout.fillWidth: true; Layout.fillHeight: true
@@ -176,13 +191,13 @@ ColumnLayout {
                 if (event.isAutoRepeat || more.visible) return
                 if (action === "imageFit") view.fit()
                 else if (action === "actual") view.actual()
-                else if (action === "tile") root.session.setting("tiled", !root.session.display.tiled)
-                else if (action === "rgb") root.session.setting("channel", -1)
-                else if (action === "R") root.session.setting("channel", 0)
-                else if (action === "G") root.session.setting("channel", 1)
-                else if (action === "B") root.session.setting("channel", 2)
-                else if (action === "A") root.session.setting("channel", 3)
-                else if (event.key === Qt.Key_Escape && root.fixedSample) root.session.setSamplePinned(false)
+                else if (action === "tile") { if (root.session) root.session.setting("tiled", !root.sessionDisplay.tiled) }
+                else if (action === "rgb") { if (root.session) root.session.setting("channel", -1) }
+                else if (action === "R") { if (root.session) root.session.setting("channel", 0) }
+                else if (action === "G") { if (root.session) root.session.setting("channel", 1) }
+                else if (action === "B") { if (root.session) root.session.setting("channel", 2) }
+                else if (action === "A") { if (root.session) root.session.setting("channel", 3) }
+                else if (event.key === Qt.Key_Escape && root.fixedSample) { if (root.session) root.session.setSamplePinned(false) }
                 else return
                 event.accepted = true
             }
@@ -214,17 +229,17 @@ ColumnLayout {
         Rectangle {
             objectName: "imageLoadingNotice"
             anchors.top: parent.top; anchors.right: parent.right; anchors.margins: 12
-            visible: root.loadingNotice || !!root.session.error
-            width: root.session.error ? Math.min(560, parent.width - 24) : Math.min(notice.implicitWidth + 24, parent.width - 24)
+            visible: root.loadingNotice || !!root.sessionError
+            width: root.sessionError ? Math.min(560, parent.width - 24) : Math.min(notice.implicitWidth + 24, parent.width - 24)
             height: notice.implicitHeight + 16
-            color: Theme.panel; radius: Theme.radius; border.color: root.session.error ? Theme.error : Theme.line
+            color: Theme.panel; radius: Theme.radius; border.color: root.sessionError ? Theme.error : Theme.line
             ColumnLayout {
                 id: notice; x: 12; y: 8; width: parent.width - 24; spacing: 4
-                ExplainedText { objectName: "imageErrorExplained"; Layout.fillWidth: true; kind: "error"; raw: root.session.error }
+                ExplainedText { objectName: "imageErrorExplained"; Layout.fillWidth: true; kind: "error"; raw: root.sessionError }
                 Label {
                     Layout.fillWidth: true
-                    textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere; color: root.session.error ? Theme.text : Theme.muted
-                    text: root.session.error ? Theme.t("仍显示：", "Still showing: ", "仍顯示：") + root.session.path : Theme.t("正在加载…", "Loading…", "正在載入…")
+                    textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere; color: root.sessionError ? Theme.text : Theme.muted
+                    text: root.sessionError ? Theme.t("仍显示：", "Still showing: ", "仍顯示：") + (root.session ? root.session.path : "") : Theme.t("正在加载…", "Loading…", "正在載入…")
                 }
             }
         }
@@ -233,14 +248,14 @@ ColumnLayout {
             visible: !root.cropping
             anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 10
             width: Math.min(parent.width - 20, hud.implicitWidth + 12); height: hud.implicitHeight + 8; color: "#dd222326"; radius: Theme.radius
-            Label { textFormat: Text.PlainText; id: hud; x: 6; y: 4; width: parent.width - 12; color: Theme.text; wrapMode: Text.WordWrap; text: (view.pixelScale * 100).toFixed(1) + "% · " + (root.session.display.channel < 0 ? "RGB" : ["R", "G", "B", "A"][root.session.display.channel]) + (root.session.pixel.valid ? " · (" + root.session.pixel.x + ", " + root.session.pixel.y + ")" + (root.session.display.tiled ? " · tile (" + root.session.pixel.tileX + ", " + root.session.pixel.tileY + ")" : "") : "") + (root.fixedSample ? Theme.t(" · 固定取样", " · Pinned sample", " · 固定取樣") : "") }
+            Label { textFormat: Text.PlainText; id: hud; x: 6; y: 4; width: parent.width - 12; color: Theme.text; wrapMode: Text.WordWrap; text: (view.pixelScale * 100).toFixed(1) + "% · " + (root.sessionDisplay.channel < 0 ? "RGB" : (["R", "G", "B", "A"][root.sessionDisplay.channel] || "RGB")) + (root.sessionPixel.valid ? " · (" + root.sessionPixel.x + ", " + root.sessionPixel.y + ")" + (root.sessionDisplay.tiled ? " · tile (" + root.sessionPixel.tileX + ", " + root.sessionPixel.tileY + ")" : "") : "") + (root.fixedSample ? Theme.t(" · 固定取样", " · Pinned sample", " · 固定取樣") : "") }
         }
     }
     Rectangle {
         objectName: "gifTimeline"
         Layout.fillWidth: true
         Layout.preferredHeight: gifControls.implicitHeight + 12
-        visible: root.session.animated && !root.cropping
+        visible: root.sessionAnimated && !root.cropping
         color: Theme.panel
         radius: Theme.radius
         ColumnLayout {
@@ -250,30 +265,30 @@ ColumnLayout {
             spacing: 4
             RowLayout {
                 Layout.fillWidth: true
-                Tool { objectName: "gifPlay"; iconName: root.session.playing ? "animation-pause" : "animation-play"; quiet: true; hint: root.session.playing ? Theme.t("暂停", "Pause", "暫停") : Theme.t("播放", "Play", "播放"); onClicked: root.session.togglePlay() }
-                Tool { objectName: "gifPrevious"; iconName: "animation-step-back"; quiet: true; hint: Theme.t("上一帧", "Previous frame", "上一幀"); onClicked: root.session.stepFrame(-1) }
-                Tool { objectName: "gifNext"; iconName: "animation-step-forward"; quiet: true; hint: Theme.t("下一帧", "Next frame", "下一幀"); onClicked: root.session.stepFrame(1) }
-                OptionCheck { objectName: "gifLoop"; text: Theme.t("循环", "Loop", "循環"); checked: root.session.loop; onToggled: root.session.setLoop(checked) }
-                Label { Layout.fillWidth: true; color: Theme.muted; font.family: "Consolas"; text: Theme.t("帧 %1 / %2 · %3 ms", "Frame %1 / %2 · %3 ms", "幀 %1 / %2 · %3 ms").arg(root.session.frame + 1).arg(root.session.frameCount).arg(root.session.frameDelay) }
-                Tool { objectName: "gifExportFrames"; text: Theme.t("导出逐帧 PNG…", "Export frame PNGs…", "匯出逐幀 PNG…"); enabled: !root.session.exporting; onClicked: gifFolder.present() }
+                Tool { objectName: "gifPlay"; iconName: root.sessionPlaying ? "animation-pause" : "animation-play"; quiet: true; hint: root.sessionPlaying ? Theme.t("暂停", "Pause", "暫停") : Theme.t("播放", "Play", "播放"); onClicked: if (root.session) root.session.togglePlay() }
+                Tool { objectName: "gifPrevious"; iconName: "animation-step-back"; quiet: true; hint: Theme.t("上一帧", "Previous frame", "上一幀"); onClicked: if (root.session) root.session.stepFrame(-1) }
+                Tool { objectName: "gifNext"; iconName: "animation-step-forward"; quiet: true; hint: Theme.t("下一帧", "Next frame", "下一幀"); onClicked: if (root.session) root.session.stepFrame(1) }
+                OptionCheck { objectName: "gifLoop"; text: Theme.t("循环", "Loop", "循環"); checked: !!root.session && root.session.loop; onToggled: if (root.session) root.session.setLoop(checked) }
+                Label { Layout.fillWidth: true; color: Theme.muted; font.family: "Consolas"; text: Theme.t("帧 %1 / %2 · %3 ms", "Frame %1 / %2 · %3 ms", "幀 %1 / %2 · %3 ms").arg(root.sessionFrame + 1).arg(root.sessionFrameCount).arg(root.sessionFrameDelay) }
+                Tool { objectName: "gifExportFrames"; text: Theme.t("导出逐帧 PNG…", "Export frame PNGs…", "匯出逐幀 PNG…"); enabled: !!root.session && !root.sessionExporting; onClicked: gifFolder.present() }
             }
             Slider {
                 objectName: "gifScrubber"
                 Layout.fillWidth: true
                 from: 0
-                to: Math.max(0, root.session.frameCount - 1)
+                to: Math.max(0, root.sessionFrameCount - 1)
                 stepSize: 1
                 snapMode: Slider.SnapAlways
-                value: root.session.frame
-                onMoved: root.session.seekFrame(Math.round(value))
+                value: root.sessionFrame
+                onMoved: if (root.session) root.session.seekFrame(Math.round(value))
                 Accessible.name: Theme.t("动画帧时间轴", "Animation frame timeline", "動畫幀時間軸")
             }
             RowLayout {
                 Layout.fillWidth: true
-                visible: root.session.exporting || !!root.session.exportError
-                ProgressBar { Layout.fillWidth: true; from: 0; to: root.session.frameCount; value: root.session.exportProgress; visible: root.session.exporting }
-                Label { Layout.fillWidth: true; color: Theme.error; wrapMode: Text.Wrap; visible: !!root.session.exportError; text: root.session.exportError }
-                Tool { visible: root.session.exporting; text: Theme.t("取消", "Cancel", "取消"); onClicked: root.session.cancelExport() }
+                visible: root.sessionExporting || !!root.sessionExportError
+                ProgressBar { Layout.fillWidth: true; from: 0; to: Math.max(1, root.sessionFrameCount); value: root.sessionExportProgress; visible: root.sessionExporting }
+                Label { Layout.fillWidth: true; color: Theme.error; wrapMode: Text.Wrap; visible: !!root.sessionExportError; text: root.sessionExportError }
+                Tool { visible: root.sessionExporting; text: Theme.t("取消", "Cancel", "取消"); onClicked: if (root.session) root.session.cancelExport() }
             }
         }
     }
@@ -291,12 +306,12 @@ ColumnLayout {
         parentWindow: root.Window.window
         title: Theme.t("导出裁剪后的贴图", "Export cropped texture", "匯出裁剪後的貼圖")
         fileMode: FileDialog.SaveFile
-        readonly property bool floatSource: root.session.channels.some(c => ["half","float","uint32"].includes(c.type))
-        readonly property string preferredFormat: root.session.info.format === "DDS" ? "DDS (*.dds)"
+        readonly property bool floatSource: root.sessionChannels.some(c => ["half","float","uint32"].includes(c.type))
+        readonly property string preferredFormat: root.sessionInfo.format === "DDS" ? "DDS (*.dds)"
                                                  : floatSource ? "OpenEXR (*.exr)" : "PNG (*.png)"
         nameFilters: [preferredFormat, ...["PNG (*.png)", "DDS (*.dds)", "TIFF (*.tiff)", "OpenEXR (*.exr)"].filter(f => f !== preferredFormat)]
         defaultSuffix: selectedNameFilter.extensions[0] || (floatSource ? "exr" : "png")
-        onAccepted: if (root.cropping) {
+        onAccepted: if (root.cropping && root.controller && root.session) {
             root.cropSubmitted = true
             root.session.exportCrop(root.controller.localFile(selectedFile), root.crop)
         }
@@ -305,7 +320,7 @@ ColumnLayout {
         parentWindow: root.Window.window
         id: gifFolder
         title: Theme.t("选择逐帧 PNG 输出目录", "Choose frame PNG output folder", "選擇逐幀 PNG 輸出目錄")
-        onAccepted: { gifDirectory.text = root.controller.localFile(selectedFolder); gifExportDialog.open() }
+        onAccepted: if (root.controller) { gifDirectory.text = root.controller.localFile(selectedFolder); gifExportDialog.open() }
     }
     FrostDialog {
         id: gifExportDialog
@@ -315,7 +330,7 @@ ColumnLayout {
             Tool { Layout.fillWidth: true; text: Theme.t("取消", "Cancel", "取消"); onClicked: gifExportDialog.reject() }
             Tool { Layout.fillWidth: true; primary: true; text: Theme.t("导出", "Export", "匯出"); enabled: gifPrefix.text.trim().length > 0 && (gifConflict.currentIndex !== 2 || gifOverwrite.checked); onClicked: gifExportDialog.accept() }
         }
-        onAccepted: root.session.exportFrames(gifDirectory.text, gifPrefix.text, ["skip", "rename", "overwrite"][gifConflict.currentIndex])
+        onAccepted: if (root.session) root.session.exportFrames(gifDirectory.text, gifPrefix.text, ["skip", "rename", "overwrite"][gifConflict.currentIndex])
         ColumnLayout {
             width: 420
             Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: Theme.t("每帧按合成后的完整画面无损写为 PNG，并保留透明度。", "Each fully composed frame is written losslessly as PNG with transparency.", "每幀依合成後的完整畫面無損寫為 PNG，並保留透明度。") }

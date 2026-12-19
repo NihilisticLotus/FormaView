@@ -51,32 +51,24 @@ public:
   };
   Lease acquire(bool foreground, std::stop_token stop) {
     std::unique_lock lock(mutex);
-    struct ForegroundWaiter {
-      std::size_t *count{};
-      std::condition_variable_any *cv{};
-      ForegroundWaiter(std::size_t *c, std::condition_variable_any *v)
-          : count(c), cv(v) {
-        if (count)
-          ++(*count);
-      }
-      ForegroundWaiter(const ForegroundWaiter &) = delete;
-      ForegroundWaiter &operator=(const ForegroundWaiter &) = delete;
-      void release() noexcept { count = nullptr; }
-      ~ForegroundWaiter() {
-        if (count) {
-          --(*count);
-          cv->notify_all();
-        }
-      }
-    } waiter{foreground ? &foreground_waiters : nullptr, &changed};
-    const auto ready = changed.wait(lock, stop, [&] {
-      return !active && (foreground || !foreground_waiters);
-    });
-    if (foreground) {
-      --foreground_waiters;
-      waiter.release();
+    if (foreground)
+      ++foreground_waiters;
+    bool cancelled = false;
+    try {
+      cancelled = !changed.wait(lock, stop, [&] {
+        return !active && (foreground || !foreground_waiters);
+      });
+    } catch (...) {
+      if (foreground && lock.owns_lock())
+        --foreground_waiters;
+      if (lock.owns_lock())
+        lock.unlock();
+      changed.notify_all();
+      throw;
     }
-    if (!ready) {
+    if (foreground)
+      --foreground_waiters;
+    if (cancelled) {
       lock.unlock();
       changed.notify_all();
       throw skeletal::Failure(ErrorCode::Cancelled,

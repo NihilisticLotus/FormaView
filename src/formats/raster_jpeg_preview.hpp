@@ -56,13 +56,18 @@ struct JpegPreviewState {
 
 #ifdef _MSC_VER
 #pragma warning(push)
-// Isolated libjpeg setjmp boundaries below contain only trivially destructible
-// locals. Non-trivial C++ objects live in JpegPreviewState above these frames.
+// Explicitly non-inlined libjpeg setjmp boundaries below contain only trivially
+// destructible locals; non-trivial C++ objects live in JpegPreviewState above.
 #pragma warning(disable : 4611)
+#define FORMAVIEW_SETJMP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define FORMAVIEW_SETJMP_NOINLINE __attribute__((noinline))
+#else
+#define FORMAVIEW_SETJMP_NOINLINE
 #endif
-inline bool jpeg_start_preview_c(JpegPreviewState *state,
-                                 const unsigned char *data, unsigned long size,
-                                 const PreviewRequest *r) {
+FORMAVIEW_SETJMP_NOINLINE inline bool
+jpeg_start_preview_c(JpegPreviewState *state, const unsigned char *data,
+                     unsigned long size, const PreviewRequest *r) {
   if (setjmp(state->jump))
     return false;
   state->created = true;
@@ -86,8 +91,8 @@ inline bool jpeg_start_preview_c(JpegPreviewState *state,
   state->components = static_cast<std::size_t>(c.output_components);
   return true;
 }
-inline bool jpeg_read_preview_c(JpegPreviewState *state,
-                                const PreviewRequest *r) {
+FORMAVIEW_SETJMP_NOINLINE inline bool
+jpeg_read_preview_c(JpegPreviewState *state, const PreviewRequest *r) {
   if (setjmp(state->jump))
     return false;
   auto &c = state->codec;
@@ -127,6 +132,7 @@ inline bool jpeg_read_preview_c(JpegPreviewState *state,
   jpeg_abort_decompress(&c);
   return true;
 }
+#undef FORMAVIEW_SETJMP_NOINLINE
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif

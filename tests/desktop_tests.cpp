@@ -15859,6 +15859,15 @@ private slots:
     QVERIFY(!view.pinAt(100, 100));
     view.setSize(QSizeF(400, 300));
     QVERIFY(view.imageRect().isEmpty());
+    // Self-destruction inside viewChanged() emitted from refresh()->fit() must
+    // not dereference a freed ImageView in subsequent update() calls.
+    auto victim = std::make_unique<ImageView>();
+    QPointer<ImageView> victimGuard(victim.get());
+    QObject::connect(victim.get(), &ImageView::viewChanged, victim.get(), [&] {
+      victim.reset();
+    });
+    victim->fit();
+    QVERIFY(victimGuard.isNull());
 #endif
   }
 

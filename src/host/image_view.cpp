@@ -340,7 +340,8 @@ void ImageView::refresh() {
   }
   if (fit_)
     fit();
-  update();
+  if (self)
+    update();
 }
 void ImageView::fit() {
   fit_ = true;
@@ -359,16 +360,16 @@ void ImageView::fit() {
                                   .92);
     }
   }
-  emit viewChanged();
   update();
+  emit viewChanged();
 }
 void ImageView::actual() {
   fit_ = false;
   actual_ = true;
   pan_ = {};
   zoom_ = 1. / (window() ? window()->effectiveDevicePixelRatio() : 1.);
-  emit viewChanged();
   update();
+  emit viewChanged();
 }
 void ImageView::setZoom(double z) {
   if (!std::isfinite(z))
@@ -376,26 +377,29 @@ void ImageView::setZoom(double z) {
   fit_ = false;
   actual_ = false;
   zoom_ = std::clamp(z, .0001, 256.);
-  emit viewChanged();
   update();
+  emit viewChanged();
 }
 void ImageView::setPan(QPointF p) {
   if (!std::isfinite(p.x()) || !std::isfinite(p.y()))
     return;
   fit_ = false;
   pan_ = p;
-  emit viewChanged();
   update();
+  emit viewChanged();
 }
 void ImageView::zoomAt(double factor, double x, double y) {
   if (!std::isfinite(factor) || factor <= 0)
     return;
+  const QPointer<ImageView> self(this);
   const auto old = zoom_;
   setZoom(zoom_ * factor);
+  if (!self)
+    return;
   const QPointF centre(width() / 2, height() / 2), cursor(x, y);
   pan_ = cursor - centre - (cursor - centre - pan_) * (zoom_ / old);
-  emit viewChanged();
   update();
+  emit viewChanged();
 }
 QRectF ImageView::imageRect() const {
   if (!previous_ || !session_)

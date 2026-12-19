@@ -111,16 +111,16 @@ Windows 事件查看器（Application 日志 ID 1000/1001）与 `%LOCALAPPDATA%\
 ### 修复策略
 
 - **`ImageSession` 两阶段安全轮询与生命周期隔离**（`src/host/image_session.hpp`、`src/host/image_session.cpp`）：
-  - `poll()` 引入基于 `QPointer<ImageSession>` 的 `PollGuard` 重入保护与 `pollPending_` 循环；`pollOnce()` 拆分为三阶段：① 先从 `pending_`、`activeSample_`、`exportTask_` 提取已完成任务（使用 `remaining` 向量整体替换，不再在迭代中 `erase`）；② 统一校验 `generation`、`requested_`、`contentGeneration_`、`sampleSequence_`、`sourceStamp` 与 `index` 后提交状态并派发合并后的最新取样请求；③ 最后统一发信号，每次 `emit` 后检查 `QPointer<ImageSession>`。
+  - `poll()` 将 `PollGuard`（`polling_`）作用域收缩到 Phase 1–2，Phase 3 发射信号前即释放，避免槽函数启动嵌套事件循环（如 `open()` + 等待）时被 starve/死锁，并移除无界 `pollPending_` 循环；`pollOnce()` 返回待发信号标志并仍拆为三阶段：① 先从 `pending_`、`activeSample_`、`exportTask_` 提取已完成任务（使用 `remaining` 向量整体替换，不再在迭代中 `erase`）；② 统一校验 `generation`、`requested_`、`contentGeneration_`、`sampleSequence_`、`sourceStamp` 与 `index` 后提交状态并派发合并后的最新取样请求（细化失败时复位 `previewRegion_` 以允许重试，异常空结果显式报错）；③ 最后统一发信号，每次 `emit` 后检查 `QPointer<ImageSession>`。
   - 将 `cache_` 改为 `std::shared_ptr<Cache>`，缓存条目与任务结果改为 `std::shared_ptr<const ImagePixels>`，消除后台任务对 `this` 的裸捕获；析构时先停两个 `QTimer`、取消全部任务再调用 `scheduler_.shutdown()`。
-  - 移除 `sampleSource_`，改用 `activeSample_` + `queuedSample_` 单飞合并调度并提高队列容量至 16，防止高频鼠标移动堆积任务与取消竞态；取消后立即清理已终态的 `pending_` 项。
+  - 移除 `sampleSource_`，改用 `activeSample_` + `queuedSample_` 单飞合并调度；对完全相同的在途目标提前返回而不重复重置 `pixel_` 或发射冗余 `pixelChanged()`；`submitSample()` 复用单 worker 独占的 `cache_->document` 避免悬停反复打开文件，并调整为先获取 `ImageAdmission` 再获取 Windows `ImageReadLease` 以避免等待准入时持有共享读锁阻塞外部写入；`queue_capacity` 设为 16（对应 `load`/`sample`/`export`/`cleanup` 4 个单槽任务及取消交接余量），取消后立即清理已终态的 `pending_` 项。
 - **解码器取消路径与 C 边界隔离**：
-  - `src/formats/raster_preview.hpp` 与 `src/formats/raster_jpeg_preview.hpp` 改为独立纯 C 帧 `setjmp`/`longjmp` 跳转并由 RAII 状态对象保证 `png_destroy_read_struct` / `jpeg_destroy_decompress` 顺序释放，取消不再向 `libpng`/`libjpeg` 内部抛 C++ 异常。
-  - `src/formats/raster_image.cpp`、`src/formats/extended_raster.cpp` 补全循环取消检查；`src/formats/image_conversion.cpp` 增加裁剪子资源边界校验；`src/service/image_batch.cpp` 为 `ImageGate::acquire()` 增加非拷贝 RAII `ForegroundWaiter` 并在取消路径解锁后唤醒等待线程。
+  - `src/formats/raster_preview.hpp` 与 `src/formats/raster_jpeg_preview.hpp` 改为显式 `noinline`（`__declspec(noinline)` / `__attribute__((noinline))`）隔离的 `setjmp`/`longjmp` 栈帧（仅含平凡析构局部变量），抽出 `png_setup_reader_c` 消除重复初始化，并由 RAII 状态对象保证 `png_destroy_read_struct` / `jpeg_destroy_decompress` 顺序释放，取消不再向 `libpng`/`libjpeg` 内部抛 C++ 异常。
+  - `src/formats/raster_image.cpp`、`src/formats/extended_raster.cpp` 补全循环取消检查；`src/formats/image_conversion.cpp` 增加裁剪子资源边界校验；`src/service/image_batch.cpp` 简化 `ImageGate::acquire()` 的 `foreground_waiters` 异常安全维护，仅在持锁时递减并在解锁后唤醒等待线程。
 - **`ImageView` 与 QML 防护**：
-  - `src/host/image_view.cpp` 连接 `QObject::destroyed` 并在回调首行显式 `session_.clear()`、停止 `previewTimer_`、重置 `previous_`，同时在 `fit()`/`imageRect()`/`pickAt()`/`refresh()` 增加空指针与 `QPointer<ImageView>` 保护。
-  - `src/host/ImagePane.qml` 增加空值守卫与 `Component.onDestruction` 断开逻辑；`src/host/PixelPanel.qml` 在面板不可见时停止驱动隐藏读数文本更新。
-- **ASAN 与 CTest 构建配置**（`CMakeLists.txt`、`tests/CMakeLists.txt`、`src/host/CMakeLists.txt`、`src/render/CMakeLists.txt`）：为 `MSVC` 配置 `CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO`/`MINSIZEREL` 映射到 Release CRT，为 `MSVC AND FORMAVIEW_ASAN` 添加 STL 容器注解关闭宏、编译器运行库 `PATH` 和 `image_groups`/`export_flow` 的 ASAN 超时预算，并补齐各测试的 `Qt6::Core`/`OpenEXR::OpenEXR` 运行时 `PATH`。
+  - `src/host/image_view.cpp` 连接 `QObject::destroyed` 并在回调首行显式 `session_.clear()`、停止 `previewTimer_`、重置 `previous_`；将 `fit()`/`actual()`/`alignWith()`/`setZoom()`/`setPan()`/`zoomAt()` 的 `update()` 移至 `emit viewChanged()` 之前并在 `refresh()`/`zoomAt()` 补充 `QPointer<ImageView>` 守卫，同时在 `fit()`/`imageRect()`/`pickAt()` 增加空指针保护。
+  - `src/host/ImagePane.qml` 收敛并补齐全部 `controller`/`session` 空值守卫派生属性与 `Component.onDestruction` 断开逻辑；`src/host/PixelPanel.qml` 在面板不可见时停止驱动隐藏读数文本更新。
+- **ASAN 与 CTest 构建配置**（`CMakeLists.txt`、`tests/CMakeLists.txt`、`src/host/CMakeLists.txt`、`src/render/CMakeLists.txt`）：为 `MSVC` 配置 `CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO`/`MINSIZEREL` 映射到 Release CRT，为 `MSVC AND FORMAVIEW_ASAN` 添加 `_DISABLE_VECTOR_ANNOTATION`/`_DISABLE_STRING_ANNOTATION`（已知盲区：MSVC ASan 下不再检测 `std::vector`/`std::string` 的 `size..capacity` 区间越界，仍完整保留堆块外越界与 UAF 检测）、编译器运行库 `PATH` 和 `image_groups`/`export_flow` 的 ASAN 超时预算，并补齐各测试的 `Qt6::Core`/`OpenEXR::OpenEXR` 运行时 `PATH`。
 
 ### ASAN 与 Release 验证结果及新增回归测试
 
