@@ -24,7 +24,7 @@ $site = Join-Path $venv 'Lib/site-packages'
 Get-ChildItem -LiteralPath $site -Directory -Filter '*.dist-info' | ForEach-Object {
     $package = $_
     Get-ChildItem -LiteralPath $package.FullName -File -Recurse | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE)' } | ForEach-Object {
-        $relative = [IO.Path]::GetRelativePath($package.FullName, $_.FullName)
+        $relative = $_.FullName.Substring($package.FullName.TrimEnd('\', '/').Length + 1)
         $target = Join-Path (Join-Path $licenses $package.Name) $relative
         New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
         Copy-Item -LiteralPath $_.FullName -Destination $target
