@@ -326,6 +326,12 @@ class DesktopTests final : public QObject {
       result.append(visualItems(child, name));
     return result;
   }
+  QPoint fileTabCenter(QQuickItem *tabs, const QString &path) {
+    for (auto *tab : visualItems(tabs, "assetTab"))
+      if (tab->property("filePath").toString() == path)
+        return tab->mapToScene(tab->boundingRect().center()).toPoint();
+    return {-1, -1};
+  }
   void clickVisibleMenuItem(const char *name) {
     QTRY_VERIFY(item(name) && item(name)->isEnabled());
     // Menu delegates get their final hit rectangles during the layout frame.
@@ -764,14 +770,8 @@ private slots:
       QTRY_COMPARE(current(), path);
     };
     const auto rightClick = [&](const QString &path) {
-      const auto point = [&]() -> QPoint {
-        for (auto *tab : visualItems(tabs, "assetTab"))
-          if (tab->property("filePath").toString() == path)
-            return tab->mapToScene(tab->boundingRect().center()).toPoint();
-        return {-1, -1};
-      };
-      QTRY_VERIFY(point().x() >= 0);
-      QTest::mouseClick(window_, Qt::RightButton, {}, point());
+      QTRY_VERIFY(fileTabCenter(tabs, path).x() >= 0);
+      QTest::mouseClick(window_, Qt::RightButton, {}, fileTabCenter(tabs, path));
       QTRY_VERIFY(menu->property("opened").toBool());
       QCOMPARE(menu->property("targetPath").toString(), path);
     };
@@ -815,6 +815,105 @@ private slots:
     QTRY_COMPARE(count(), 0);
     QTRY_COMPARE(work->property("currentPage").toString(), QString("browse"));
     for (const auto &file : {a, b, c, d}) QVERIFY(QFileInfo::exists(file));
+  }
+  void fileTabDragReorder() {
+    auto *work = item("workspace");
+    auto *tabs = item("assetTabs");
+    QVERIFY(work && tabs);
+    const auto current = [&] { return work->property("openedPath").toString(); };
+    const auto point = [&](const QString &path) { return fileTabCenter(tabs, path); };
+    const auto a = fixture_ + "/图片0.png", b = fixture_ + "/图片1.png";
+    const auto c = fixture_ + "/图片12.png", d = fixture_ + "/图片3.png";
+    for (const auto &path : {a, b, c, d}) {
+      desktop_->openPath(path);
+      QTRY_COMPARE(current(), path);
+    }
+    QTRY_VERIFY(!desktop_->busy());
+    QTRY_VERIFY(point(d).x() > point(c).x() && point(c).x() > point(b).x());
+    const auto drag = [&](const QString &from, const QString &to) {
+      const auto start = point(from), end = point(to);
+      QVERIFY(start.x() >= 0 && end.x() >= 0);
+      QTest::mousePress(window_, Qt::LeftButton, {}, start);
+      QTest::mouseMove(window_, start + QPoint(start.x() < end.x() ? 20 : -20, 0), 20);
+      QTest::mouseMove(window_, end, 20);
+      QTest::mouseRelease(window_, Qt::LeftButton, {}, end);
+    };
+    const auto revision = desktop_->sessionRevision();
+    // The adjacent folder button can resize while a different directory loads.
+    const auto slotX = [&](const QString &path) { return qRound(tabs->mapFromScene(point(path)).x()); };
+    const int firstX = slotX(a), secondX = slotX(b);
+    drag(a, d); // B C D A
+    QTRY_COMPARE(slotX(b), firstX);
+    QVERIFY(slotX(b) < slotX(c) && slotX(c) < slotX(d) && slotX(d) < slotX(a));
+    drag(d, b); // D B C A
+    QTRY_COMPARE(slotX(d), firstX);
+    QTRY_COMPARE(slotX(b), secondX);
+    QVERIFY(slotX(b) < slotX(c) && slotX(c) < slotX(a));
+    QCOMPARE(tabs->property("count").toInt(), 4);
+    QCOMPARE(current(), d);
+    QCOMPARE(desktop_->sessionRevision(), revision);
+    save("file-tab-reordered");
+
+    work->forceActiveFocus();
+    QTRY_VERIFY(work->property("tabShortcutsEnabled").toBool());
+    QTest::keyClick(window_, Qt::Key_Tab, Qt::ControlModifier);
+    QTRY_COMPARE(current(), b);
+    QTest::mouseClick(window_, Qt::RightButton, {}, point(b));
+    clickVisibleMenuItem("assetTabCloseRight");
+    QTRY_COMPARE(tabs->property("count").toInt(), 2);
+    QTRY_VERIFY(point(d).x() >= 0 && point(d).x() < point(b).x());
+    QTest::mouseClick(window_, Qt::LeftButton, {}, point(d));
+    QTRY_COMPARE(current(), d);
+    QTest::keyClick(window_, Qt::Key_W, Qt::ControlModifier);
+    QTRY_COMPARE(current(), b);
+    QTest::keyClick(window_, Qt::Key_W, Qt::ControlModifier);
+    QTRY_COMPARE(tabs->property("count").toInt(), 0);
+  }
+  void fileTabDragOverflow() {
+    auto *work = item("workspace");
+    auto *tabs = item("assetTabs");
+    QVERIFY(work && tabs);
+    const auto size = window_->size();
+    const auto restore = qScopeGuard([&] { window_->resize(size); });
+    window_->resize(820, 620);
+    const auto file = [&](int i) { return fixture_ + QString("/图片%1.png").arg(i); };
+    for (int i = 0; i < 12; ++i) {
+      desktop_->openPath(file(i));
+      QTRY_COMPARE(work->property("openedPath").toString(), file(i));
+    }
+    QTRY_COMPARE(tabs->property("count").toInt(), 12);
+    QTRY_VERIFY(!desktop_->busy());
+    // Wait for the deferred positionViewAtIndex and delegate layout before pressing.
+    QSignalSpy frame(window_, &QQuickWindow::frameSwapped);
+    window_->update();
+    QTRY_VERIFY(!frame.isEmpty());
+    const auto point = [&](int i) { return fileTabCenter(tabs, file(i)); };
+    QTRY_VERIFY(tabs->property("atXEnd").toBool() && !tabs->property("atXBeginning").toBool());
+    const auto revision = desktop_->sessionRevision();
+    const auto dragToEdge = [&](bool left) {
+      QTRY_VERIFY(tabs->contains(tabs->mapFromScene(point(11))));
+      const auto start = point(11);
+      const auto edge = tabs->mapToScene({left ? 3. : tabs->width() - 3., tabs->height() / 2}).toPoint();
+      QTest::mousePress(window_, Qt::LeftButton, {}, start);
+      QTest::mouseMove(window_, start + QPoint(left ? -20 : 20, 0), 20);
+      QTest::mouseMove(window_, edge, 20);
+      const auto release = qScopeGuard([&] { QTest::mouseRelease(window_, Qt::LeftButton, {}, edge); });
+      QTRY_VERIFY(tabs->property("draggedTab").value<QQuickItem *>());
+      QTRY_VERIFY_WITH_TIMEOUT(tabs->property(left ? "atXBeginning" : "atXEnd").toBool(), 4000);
+    };
+    dragToEdge(true);
+    if (QTest::currentTestFailed()) return;
+    QTRY_VERIFY(point(11).x() >= 0 && point(11).x() < point(0).x());
+    dragToEdge(false);
+    if (QTest::currentTestFailed()) return;
+    QTRY_VERIFY(point(10).x() >= 0 && point(11).x() > point(10).x());
+    QCOMPARE(desktop_->sessionRevision(), revision);
+    QCOMPARE(tabs->property("count").toInt(), 12);
+    QTest::mouseClick(window_, Qt::RightButton, {}, point(11));
+    clickVisibleMenuItem("assetTabCloseOthers");
+    QTRY_COMPARE(tabs->property("count").toInt(), 1);
+    QTest::keyClick(window_, Qt::Key_W, Qt::ControlModifier);
+    QTRY_COMPARE(tabs->property("count").toInt(), 0);
   }
   void nativeLibraryNavigation() {
     auto *work = item("workspace");

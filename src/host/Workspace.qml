@@ -80,7 +80,7 @@ Item {
         id: tabMenu
         objectName: "assetTabMenu"
         property string targetPath: ""
-        readonly property int targetIndex: root.tabIndex(targetPath)
+        readonly property int targetIndex: visible ? root.tabIndex(targetPath) : -1
         function present(path: string, position: point): void {
             targetPath = path
             popup(root, position.x, position.y)
@@ -440,19 +440,24 @@ Item {
                 text: root.controller.directory.split("/").pop() || Theme.t("工作区","Workspace","工作區")
                 hint: Theme.t("打开目录","Open folder","開啟目錄"); onClicked: folderDialog.present()
             }
-            ListView {
-                id: assetTabs; objectName: "assetTabs"; orientation: ListView.Horizontal; clip: true; spacing: 4
+            ReorderableTabBar {
+                id: assetTabs; objectName: "assetTabs"
                 Layout.fillWidth: true; Layout.fillHeight: true; model: openedAssets
+                onMoveTab: (from, to) => openedAssets.move(from, to, 1)
                 delegate: Item {
                     id: tab
                     objectName: "assetTab"
+                    required property int index
                     required property string filePath
+                    readonly property bool dragging: assetTabs.draggedTab === tab
+                    z: dragging ? 2 : 1
+                    transform: Translate { x: tab.dragging ? assetTabs.contentX + assetTabs.dragX - tab.x : 0 }
                     TapHandler {
                         acceptedButtons: Qt.RightButton
                         onTapped: point => tabMenu.present(tab.filePath, tab.mapToItem(root, point.position))
                     }
                     readonly property string label: filePath.split("/").pop()
-                    readonly property bool showClose: hover.hovered || selectTab.visualFocus || closeTab.visualFocus
+                    readonly property bool showClose: !assetTabs.draggedTab && (hover.hovered || selectTab.visualFocus || closeTab.visualFocus)
                     width: Math.min(194, selectTab.implicitWidth)
                     height: selectTab.implicitHeight
                     y: (assetTabs.height - height) / 2
@@ -460,13 +465,18 @@ Item {
                     Tool {
                         id: selectTab
                         anchors.fill: parent
-                        text: tab.label; quiet: true; checked: root.openedPath === tab.filePath; hint: tabMenu.visible ? "" : tab.filePath
+                        text: tab.label; quiet: !tab.dragging; checked: root.openedPath === tab.filePath
+                        hint: tabMenu.visible || assetTabs.draggedTab ? "" : tab.filePath
                         fileKind: root.controller.fileKindForPath(tab.filePath) || "file"
                         onClicked: {
                             if (tab.filePath !== root.openedPath || root.controller.requested !== tab.filePath)
                                 root.controller.openPath(tab.filePath)
                             else root.navigate("assets")
                         }
+                    }
+                    Rectangle {
+                        anchors.fill: parent; visible: tab.dragging
+                        radius: Theme.radius; color: "transparent"; border.color: Theme.accent
                     }
                     Tool {
                         id: closeTab
