@@ -752,6 +752,70 @@ private slots:
     QTRY_COMPARE(work->property("currentPage").toString(), QString("browse"));
     QVERIFY(window_->isVisible());
   }
+  void fileTabContextMenu() {
+    auto *work = item("workspace");
+    auto *tabs = item("assetTabs");
+    auto *menu = window_->findChild<QObject *>("assetTabMenu");
+    QVERIFY(work && tabs && menu);
+    const auto current = [&] { return work->property("openedPath").toString(); };
+    const auto count = [&] { return tabs->property("count").toInt(); };
+    const auto open = [&](const QString &path) {
+      desktop_->openPath(path);
+      QTRY_COMPARE(current(), path);
+    };
+    const auto rightClick = [&](const QString &path) {
+      const auto point = [&]() -> QPoint {
+        for (auto *tab : visualItems(tabs, "assetTab"))
+          if (tab->property("filePath").toString() == path)
+            return tab->mapToScene(tab->boundingRect().center()).toPoint();
+        return {-1, -1};
+      };
+      QTRY_VERIFY(point().x() >= 0);
+      QTest::mouseClick(window_, Qt::RightButton, {}, point());
+      QTRY_VERIFY(menu->property("opened").toBool());
+      QCOMPARE(menu->property("targetPath").toString(), path);
+    };
+    const auto a = fixture_ + "/图片0.png", b = fixture_ + "/图片1.png";
+    const auto c = fixture_ + "/图片2.png", d = fixture_ + "/图片3.png";
+    for (const auto &file : {a, b, c, d}) open(file);
+    QTRY_COMPARE(count(), 4);
+    const auto revision = desktop_->sessionRevision();
+    rightClick(b);
+    QCOMPARE(current(), d);
+    save("file-tab-context-menu");
+    clickVisibleMenuItem("assetTabClose");
+    QTRY_COMPARE(count(), 3);
+    QCOMPARE(current(), d);
+    QCOMPARE(desktop_->sessionRevision(), revision);
+    rightClick(c);
+    clickVisibleMenuItem("assetTabCloseRight");
+    QTRY_COMPARE(count(), 2);
+    QTRY_COMPARE(current(), c);
+    rightClick(c);
+    QVERIFY(item("assetTabCloseRight") && !item("assetTabCloseRight")->isEnabled());
+    QTest::keyClick(window_, Qt::Key_Escape);
+    QTRY_VERIFY(!menu->property("visible").toBool());
+    open(d);
+    open(a);
+    const auto retained = desktop_->sessionRevision();
+    rightClick(c);
+    clickVisibleMenuItem("assetTabCloseRight");
+    QTRY_COMPARE(count(), 2);
+    QCOMPARE(current(), a);
+    QCOMPARE(desktop_->sessionRevision(), retained);
+    open(b);
+    rightClick(c);
+    clickVisibleMenuItem("assetTabCloseOthers");
+    QTRY_COMPARE(count(), 1);
+    QTRY_COMPARE(current(), c);
+    rightClick(c);
+    QVERIFY(item("assetTabCloseOthers") && !item("assetTabCloseOthers")->isEnabled());
+    QVERIFY(item("assetTabCloseRight") && !item("assetTabCloseRight")->isEnabled());
+    clickVisibleMenuItem("assetTabClose");
+    QTRY_COMPARE(count(), 0);
+    QTRY_COMPARE(work->property("currentPage").toString(), QString("browse"));
+    for (const auto &file : {a, b, c, d}) QVERIFY(QFileInfo::exists(file));
+  }
   void nativeLibraryNavigation() {
     auto *work = item("workspace");
     QVERIFY(work);

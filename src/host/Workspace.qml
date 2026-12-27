@@ -11,11 +11,12 @@ Item {
     property bool browsing: true
     readonly property string openedPath: controller.asset.path || ""
     ListModel { id: openedAssets }
+    function sameTabPath(a: string, b: string): bool {
+        return a === b || (Qt.platform.os === "windows" && a.toLowerCase() === b.toLowerCase())
+    }
     function tabIndex(path: string): int {
         for (let i = 0; i < openedAssets.count; ++i) {
-            const candidate = openedAssets.get(i).filePath
-            if (candidate === path || (Qt.platform.os === "windows" && candidate.toLowerCase() === path.toLowerCase()))
-                return i
+            if (sameTabPath(openedAssets.get(i).filePath, path)) return i
         }
         return -1
     }
@@ -38,20 +39,73 @@ Item {
         controller.openPath(openedAssets.get((index + offset + count) % count).filePath)
     }
     function closeAssetTab(path: string): void {
+        closeAssetTabs(path, "single")
+    }
+    function closeAssetTabs(path: string, mode: string): void {
         const index = tabIndex(path)
         if (index < 0) return
-        openedAssets.remove(index)
-        Qt.callLater(() => { if (root.tabIndex(path) < 0) root.controller.archiveBrowser.release(path) })
-        if (path !== (openedPath || controller.requested) && openedAssets.count) {
+        const removed = []
+        function removeRange(start, count) {
+            if (count <= 0) return
+            for (let i = start; i < start + count; ++i)
+                removed.push(openedAssets.get(i).filePath)
+            openedAssets.remove(start, count)
+        }
+        // Remove the right range first so the target index stays valid.
+        if (mode === "single") removeRange(index, 1)
+        else {
+            removeRange(index + 1, openedAssets.count - index - 1)
+            if (mode === "others") removeRange(0, index)
+        }
+        if (!removed.length) return
+        Qt.callLater(() => {
+            for (const file of removed)
+                if (root.tabIndex(file) < 0) root.controller.archiveBrowser.release(file)
+        })
+        const wasClosed = file => removed.some(candidate => sameTabPath(candidate, file))
+        if (openedAssets.count && !wasClosed(openedPath || controller.requested)) {
             // Supersede a tab selection whose inspection has not finished yet.
-            if (path === controller.requested && openedPath) controller.openPath(openedPath)
+            if (openedPath && wasClosed(controller.requested)) controller.openPath(openedPath)
             return
         }
+        // Switch at most once. For both bulk actions the target is the nearest survivor.
         controller.clearAsset()
         if (openedAssets.count) controller.openPath(openedAssets.get(Math.min(index, openedAssets.count - 1)).filePath)
         else {
             setFocusMode(false)
             navigate("browse")
+        }
+    }
+    AppPopupMenu {
+        id: tabMenu
+        objectName: "assetTabMenu"
+        property string targetPath: ""
+        readonly property int targetIndex: root.tabIndex(targetPath)
+        function present(path: string, position: point): void {
+            targetPath = path
+            popup(root, position.x, position.y)
+        }
+        AppMenuItem {
+            objectName: "assetTabClose"
+            text: Theme.t("关闭", "Close", "關閉")
+            enabled: tabMenu.targetIndex >= 0
+            onTriggered: root.closeAssetTab(tabMenu.targetPath)
+            Label {
+                anchors.right: parent.right; anchors.rightMargin: 14; anchors.verticalCenter: parent.verticalCenter
+                text: KeyBindings.binding("close"); font.pixelSize: Theme.compactText; color: Theme.muted
+            }
+        }
+        AppMenuItem {
+            objectName: "assetTabCloseOthers"
+            text: Theme.t("关闭其他标签页", "Close other tabs", "關閉其他分頁")
+            enabled: tabMenu.targetIndex >= 0 && openedAssets.count > 1
+            onTriggered: root.closeAssetTabs(tabMenu.targetPath, "others")
+        }
+        AppMenuItem {
+            objectName: "assetTabCloseRight"
+            text: Theme.t("关闭右侧标签页", "Close tabs to the right", "關閉右側分頁")
+            enabled: tabMenu.targetIndex >= 0 && tabMenu.targetIndex < openedAssets.count - 1
+            onTriggered: root.closeAssetTabs(tabMenu.targetPath, "right")
         }
     }
     readonly property string currentPage: settingsVisible ? "settings" : workspacePage
@@ -169,7 +223,14 @@ Item {
         enabled: root.fileShortcutsEnabled && (!root.videoWorkspace || root.drawerFileFocused)
         onActivated: fileActionDialog.present(root.fileShortcutPath(), true)
     }
-    Shortcut { sequence: KeyBindings.binding("close"); enabled: root.tabShortcutsEnabled; autoRepeat: false; onActivated: root.closeAssetTab(root.openedPath) }
+    Shortcut {
+        sequence: KeyBindings.binding("close"); enabled: root.tabShortcutsEnabled || tabMenu.visible; autoRepeat: false
+        onActivated: {
+            const path = tabMenu.visible ? tabMenu.targetPath : root.openedPath
+            if (tabMenu.visible) tabMenu.close()
+            root.closeAssetTab(path)
+        }
+    }
     Shortcut { sequence: KeyBindings.binding("nextTab"); enabled: root.tabShortcutsEnabled && openedAssets.count > 1; onActivated: root.cycleAssetTab(1) }
     Shortcut { sequence: KeyBindings.binding("prevTab"); enabled: root.tabShortcutsEnabled && openedAssets.count > 1; onActivated: root.cycleAssetTab(-1) }
     Shortcut { sequence: KeyBindings.binding("open"); enabled: !root.settingsVisible && (!root.editing() || sequence === "Ctrl+O"); onActivated: fileDialog.present() }
@@ -380,11 +441,16 @@ Item {
                 hint: Theme.t("打开目录","Open folder","開啟目錄"); onClicked: folderDialog.present()
             }
             ListView {
-                id: assetTabs; orientation: ListView.Horizontal; clip: true; spacing: 4
+                id: assetTabs; objectName: "assetTabs"; orientation: ListView.Horizontal; clip: true; spacing: 4
                 Layout.fillWidth: true; Layout.fillHeight: true; model: openedAssets
                 delegate: Item {
                     id: tab
+                    objectName: "assetTab"
                     required property string filePath
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: point => tabMenu.present(tab.filePath, tab.mapToItem(root, point.position))
+                    }
                     readonly property string label: filePath.split("/").pop()
                     readonly property bool showClose: hover.hovered || selectTab.visualFocus || closeTab.visualFocus
                     width: Math.min(194, selectTab.implicitWidth)
@@ -394,7 +460,7 @@ Item {
                     Tool {
                         id: selectTab
                         anchors.fill: parent
-                        text: tab.label; quiet: true; checked: root.openedPath === tab.filePath; hint: tab.filePath
+                        text: tab.label; quiet: true; checked: root.openedPath === tab.filePath; hint: tabMenu.visible ? "" : tab.filePath
                         fileKind: root.controller.fileKindForPath(tab.filePath) || "file"
                         onClicked: {
                             if (tab.filePath !== root.openedPath || root.controller.requested !== tab.filePath)
@@ -408,7 +474,7 @@ Item {
                         width: 24; height: 24; leftPadding: 5; rightPadding: 5
                         visible: tab.showClose
                         iconName: "close"
-                        hint: Theme.t("关闭标签", "Close tab", "關閉標籤") + " · " + tab.label
+                        hint: tabMenu.visible ? "" : Theme.t("关闭标签", "Close tab", "關閉標籤") + " · " + tab.label
                         background: Rectangle { radius: 5; color: closeTab.hovered || closeTab.visualFocus ? Theme.hover : selectTab.checked ? Theme.selection : Theme.raised }
                         onClicked: root.closeAssetTab(tab.filePath)
                     }
