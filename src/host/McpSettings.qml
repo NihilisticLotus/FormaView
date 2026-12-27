@@ -39,8 +39,17 @@ ScrollView {
                 }
             }
             SettingsRow {
-                label: Theme.t("连接客户端", "Connect a client", "連接用戶端")
-                description: Theme.t("首次使用时，将配置添加到支持 stdio 的 MCP 客户端。以后开启即可重新连接。", "Add this configuration to your stdio MCP client once. Turn MCP on to reconnect.", "首次使用時，將設定加入支援 stdio 的 MCP 用戶端。之後開啟即可重新連線。")
+                label: Theme.t("程序路径（stdio）", "Command (stdio)", "程式路徑（stdio）")
+                description: Theme.t("粘贴到客户端的命令栏，参数留空即可发现图片、视频和 FBX 工具。访问文件前请开启 MCP。", "Paste into the command field. Leave arguments empty to discover image, video and FBX tools. Enable MCP for file access.", "貼到用戶端的命令欄，參數留空即可探索圖片、影片和 FBX 工具。存取檔案前請開啟 MCP。")
+                Tool {
+                    objectName: "mcpCopyCommand"
+                    text: Theme.t("复制程序路径", "Copy command", "複製程式路徑")
+                    onClicked: root.controller.copy(root.service.mcpCommand)
+                }
+            }
+            SettingsRow {
+                label: Theme.t("JSON 配置", "JSON configuration", "JSON 設定")
+                description: Theme.t("适用于支持 mcpServers 的客户端。与上方方式二选一。", "For clients that accept mcpServers. Use either method, not both.", "適用於支援 mcpServers 的用戶端。與上方方式擇一。")
                 Tool {
                     objectName: "mcpCopyConfig"
                     text: Theme.t("复制连接配置", "Copy configuration", "複製連線設定")
@@ -68,7 +77,7 @@ ScrollView {
                     : Theme.t("关闭 MCP 后可更改访问范围。", "Turn MCP off to change folder access.", "關閉 MCP 後可變更存取範圍。")
             }
         }
-        Readout { Layout.fillWidth: true; label: Theme.t("当前构建的输出目标", "Output targets in this build", "目前組建的輸出目標"); value: (root.service.capabilities.write_targets || []).join(" / ").toUpperCase() }
+        Readout { Layout.fillWidth: true; label: Theme.t("当前构建的输出目标", "Output targets in this build", "目前組建的輸出目標"); value: (root.service.capabilities.write_targets || []).concat(root.service.capabilities.model_export?.output_formats || []).join(" / ").toUpperCase() }
     }
     FrostFolderDialog { parentWindow: root.Window.window; id: inputFolder; onAccepted: root.controller.preference("mcpInputRoot", root.controller.localFile(selectedFolder)) }
     FrostFolderDialog { parentWindow: root.Window.window; id: outputFolder; onAccepted: root.controller.preference("mcpOutputRoot", root.controller.localFile(selectedFolder)) }

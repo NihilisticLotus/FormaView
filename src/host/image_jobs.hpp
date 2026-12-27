@@ -23,6 +23,7 @@ class ImageJobs final : public QObject {
   Q_PROPERTY(bool mcpEnabled READ mcpEnabled NOTIFY changed)
   Q_PROPERTY(bool mcpStarting READ mcpStarting NOTIFY changed)
   Q_PROPERTY(QString mcpDefaultRoot READ mcpDefaultRoot CONSTANT)
+  Q_PROPERTY(QString mcpCommand READ mcpCommand CONSTANT)
   Q_PROPERTY(QString endpoint READ endpoint NOTIFY changed)
   Q_PROPERTY(QVariantMap lastClient READ lastClient NOTIFY changed)
   Q_PROPERTY(QVariantList inputInfo READ inputInfo NOTIFY changed)
@@ -73,6 +74,7 @@ public:
   Q_INVOKABLE void discoveryPage(int offset);
   bool mcpStarting() const { return mcpStarting_; }
   QString mcpDefaultRoot() const;
+  QString mcpCommand() const;
   Q_INVOKABLE void startDesktopMcp(const QString &input, const QString &output, bool overwrite);
   Q_INVOKABLE QString desktopMcpConfiguration() const;
   Q_INVOKABLE void setMcpEnabled(bool);

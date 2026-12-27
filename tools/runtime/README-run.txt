@@ -32,6 +32,12 @@ This is a functional run directory, not an installer.
   - ABC: Ogawa polygon cache preview and current-sample static FBX export.
 
 MCP（可选 / optional）
+  快速接入：添加本地 stdio MCP 服务，command 填本安装目录下 mcp\formaview-mcp.exe 的完整路径。
+  在“软件设置 → MCP 与权限”点击“复制程序路径”，args 和 env 留空即可。不要把参数拼入命令路径。
+  重新连接或刷新工具缓存，tools/list 应包含 plan_fbx_export、plan_fbx_batch 和 plan_fbx_clips。
+  桌面未开启共享时也可调用 get_image_capabilities(source_extension="glb") 查看构建能力。
+  connection.state=desktop_offline 时，请先打开桌面 MCP 开关再访问素材，或使用下方后台配置。
+  If only seven tools appear, check for an older executable or an explicit single-file CLI configuration.
   导出：get_image_capabilities(source_extension) 可按输入后缀查询输出格式。plan_image_conversion
   按输出后缀和实际通道准备图片转换。plan_fbx_export 支持源坐标或目标软件预设、单位和动画片段。
   plan_image_batch 接收 1–4096 个选中的图片路径、输出目录与扩展名，逐项匹配通道，保留原主名。
@@ -67,9 +73,9 @@ MCP（可选 / optional）
   停止共享后，已提交的任务可在任务中心管理。
 
   无窗口工作流：将客户端 command 指向本包 mcp\formaview-mcp.exe，不传 --connect。
-  在该客户端配置的 env 中设置 FORMAVIEW_DESKTOP_SCOPE 为一个 UTF-8 JSON 文件的绝对路径。例如：
+  args 填 ["--scope", "D:/FormaView/scope.json"]，或在 env 中设置 FORMAVIEW_DESKTOP_SCOPE 为该 UTF-8 JSON 文件的绝对路径。例如：
     {"input_roots":["D:/Media/Videos","D:/Media/Textures"],"output_roots":["D:/FormaView输出"],"allow_overwrite":false}
-  目录须已存在。适配器随连接启动同一包的 formaview.exe，断开后退出。后台视频默认暂停，使用无声输出。
+  目录须已存在。适配器在首次使用时启动同一包的 formaview.exe，断开后退出。后台视频默认暂停，使用无声输出。
   open_asset 返回 asset_id。用 control_video 播放、暂停、定位、调速和调音量；用 step_video_frame 单帧前进或后退。
   capture_video_frame 将当前视频帧写入授权目录的新 PNG。传 at_seconds 可在一次调用中暂停、定位并截图；完成后停在该帧。requested_seconds 和 player_position 分别记录请求时间和实际定位时间，两帧之间的时间可能不同。输出同时返回宽高、字节数和 SHA-256。
   export_video_contact_sheet 将 1–16 个源视频画面排成一张带时间标注的 PNG。默认均匀取 9 帧，可传 sample_count 更改数量，或用 times 指定时间与顺序。columns 控制每行 1–4 格。导出到已授权目录中的新文件。

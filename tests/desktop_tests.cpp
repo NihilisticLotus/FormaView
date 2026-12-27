@@ -10005,6 +10005,12 @@ private slots:
         "contentY",
         0.);
     QTest::qWait(60);
+    auto *copyCommand = item("mcpCopyCommand");
+    QVERIFY(copyCommand && copyCommand->isEnabled());
+    QGuiApplication::clipboard()->clear();
+    QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
+                      copyCommand->mapToScene(copyCommand->boundingRect().center()).toPoint());
+    QTRY_COMPARE(QGuiApplication::clipboard()->text(), service->mcpCommand());
     auto *copy = item("mcpCopyConfig");
     QVERIFY(copy && copy->isEnabled());
     QGuiApplication::clipboard()->clear();
@@ -10017,6 +10023,7 @@ private slots:
             .object()["mcpServers"]
             .toObject()["formaview-images"]
             .toObject();
+    QCOMPARE(config["command"].toString(), service->mcpCommand());
     QVERIFY(QFileInfo(config["command"].toString()).isFile());
     QCOMPARE(config["args"].toArray().first().toString(), QString("--connect"));
     save("mcp-copy-config");

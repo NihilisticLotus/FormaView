@@ -1,10 +1,10 @@
-"""MCP stdio adapter for the shared native image request boundary.
+"""FormaView stdio server. Discovery is independent of desktop availability.
 
-Explicit environment configuration is required. With FORMAVIEW_IMAGE_ENDPOINT
-it exposes the durable native batch service. Scope-only mode is the single-file
-technical worker endpoint and does not advertise batch operations.
-It does not change user MCP configuration or grant filesystem scope.
+The default connection follows the local desktop's opt-in sharing switch.
+Only explicit scope configuration starts a private host. No MCP client
+configuration, file permissions or default export directories are created.
 """
+import argparse
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 import json
@@ -22,15 +22,60 @@ from mcp.types import LATEST_PROTOCOL_VERSION
 from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
-# The desktop publishes a fresh session pipe in this per-user file on each enable.
-# Resolve it per call so a registered client can survive a host restart.
-desktop_link = None
-if __name__ == '__main__' and sys.argv[1:2] == ['--connect']:
-    if len(sys.argv) != 3 or not Path(sys.argv[2]).is_absolute():
-        raise SystemExit('Usage: --connect <absolute desktop connection file>')
-    desktop_link = Path(sys.argv[2])
-background_scope = None if desktop_link else os.environ.get('FORMAVIEW_DESKTOP_SCOPE')
-configured_endpoint = None if desktop_link else os.environ.get('FORMAVIEW_IMAGE_ENDPOINT')
+
+def default_desktop_link() -> Path:
+    # Match QStandardPaths::AppLocalDataLocation, including stdio clients that
+    # pass a minimal environment without LOCALAPPDATA.
+    local = os.environ.get('LOCALAPPDATA')
+    if not local or not Path(local).is_absolute():
+        if sys.platform == 'win32':
+            import ctypes
+            folder = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x001C, None, 0, folder) == 0:  # CSIDL_LOCAL_APPDATA
+                local = folder.value
+        if not local or not Path(local).is_absolute():
+            local = Path.home() / 'AppData/Local'
+    return Path(local) / 'FormaView/FormaView/mcp/connection.json'
+
+
+def connection_settings():
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False,
+        description='FormaView stdio MCP: images, video and FBX exports. '
+                    'Default: follow the desktop MCP switch; no arguments required.')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--connect', type=Path, help='Absolute path to a desktop connection JSON file')
+    modes.add_argument('--scope', type=Path, help='Absolute path to an authorized JSON scope for a private background host')
+    args = parser.parse_args()
+    explicit = args.connect or args.scope
+    if explicit:
+        if not explicit.is_absolute():
+            parser.error('--connect and --scope require an absolute path')
+        return args.connect, args.scope, None, False
+    scope = os.environ.get('FORMAVIEW_DESKTOP_SCOPE')
+    endpoint = os.environ.get('FORMAVIEW_IMAGE_ENDPOINT')
+    if scope == '' or endpoint == '':
+        parser.error('Remove empty FORMAVIEW_DESKTOP_SCOPE or FORMAVIEW_IMAGE_ENDPOINT values')
+    if scope and endpoint:
+        parser.error('Choose a background scope or an existing endpoint')
+    if scope or endpoint:
+        return None, scope, endpoint, False
+    # The old seven-tool CLI worker must be selected explicitly, never by
+    # omission. Reject an incomplete worker instead of changing permissions.
+    if 'FORMAVIEW_IMAGE_CLI' in os.environ or 'FORMAVIEW_IMAGE_SCOPE' in os.environ:
+        if not all(os.environ.get(k) for k in ('FORMAVIEW_IMAGE_CLI', 'FORMAVIEW_IMAGE_SCOPE')):
+            parser.error('Single-file mode requires both FORMAVIEW_IMAGE_CLI and FORMAVIEW_IMAGE_SCOPE')
+        return None, None, None, False
+    return default_desktop_link(), None, None, True
+
+
+desktop_link, background_scope, configured_endpoint, auto_desktop = (
+    connection_settings() if __name__ == '__main__' else (None, None, None, False))
+adapter_path = Path(sys.executable) if getattr(sys, 'frozen', False) else Path(__file__)
+host_executable = adapter_path.resolve().parent.parent / 'formaview.exe'
+DESKTOP_HELP = ('Open FormaView and turn on MCP in Settings > MCP and permissions. '
+                'For headless access, restart the adapter with --scope <absolute scope.json> '
+                'or set FORMAVIEW_DESKTOP_SCOPE.')
 MAX_EXPORT_ITEMS = 4096
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 batch_enabled = bool(desktop_link or configured_endpoint or background_scope)
@@ -46,11 +91,9 @@ window_lock = asyncio.Lock()
 @asynccontextmanager
 async def scoped_host(option):
     scope = Path(background_scope)
-    adapter = Path(sys.executable) if getattr(sys, 'frozen', False) else Path(__file__)
-    executable = adapter.resolve().parent.parent / 'formaview.exe'
-    if not scope.is_absolute() or not scope.is_file() or not executable.is_file():
-        raise ValueError('Use the packaged adapter and an existing absolute desktop scope file')
-    process = await asyncio.create_subprocess_exec(str(executable), option, str(scope), str(os.getpid()),
+    if not scope.is_absolute() or not scope.is_file() or not host_executable.is_file():
+        raise ValueError('Use the packaged adapter with --scope <absolute path to an existing scope.json>.')
+    process = await asyncio.create_subprocess_exec(str(host_executable), option, str(scope), str(os.getpid()),
         stdout=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         async with asyncio.timeout(30):
@@ -59,7 +102,7 @@ async def scoped_host(option):
                     endpoint = json.loads(line)['endpoint']
                     break
             else:
-                raise RuntimeError('FormaView exited before its scoped endpoint was ready')
+                raise RuntimeError('Background host failed to start. Check the scope JSON and existing input/output roots.')
         yield endpoint, process
     finally:
         try:
@@ -86,10 +129,9 @@ async def host_lifetime(_server):
     if not background_scope:
         yield {}
         return
-    if configured_endpoint:
-        raise ValueError('Choose a background scope or an existing endpoint')
+    # Answer initialize and tools/list without waiting for Qt, video startup
+    # or an accessible scope file. Start the private host on first use.
     async with AsyncExitStack() as stack:
-        active_endpoint, _ = await stack.enter_async_context(scoped_host('--mcp-background'))
         owned_hosts = stack
         try:
             yield {}
@@ -97,10 +139,25 @@ async def host_lifetime(_server):
             owned_hosts = window_endpoint = window_process = window_asset = active_endpoint = None
 
 
-server = FastMCP('FormaView', lifespan=host_lifetime, instructions=(
-    'Open a scoped image or video to obtain an asset_id. Pause before stepping. '
-    'Use read_texture_pixel for stored samples and read_texture_region for area statistics. Query get_image_capabilities '
-    'with a source extension for export targets. Conversion requires native preflight and approval.'))
+async def background_endpoint():
+    global active_endpoint
+    async with window_lock:
+        if not active_endpoint:
+            active_endpoint, _ = await owned_hosts.enter_async_context(scoped_host('--mcp-background'))
+        return active_endpoint
+
+
+instructions = 'FormaView: inspect images and models. Query get_image_capabilities with an input extension for targets. '
+if batch_enabled:
+    instructions += (
+        'Export models/animations to FBX with plan_fbx_export (one file), plan_fbx_batch, plan_fbx_clips '
+        'or plan_abc_samples (static samples). Use inspect_model for clip IDs. For FBX and images, '
+        'review get_image_plan, submit_image_job only after approval, then poll get_image_job. ')
+if desktop_enabled:
+    instructions += 'Use open_asset for image/video playback. Pause before stepping. '
+if desktop_link:
+    instructions += 'Tools remain visible while desktop sharing is off. ' + DESKTOP_HELP
+server = FastMCP('FormaView', lifespan=host_lifetime, instructions=instructions)
 workers = asyncio.Semaphore(2)
 controls = asyncio.Semaphore(4)
 
@@ -187,8 +244,15 @@ async def native_request(request: dict[str, Any], *, endpoint=None) -> dict[str,
             if not isinstance(endpoint, str) or not endpoint:
                 raise ValueError('Missing desktop endpoint')
         except (OSError, KeyError, ValueError, TypeError) as error:
-            raise RuntimeError('Open FormaView and turn on MCP in Settings.') from error
+            if auto_desktop and isinstance(error, FileNotFoundError) and request['operation'] == 'capabilities':
+                async with workers:
+                    caps = await offline_capabilities()
+                caps['connection'] = dict(state='desktop_offline', next_step=DESKTOP_HELP)
+                return caps
+            raise RuntimeError(DESKTOP_HELP) from error
     endpoint = endpoint or active_endpoint
+    if not endpoint and background_scope:
+        endpoint = await background_endpoint()
     if endpoint:
         params = server.get_context().session.client_params
         if params is not None:
@@ -240,19 +304,44 @@ async def native_request(request: dict[str, Any], *, endpoint=None) -> dict[str,
     return result
 
 
+async def offline_capabilities():
+    # The packaged binary can report its build capabilities without a scope.
+    # This never starts a service, opens an asset or grants file access.
+    if not host_executable.is_file():
+        raise RuntimeError(DESKTOP_HELP)
+    process = await asyncio.create_subprocess_exec(
+        str(host_executable), '--capabilities', stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), 10)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    if process.returncode:
+        raise RuntimeError('Could not query local FormaView capabilities. ' + DESKTOP_HELP)
+    return json.loads(output)
+
+
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 async def get_image_capabilities(source_extension: str | None = None) -> dict[str, Any]:
-    """List native readers/targets, or filter by an input extension such as .JPG, glb or abc.
+    """Discover image and FBX conversion tools and formats. Filter by an extension such as .JPG, glb or abc.
 
     Availability does not guarantee that a particular file, variant or conversion
     is compatible. Inspect actual data and review preflight before submission.
     """
     caps = await native_request({'version': 1, 'operation': 'capabilities'})
+    if batch_enabled and 'fbx' in caps.get('model_export', {}).get('output_formats', []):
+        caps['fbx_export'] = dict(single='plan_fbx_export', batch='plan_fbx_batch', clips='plan_fbx_clips',
+                                  inspect='inspect_model', review='get_image_plan', submit='submit_image_job',
+                                  status='get_image_job')
     if source_extension is None or 'error' in caps:
         return caps
     ext = source_extension.strip().lower().removeprefix('.')
     plan_limit = caps.get('max_export_plan_items', 64)
     result = {'source_extension': ext, 'kind': 'unsupported', 'output_formats': []}
+    if 'connection' in caps:
+        result['connection'] = caps['connection']
     if '.' + ext in caps.get('read_extensions', []):
         result.update(kind='image', output_formats=caps['write_targets'])
         if batch_enabled:
@@ -274,6 +363,8 @@ async def get_image_capabilities(source_extension: str | None = None) -> dict[st
         if ext in model.get('input_formats', []) or ext == sample.get('input'):
             result.update(kind='model', output_formats=model['output_formats'],
                           output_axes=model['output_axes'], output_units=model['output_units'])
+            if 'fbx_export' in caps:
+                result['fbx_export'] = caps['fbx_export']
             if ext == sample.get('input'):
                 result['frame_export'] = sample
                 if batch_enabled:
@@ -870,7 +961,7 @@ async def plan_fbx_export(
     conflict: Literal['skip', 'rename', 'overwrite'] = 'skip',
     pairing_policy: FbxPairing | None = None, companion: str | None = None,
 ) -> dict[str, Any]:
-    """Preflight one FBX in a named coordinate system and unit. Source conventions are the default.
+    """Convert a model or animation to FBX: preflight one export with optional output axes and units.
 
     Use inspect_model for stable clip IDs. PSA animations default to all clips as separate stacks.
     Pair PSK/PSKX with animation=PSA, or PSA with reference=PSK/PSKX. Pairing is strict by default.
@@ -943,7 +1034,7 @@ async def plan_fbx_batch(
     reference: str | None = None, pairing_policy: FbxPairing | None = None,
     name_template: str | None = None, source_root: str | None = None,
 ) -> dict[str, Any]:
-    """Preflight one FBX per selected source, using a shared coordinate preset and unit.
+    """Batch convert models to FBX: preflight one file per source using shared axes and units.
 
     Includes meshes and, by default, every embedded animation as a separate stack.
     For ABC inputs specify the zero-based sample to bake as static geometry.
@@ -1054,7 +1145,7 @@ async def create_image_plan(items: list[dict[str, Any]]) -> dict[str, Any]:
 async def get_image_plan(plan_id: str, offset: int = 0, limit: int = 100, summary_only: bool = False,
                          outputs_only: bool = False,
                          output_action: Literal['create', 'rename', 'skip', 'overwrite'] | None = None) -> dict[str, Any]:
-    """Read preflight details, output paths or a summary before approval.
+    """Review image or FBX export preflight, output paths and losses before approval.
 
     summary_only reports item states, losses by code, errors and planned create/rename/skip/overwrite
     outcomes. Counts reflect completed preflights so far. Each category includes its affected item
@@ -1080,7 +1171,7 @@ async def get_image_plan(plan_id: str, offset: int = 0, limit: int = 100, summar
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
 async def submit_image_job(plan_id: str, approval_digest: str, idempotency_key: str, acknowledge_losses: bool = False) -> dict[str, Any]:
-    """Submit an approved immutable plan. Reusing the same key and arguments returns the original job, including after restart; differing arguments conflict.
+    """Submit an approved image or FBX export plan. Reusing the same key and arguments returns the original job, including after restart; differing arguments conflict.
 
     Input changes are rejected per item at execution. Explicit loss acknowledgement is
     required if preflight reports any loss. Client disconnect does not cancel jobs.
@@ -1091,7 +1182,7 @@ async def submit_image_job(plan_id: str, approval_digest: str, idempotency_key: 
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 async def get_image_job(job_id: str, offset: int = 0, limit: int = 100, summary_only: bool = False) -> dict[str, Any]:
-    """Read committed paths, hashes and item outcomes. Set summary_only to poll state and counts across all items."""
+    """Read image or FBX job status, committed paths, hashes and item outcomes. Set summary_only to poll state and counts across all items."""
     if summary_only:
         if offset != 0 or limit != 100:
             raise ValueError('Use either summary_only or item pagination.')

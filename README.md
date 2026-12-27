@@ -231,7 +231,7 @@ JPEG、BMP、TGA 等其他目标也会依据源通道、数值范围和目标编
 
 ## MCP 集成
 
-MCP 默认关闭。启用后可在授权目录内检查素材、读取贴图像素、控制主程序的视频播放、保存视频帧和管理转换任务。
+桌面文件共享默认关闭。支持本机 **stdio MCP** 的客户端仅填写适配器的绝对路径，即可发现图片、视频、模型检查和 FBX 导出工具。读取素材或执行任务前，需开启桌面共享或指定后台授权文件。
 
 ### 连接方式
 
@@ -246,13 +246,43 @@ flowchart LR
 
 桌面应用和 MCP 共用图片能力、文件范围授权、预检规则与任务记录。Windows 开发包内置独立适配器，可直接连接支持 stdio 的 MCP 客户端。完整的 MCP 运行目录配置说明见 [`tools/runtime/README-run.txt`](tools/runtime/README-run.txt)。
 
-### 后台连接
+### 只填程序路径（推荐）
 
-将 stdio 客户端的命令设为安装目录中的 `mcp/formaview-mcp.exe`，在客户端的环境变量中将 `FORMAVIEW_DESKTOP_SCOPE` 指向本机 UTF-8 JSON 范围文件的绝对路径。文件包含 `input_roots`、`output_roots` 和 `allow_overwrite`，目录须已存在。适配器为本次连接启动独立的无窗口主程序，断开后退出。后台视频默认暂停，播放期间静音。
+1. 在“软件设置 → MCP 与权限”中点“复制程序路径”。在客户端添加本地 stdio 服务，把路径作为 **command**，**args** 和 **env** 留空。不要将命令和参数拼成一个文件名。
+2. 重新连接或刷新客户端工具缓存。`tools/list` 应包含 `plan_fbx_export`、`plan_fbx_batch`、`plan_fbx_clips` 和 `plan_abc_samples`。即使未打开桌面端，安装版也能用 `get_image_capabilities(source_extension="glb")` 查看 FBX 目标和调用步骤。若返回 `connection.state=desktop_offline`，当前仅可查询构建能力。
+3. 在 FormaView 设置里选择输入和输出目录，打开 MCP 开关。客户端下一次调用会自动连接。关闭开关会停止访问，不会切换到其他目录。只发现 7 个工具时，请检查是否仍在使用旧适配器或显式设置了旧版 `FORMAVIEW_IMAGE_CLI` 和 `FORMAVIEW_IMAGE_SCOPE`。
+
+支持 `mcpServers` 的客户端可合并以下条目（按实际安装路径修改）；ZCode 的 `mcp.servers` 中只需合并内部的 `formaview` 条目。不要覆盖已有服务。
+
+```json
+{
+  "mcpServers": {
+    "formaview": { "command": "C:/Program Files/FormaView/mcp/formaview-mcp.exe", "args": [] }
+  }
+}
+```
+
+使用 TOML 的客户端可填写等价条目：
+
+```toml
+[mcp_servers.formaview]
+command = "C:/Program Files/FormaView/mcp/formaview-mcp.exe"
+args = []
+```
+
+### 后台连接（无需打开桌面窗口）
+
+将同一个命令的参数设为 `["--scope", "D:/FormaView/scope.json"]`，或在客户端的环境变量中将 `FORMAVIEW_DESKTOP_SCOPE` 指向该 UTF-8 JSON 文件的绝对路径。目录须已存在。例如：
+
+```json
+{"input_roots":["D:/Assets"],"output_roots":["D:/Exports"],"allow_overwrite":false}
+```
+
+首次调用需要原生服务的工具时，适配器才为此连接启动独立的无窗口主程序，断开后退出。后台视频默认暂停，播放期间静音。`--scope` 与 `--connect` 互斥；显式参数优先于环境变量。后台授权文件无效时不会改用桌面权限。
 
 先用 `open_asset` 获取 `asset_id`，再调用播放控制或截图。切换素材后重新取 ID。单独取色可以直接传贴图路径，无须先打开。已有 GUI 会话可按下方步骤连接。
 
-### 连接已打开的窗口
+### 连接已打开的窗口（兼容已有 `--connect` 配置）
 
 1. 打开“软件设置 → MCP 与权限”，打开 MCP 开关。首次使用会在“文档/FormaView/MCP”创建 Input 和 Output 文件夹。也可在开启前指定已有目录；旧版保存的目录继续有效。
 2. 首次连接时点击“复制连接配置”，把配置添加到支持 stdio 的客户端。使用旧版手动配置的客户端也只需替换一次。
@@ -264,7 +294,7 @@ flowchart LR
 
 | 工具 | 用途 |
 |---|---|
-| `get_image_capabilities` | 查询当前运行目录的转换能力。可传 `source_extension` 按输入扩展名筛选目标格式，模型结果还包含可选坐标系和单位 |
+| `get_image_capabilities` | 查询图片和 FBX 转换能力。可传 `source_extension` 筛选目标格式，模型结果还包含坐标系、单位和 `fbx_export` 工具名 |
 | `inspect_image` | 检查授权范围内的图片、通道和子资源。只想查看索引、尺寸和窗口时，可用 `inventory_only=true` 分页读取目录 |
 | `read_texture_pixel` | 后台读取指定子资源的源通道和解释值，坐标从数据窗口左上角的 (0, 0) 起算 |
 | `read_texture_region` | 逐通道统计源图矩形区域的最小值、最大值和平均值。宽、高各支持 1–256 像素，可指定 GIF 帧、DDS 表面或 EXR 部件 |

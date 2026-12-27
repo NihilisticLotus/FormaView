@@ -1135,15 +1135,15 @@ namespace {
 QString desktopLinkPath() {
   return QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath("mcp/connection.json");
 }
-QString desktopAdapterPath() {
-  return QDir(QCoreApplication::applicationDirPath()).filePath("mcp/formaview-mcp.exe");
 }
+QString ImageJobs::mcpCommand() const {
+  return QDir(QCoreApplication::applicationDirPath()).filePath("mcp/formaview-mcp.exe");
 }
 QString ImageJobs::mcpDefaultRoot() const {
   return QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)).filePath("FormaView/MCP");
 }
 QString ImageJobs::desktopMcpConfiguration() const {
-  QJsonObject command{{"command", desktopAdapterPath()}};
+  QJsonObject command{{"command", mcpCommand()}};
   if (mcpEnabled() && !desktopLinkLock_)
     command["env"] = QJsonObject{{"FORMAVIEW_IMAGE_ENDPOINT", endpointName_}, {"FORMAVIEW_DESKTOP", "1"}};
   else
@@ -1159,7 +1159,7 @@ void ImageJobs::releaseDesktopMcp() {
 }
 void ImageJobs::startDesktopMcp(const QString &input, const QString &output, bool overwrite) {
   if (mcpEnabled() || mcpStarting_ || busy_) return;
-  if (!QFileInfo(desktopAdapterPath()).isFile()) {
+  if (!QFileInfo(mcpCommand()).isFile()) {
     error_ = tr("MCP adapter is missing from this installation");
     emit changed();
     return;
