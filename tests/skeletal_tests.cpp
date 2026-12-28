@@ -756,6 +756,20 @@ void fbx(const std::filesystem::path &directory) {
     const auto aligned = write_fbx_traced(coupled, 0, aligned_path, &m);
     check(aligned.sample_subdivisions == 1 && aligned.audited_world_matrix_error <= 0.0005,
           "Fixed-axis motion was not represented by a linear Euler channel");
+    // The opening take can hold the bone still. A fixed-axis motion in a
+    // later take must not need extra subframes just because of stack order.
+    {
+        auto delayed = coupled;
+        delayed.sequences.push_back(a.sequences[1]);
+        for (std::size_t i = 2 * delayed.bones.size(); i < delayed.keys.size(); ++i)
+            delayed.keys[i].rotation = {};
+        const std::array<std::size_t, 2> selection{1, 0};
+        std::vector<sk::FbxWriteResult> audits;
+        const auto encoded = sk::encode_fbx_clips(delayed, selection, &m, {}, &audits);
+        check(!encoded.empty() && audits.size() == 2 && audits[1].sample_subdivisions == 1 &&
+                  audits[1].audited_world_matrix_error <= 0.0005,
+              "Holding a bone in the first take inflated its later fixed-axis bake");
+    }
     // Changing rotation axes still needs refinement. Keep a third source frame
     // so this fixture cannot be made exact by aligning a single fixed axis.
     coupled.sequences[0].frame_count = 3;

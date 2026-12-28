@@ -62,6 +62,20 @@
 3. 每页只需一份计划。审核、提交并核对结果后，把 `directory_page.next_offset` 作为下一次的 `page_offset`，同时带上原 `membership_digest`，其余参数不变。若 `next_offset` 为 null 则结束。成员变化时会返回 `input_changed`，重新从首页开始，使用 `skip` 避免覆盖。成员摘要不替代提交时的文件内容核验。
 4. 预检不再重复序列化静态 FBX；编码错误仍可能发生在写入阶段，请核对每项状态。仅看进度时传 `summary_only=true`，查看详情时用 `offset` / `limit` 翻页。
 
+### 不想手动翻页：批量命令行示例
+
+仓库的 `tools/mcp/fbx_folder.py` 是可选的 Windows 客户端，使用 Python 3.10+ 标准库，无需另外安装 MCP SDK。运行时使用已经安装的 FormaView MCP。示例中的 `scope.json` 需要授权以下两个独立的目录；请在输入、输出目录之外选择一个未使用的清单文件名。
+
+```powershell
+$opts = @('--adapter', 'C:/Program Files/FormaView/mcp/formaview-mcp.exe',
+          '--scope', 'D:/work/scope.json', '--review', 'D:/work/review.json')
+py -3 tools/mcp/fbx_folder.py @opts plan --input 'D:/assets/meshes' --output 'D:/exports' --format psk
+# 查看 review.json 中的输出路径、拒绝统计、损失和跳过项，再复制上一步打印的摘要。
+py -3 tools/mcp/fbx_folder.py @opts submit --confirm '清单的 SHA256'
+```
+
+`plan` 递归预检所有页，不写出 FBX。仅当接受清单中的预检损失时才给 `submit` 增加 `--accept-losses`。客户端断线后，保留清单和原 scope 文件，重复相同的提交命令可取回已提交的作业并继续后续页。已有输出只跳过，不能据此断定它们与新源文件一致。输入内容改变、进程崩溃或实际写入失败时先检查报告中的作业 ID，按下节恢复，不会擅自覆盖。
+
 ## 预检、提交与恢复
 
 1. 保存预检返回的 `plan_id`。用 `get_image_plan(plan_id=...)` 等到 `ready`，逐页检查输出路径、冲突处理和损失。
@@ -76,5 +90,6 @@
 ```powershell
 python tests/fbx_feedback_mcp_tests.py --adapter $adapter --output out/check-rig --bones 128 --mib 256 --offline
 python tests/mcp_export_recovery_tests.py --adapter $adapter --output out/check-reconnect
+python tests/mcp_folder_helper_tests.py --adapter $adapter --output out/check-folder-client
 python tests/mcp_static_fbx_tests.py --adapter $adapter --output out/check-static --format psk --count 128 --page-size 128 --all-pages
 ```

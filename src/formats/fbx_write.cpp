@@ -7,6 +7,7 @@
 #include "fbx_timing.hpp"
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #ifdef _WIN32
 #define NOMINMAX
@@ -231,6 +232,9 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         std::uint64_t rotation_channels{}, source_keys{};
     };
     std::vector<CurveProfile> profiles;
+    // A bone can be held throughout the first stack or the opening frames.
+    // Discover its first actual motion before scoring charts across all stacks.
+    std::vector<std::optional<Vec3>> opening_axis(model_only ? 0 : a.bones.size());
     std::uint64_t estimate{}, remaining_refinement_cost{};
     const auto charge = [&](std::uint64_t count, std::uint64_t bytes) {
         if (count > (options.limits.decoded_bytes - estimate) / bytes)
@@ -264,6 +268,15 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
                 const auto &q = x.rotation, &r = y.rotation;
                 constant[1] &= (q.x == r.x && q.y == r.y && q.z == r.z && q.w == r.w) ||
                                (q.x == -r.x && q.y == -r.y && q.z == -r.z && q.w == -r.w);
+                if (!constant[1] && !opening_axis[j]) {
+                    FbxAMatrix from, to;
+                    from.SetR(rotation(x));
+                    to.SetR(rotation(y));
+                    const auto delta = (to * from.Inverse()).GetQ();
+                    const auto length = std::hypot(delta[0], delta[1], delta[2]);
+                    if (length > 1e-10)
+                        opening_axis[j] = Vec3{delta[0] / length, delta[1] / length, delta[2] / length};
+                }
             }
         }
         // Each stack owns its constants: different clips may have different held poses.
@@ -471,9 +484,6 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
     const std::array<FbxVector4, 7> offsets{{{0,0,0}, {90,0,0}, {-90,0,0},
         {0,90,0}, {0,-90,0}, {0,0,90}, {0,0,-90}}};
     if (!model_only) {
-        const auto next_pose = paired
-            ? evaluate_paired(a, pairing, selection.front(), 1.0 / first_sequence.fps, options.psa_config, options.stop)
-            : evaluate(a, selection.front(), 1.0 / first_sequence.fps, options.stop);
         for (std::size_t j = 0; j < a.bones.size(); ++j) {
             FbxAMatrix first; first.SetR(rotation(first_pose.local[j]));
             for (std::size_t c = 0; c < offsets.size(); ++c) {
@@ -484,12 +494,9 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
             // chart's Z axis with that motion: Rz(t) * R0 then has a linear Z
             // Euler channel, even for a large opening rotation. Axis-aligned
             // +/-90-degree charts alone can leave this arc badly conditioned.
-            FbxAMatrix next; next.SetR(rotation(next_pose.local[j]));
-            const auto delta = (next * first.Inverse()).GetQ();
-            const auto length = std::sqrt(delta[0]*delta[0] + delta[1]*delta[1] + delta[2]*delta[2]);
             basis_candidates[j][7] = basis_candidates[j][0];
-            if (length > 1e-10) {
-                const auto x = delta[0]/length, y = delta[1]/length, z = delta[2]/length;
+            if (opening_axis[j]) {
+                const auto &[x, y, z] = *opening_axis[j];
                 FbxQuaternion align = z < -0.999999999 ? FbxQuaternion(1,0,0,0)
                                                      : FbxQuaternion(-y,x,0,1+z);
                 align.Normalize();
