@@ -1,5 +1,6 @@
 #include "scene_sdk.hpp"
 #include "fbx_selection.hpp"
+#include "fbx_timing.hpp"
 #include "formaview/image_path.hpp"
 #include <QCryptographicHash>
 #include <QDir>
@@ -484,6 +485,7 @@ Document Document::read(const std::filesystem::path &path,
           s.manager->GetIOSettings()->SetBoolProp(IMP_FBX_ANIMATION,false);
       } else s.clip_catalog = {}; // Preserve the full-load path for ambiguous take names.
     }
+    if (s.has_clip_catalog) apply_actorx_rates(bytes, s.clip_catalog, stop);
     if (s.has_clip_catalog && !inventory_only && selected_clips) {
       if (auto selectedBytes = select_fbx_takes(bytes,s.clip_catalog,*selected_clips,stop)) {
         if (qEnvironmentVariableIsSet("FORMAVIEW_EXPORT_PROFILE")) {
@@ -514,7 +516,7 @@ Document Document::read(const std::filesystem::path &path,
     }
     for (qsizetype i = 0; i < s.clip_catalog.size(); ++i) {
       auto clip = s.clip_catalog[i].toObject();
-      clip["fps"] = FbxTime::GetFrameRate(s.scene->GetGlobalSettings().GetTimeMode());
+      if (!clip.contains("fps")) clip["fps"] = fbx_timing::playback_rate(s.scene);
       s.clip_catalog[i] = clip;
     }
     { ProfileStage mediaProfile("preload_media"); s.preload_media(); }
@@ -551,8 +553,7 @@ QJsonObject Document::inspect() const {
         {"name", QString::fromUtf8(stack->GetName())},
         {"start", span.GetStart().GetSecondDouble()},
         {"end", span.GetStop().GetSecondDouble()},
-        {"fps",
-         FbxTime::GetFrameRate(s.scene->GetGlobalSettings().GetTimeMode())}});
+        {"fps", fbx_timing::playback_rate(s.scene)}});
   }
   if (s.has_clip_catalog) clips = s.clip_catalog;
   return {{"clips", clips},
@@ -563,7 +564,7 @@ QJsonObject Document::inspect() const {
           {"source_metadata", s.metadata},
           {"root_motion", "source"}};
 }
-QByteArray Document::encode(const QJsonObject &options, QJsonObject &result) {
+QByteArray Document::encode(const QJsonObject &options, QJsonObject &result, bool validate_static_only) {
   ProfileStage profile("scene_encode");
   ProfileStage preparationProfile("geometry_skin_axes_prepare");
   auto &s = impl_->source;
@@ -598,8 +599,17 @@ QByteArray Document::encode(const QJsonObject &options, QJsonObject &result) {
   if (s.scene->GetSrcObjectCount<FbxAnimStack>()) {
     auto *first = s.scene->GetSrcObject<FbxAnimStack>(0);
     s.scene->SetCurrentAnimationStack(first);
-    s.scene->GetGlobalSettings().SetTimelineDefaultTimeSpan(
-        first->GetLocalTimeSpan());
+    // An extracted take may have a different source FPS from the enclosing
+    // file. This edits the display rate only; never scale the curve times.
+    const auto fps = exported.first().toObject()["fps"].toDouble();
+    if (fps > 0 && fps != fbx_timing::playback_rate(s.scene))
+      fbx_timing::set_playback_rate(s.scene->GetGlobalSettings(), fps);
+    auto span = first->GetLocalTimeSpan();
+    for (int i = 1; i < s.scene->GetSrcObjectCount<FbxAnimStack>(); ++i) {
+      const auto next = s.scene->GetSrcObject<FbxAnimStack>(i)->GetLocalTimeSpan();
+      span.Set(std::min(span.GetStart(), next.GetStart()), std::max(span.GetStop(), next.GetStop()));
+    }
+    s.scene->GetGlobalSettings().SetTimelineDefaultTimeSpan(span);
   }
   if (!options["include_mesh"].toBool(true)) {
     for (int i = 0; i < s.scene->GetNodeCount(); ++i)
@@ -627,6 +637,19 @@ QByteArray Document::encode(const QJsonObject &options, QJsonObject &result) {
     FbxSystemUnit(units[unit] * 100).ConvertScene(s.scene);
   }
   s.check();
+  result = source;
+  result["clips"] = exported;
+  result["losses"] = s.losses;
+  result["output_coordinates"] = QJsonObject{
+      {"preset", axes},
+      {"unit", unit},
+      {"metres_per_unit",
+       s.scene->GetGlobalSettings().GetSystemUnit().GetScaleFactor() / 100.0}};
+  result["embedded_media"] = s.media.size();
+  // The static batch preflight has already parsed all geometry, checked
+  // dependencies, bindings, axis/unit conversion and losses. Only the
+  // approved convert needs SDK serialization and binary bind restoration.
+  if (validate_static_only) return {};
   Stream stream({}, s.limits.decoded_bytes, s.stop, true);
   preparationProfile.finish();
   ProfileStage writerProfile("fbx_write");
@@ -652,15 +675,6 @@ QByteArray Document::encode(const QJsonObject &options, QJsonObject &result) {
     throw sk::Failure(ErrorCode::ResourceLimit,
                       "FBX output byte budget exceeded");
   writerProfile.finish();
-  result = source;
-  result["clips"] = exported;
-  result["losses"] = s.losses;
-  result["output_coordinates"] = QJsonObject{
-      {"preset", axes},
-      {"unit", unit},
-      {"metres_per_unit",
-       s.scene->GetGlobalSettings().GetSystemUnit().GetScaleFactor() / 100.0}};
-  result["embedded_media"] = s.media.size();
   return restore_fbx_bind_matrices(stream.data, bindings.records, s.limits.decoded_bytes, s.stop);
 }
 QJsonObject execute(const QJsonObject &request, const AccessScope &scope,
@@ -755,6 +769,9 @@ QJsonObject execute(const QJsonObject &request, const AccessScope &scope,
     return result;
   }
   model_export::validate_options(options);
+  if (options.contains("bake_policy") || options.contains("bake_memory_mib") ||
+      options.contains("max_sample_subdivisions"))
+    invalid("FBX bake options require a PSA animation");
   for (const auto key_name :
        {"reference", "animation", "companion", "pairing_policy"})
     if (options.contains(key_name))
@@ -781,8 +798,8 @@ QJsonObject execute(const QJsonObject &request, const AccessScope &scope,
   if (conflict == ConflictPolicy::Rename && output.exists)
     throw sk::Failure(ErrorCode::Conflict,
                       "Approved name is occupied; preflight again");
-  for (const auto &source : inputs)
-    (void)inspect_output(scope, output.path, source, conflict, tree);
+  require_output_not_input(output, inputs);
+  const bool static_preflight = operation == "preflight" && options["static_mesh"].toBool();
   QJsonObject result;
   QByteArray encoded;
   if (reuse) {
@@ -791,11 +808,14 @@ QJsonObject execute(const QJsonObject &request, const AccessScope &scope,
     if (qEnvironmentVariableIsSet("FORMAVIEW_EXPORT_PROFILE"))
       std::fprintf(stderr,"export_profile prepared_output_hit\n");
   } else {
-    encoded = document->encode(options, result);
+    encoded = document->encode(options, result, static_preflight);
+    if (options["static_mesh"].toBool() && !result["has_mesh"].toBool())
+      invalid("Static FBX batch input has no mesh");
   }
   if (operation == "preflight") {
     prepared = {};
-    if (QFileInfo(QString::fromStdWString(input.resolved_path.wstring())).suffix().compare("fbx",Qt::CaseInsensitive)==0 &&
+    if (!static_preflight &&
+        QFileInfo(QString::fromStdWString(input.resolved_path.wstring())).suffix().compare("fbx",Qt::CaseInsensitive)==0 &&
         sources.size()==1 && references.size()==1 && result["losses"].toArray().isEmpty() &&
         encoded.size() <= 32*1024*1024)
       prepared = {cacheKey,encoded,result};
@@ -819,7 +839,7 @@ QJsonObject execute(const QJsonObject &request, const AccessScope &scope,
       {"overwrite", scope.allow_overwrite},
       {"output", QString::fromStdWString(output.path.wstring())},
       {"policy", QString::fromStdString(scope.policy_revision)},
-      {"implementation", "M12-scene-v5-exact-bindings"}};
+      {"implementation", "M12-scene-v7-take-time"}};
   const auto approval = QString::fromLatin1(
       QCryptographicHash::hash(
           QJsonDocument(approval_data).toJson(QJsonDocument::Compact),
@@ -833,7 +853,10 @@ QJsonObject execute(const QJsonObject &request, const AccessScope &scope,
   result["output"] = QString::fromStdWString(output.path.wstring());
   result["output_exists"] = output.exists;
   result["approval_digest"] = approval;
-  result["encoded_bytes"] = encoded.size();
+  if (static_preflight)
+    result["validation_stage"] = "scene-and-options";
+  else
+    result["encoded_bytes"] = encoded.size();
   if (operation == "preflight")
     return result;
   if (operation != "convert")

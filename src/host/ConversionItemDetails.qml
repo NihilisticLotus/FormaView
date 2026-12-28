@@ -12,7 +12,16 @@ Popup {
     readonly property var result: preflight ? entry.preflight || ({}) : entry.result || entry.preflight || ({})
     readonly property string output: result.committed_output || result.output || request.output || ""
     readonly property bool modelExport: request.options?.target === "fbx"
-    readonly property string clipSummary: (result.clips || []).map(c => c.name + " · " + Number(c.start).toFixed(3) + "–" + Number(c.end).toFixed(3) + " s").join("\n")
+    readonly property string clipSummary: (result.clips || []).map(c => {
+        let text = c.name + " · " + Number(c.start).toFixed(3) + "–" + Number(c.end).toFixed(3) + " s"
+        if (c.fps > 0) text += " · " + Number(Number(c.fps).toFixed(6)) + " fps"
+        if (c.audited_world_matrix_error !== undefined) {
+            text += "\n" + Theme.t("矩阵误差 %1 · 蒙皮上界 %2 cm", "Matrix error %1 · skin bound %2 cm", "矩陣誤差 %1 · 蒙皮上界 %2 cm")
+                    .arg(Number(c.audited_world_matrix_error).toPrecision(4)).arg(Number(c.audited_skin_position_bound).toPrecision(4))
+            if (c.precision_reduced) text += " · " + Theme.t("已降级", "Reduced", "已降級") + " (" + c.precision_limit + ")"
+        }
+        return text
+    }).join("\n")
     parent: Overlay.overlay
     x: parent ? Math.max(0, (parent.width - width) / 2) : 0
     y: parent ? Math.max(0, (parent.height - height) / 2) : 0
@@ -46,6 +55,8 @@ Popup {
                     model: (root.result.losses || []).concat(root.result.notices || [])
                     ExplainedText { required property var modelData; Layout.fillWidth: true; kind: "loss"; code: modelData.code; detail: modelData.detail }
                 }
+                Readout { visible: !!root.result.bake; Layout.fillWidth: true; label: Theme.t("烘焙预算与误差上限", "Bake budget and error limit", "烘焙預算與誤差上限")
+                    value: root.result.bake ? Number(root.result.bake.memory_bytes / 1048576).toFixed(0) + " MiB · " + root.result.bake.error_limit : "" }
                 Readout { visible: root.modelExport; Layout.fillWidth: true; label: Theme.t("动作与根运动", "Clips and root motion", "動作與根運動"); value: root.clipSummary + "\n" + Theme.t("保留源根运动；每个动作独立 Stack / Take。", "Source root motion; each clip is an independent Stack/Take.", "保留來源根運動；每個動作獨立 Stack / Take。") }
                 Readout { visible: root.modelExport; Layout.fillWidth: true; label: Theme.t("坐标与单位", "Axes and units", "座標與單位"); value: (root.result.output_coordinates?.preset || "—") + " · " + (root.result.output_coordinates?.unit || "—") + " · " + (root.result.output_coordinates?.metres_per_unit ?? "—") + " m/unit" }
                 Readout { visible: root.modelExport && !!root.result.psa_companion; Layout.fillWidth: true; label: "PSA .config"; value: JSON.stringify(root.result.psa_companion || {}, null, 2) }

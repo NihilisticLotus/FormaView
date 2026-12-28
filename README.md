@@ -278,7 +278,7 @@ args = []
 {"input_roots":["D:/Assets"],"output_roots":["D:/Exports"],"allow_overwrite":false}
 ```
 
-首次调用需要原生服务的工具时，适配器才为此连接启动独立的无窗口主程序，断开后退出。后台视频默认暂停，播放期间静音。`--scope` 与 `--connect` 互斥；显式参数优先于环境变量。后台授权文件无效时不会改用桌面权限。
+在 `--scope` 模式下，导出服务按完整授权配置复用，预检与写入不依赖原 stdio 连接；无活动任务时，服务在空闲约 15 秒后退出，后续调用可重新读取任务记录。预览和播放仍由每个连接单独启动无窗口主程序，断开后退出。后台视频默认暂停，播放期间静音。`--scope` 与 `--connect` 互斥；显式参数优先于环境变量。后台授权文件无效时不会改用桌面权限。
 
 先用 `open_asset` 获取 `asset_id`，再调用播放控制或截图。切换素材后重新取 ID。单独取色可以直接传贴图路径，无须先打开。已有 GUI 会话可按下方步骤连接。
 
@@ -323,8 +323,8 @@ args = []
 | `cancel_image_work`、`retry_image_plan` | 请求取消任务或为未完成项目建立新的预检计划 |
 | `inspect_model` | 检查模型结构与稳定动画片段 ID |
 | `plan_fbx_export` | 为一个 FBX 设置输出坐标系、单位、网格、动画片段或 Alembic 采样帧。导出 PSA 时默认包含全部片段，也可用 `clip_ids` 指定子集 |
-| `plan_fbx_batch` | 将选中的 1–4096 个模型分别导出为 FBX，统一指定坐标系和单位。默认保留网格和内嵌动作，可用 `include_animations=false` 仅导出模型。含 ABC 时需指定静态采样帧 `abc_sample` |
-| `plan_fbx_clips` | 按动画片段拆分 FBX。指定模型和授权输出目录即可为全部片段准备一批文件，也可用 `clip_ids` 选择其中一部分。每批最多 4096 项，文件名带源片段序号，默认跳过已有文件 |
+| `plan_fbx_batch` | 将选中的 1–4096 个模型分别导出为 FBX，统一指定坐标系和单位。默认保留网格和内嵌动作，可用 `include_animations=false` 仅导出模型。静态目录批量转换可用 `source_root` 和 `source_format` 代替路径列表，按页预检。含 ABC 时需指定静态采样帧 `abc_sample` |
+| `plan_fbx_clips` | 按动画片段拆分 FBX。指定模型和授权输出目录即可为全部片段准备一批文件，也可用 `clip_ids` 选择其中一部分。每批最多 4096 个片段，默认每段一个文件。可用 `clips_per_file` 分组，帧率不同时另起文件。默认文件名带源片段序号，跳过已有文件 |
 | `plan_abc_samples` | 从 Alembic 多边形缓存中连续或间隔选取采样，每个采样导出为一份静态 FBX。可指定坐标系、单位和文件名模板 |
 | `create_model_export_plan` | 创建模型/动画 FBX 导出的批量预检计划 |
 
@@ -367,6 +367,8 @@ FBX 可使用 `{clip}`。拆分动画时填入实际片段名，片段名中的�
 要从同一个 ABC 提取第 0、2、4 号采样，调用 `plan_abc_samples`，传入 `input`、`output_directory`、`first_sample=0`、`sample_count=3`、`stride=2`。预检会列出各采样的实际时间，确认一次即可写出三份 FBX。默认名称保留源采样编号，例如 `cloth-sample-0004.fbx`。省略数量会按步长选到末尾，每份计划最多 4096 项，并受单条请求 1 MiB 的限制。
 
 导出 ActorX 动作时，PSA 输入用 `reference` 指定 PSK/PSKX 骨架，PSK/PSKX 输入用 `animation` 指定 PSA。默认严格核对两者的骨骼记录。如果 PSA 的参考姿态是占位值，且已确认使用同一套骨骼，可显式选择 `pairing_policy="reference-skeleton"`，按骨名匹配并采用参考模型的层级和绑定姿态。`plan_fbx_export` 和 `plan_fbx_clips` 都可用 `companion` 指定轨道配置，覆盖该 PSA 同名的 `.config`。
+
+大骨架合并动画时，可在界面设置烘焙预算和精度，或用 MCP 的 `bake_memory_mib`、`bake_policy`。FBX 时间线使用源播放帧率，烘焙采用的局部加密采样不会提升播放速度。混合帧率的文件只有一个全局帧率，建议按帧率分组。参见 [FBX 大批量导出、烘焙和断线恢复](docs/fbx-export.md)。
 
 同一角色有多份 PSA 时，可向 `plan_fbx_batch` 传入这些动画路径和一个共享的 `reference`。每份 PSA 生成一个 FBX，保留各自的动画栈，并独立查找同名配置。混选的其他模型仍使用自身骨架。提交前可在 `get_image_plan` 的各项预检结果中核对配置来源、轨道规则、坐标系和单位。
 
@@ -444,7 +446,7 @@ FormaView 使用 `a.b.c` 表示产品阶段与迭代：
 
 ### MCP 连接断开后，任务会停止吗？
 
-不会自动停止。已提交任务保留在任务服务中。若要取消，请显式请求取消并继续查询任务状态，直到任务进入终态。
+普通 stdio 断开不会取消预检或已提交的导出。用原授权配置或同一桌面实例重连，按 `plan_id` / `job_id` 继续查询，或用 `list_image_jobs(kind="plan")` 和 `list_image_jobs(kind="job")` 找回 ID。若服务异常退出，先查状态；对 `interrupted` 使用 `retry_image_plan` 重新预检并确认，不能沿用旧审批。要取消请显式请求取消并等待终态。
 
 ## 数据安全与第三方许可
 

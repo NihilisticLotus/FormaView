@@ -15,7 +15,8 @@ public:
   Document(Document &&) noexcept;
   ~Document();
   QJsonObject inspect() const;
-  QByteArray encode(const QJsonObject &options, QJsonObject &result);
+  QByteArray encode(const QJsonObject &options, QJsonObject &result,
+                    bool validate_static_only = false);
 
 private:
   struct Impl;

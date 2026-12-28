@@ -25,6 +25,10 @@ QtObject {
         "actorx_material_slots": ["保留 ActorX 材质名称与槽位；源文件不含已解析的着色或贴图网络。", "ActorX material names and slots are kept; the source has no resolved shading or texture graph.", "保留 ActorX 材質名稱與槽位；來源檔不含已解析的著色或貼圖網路。"],
         "actorx_material_flags": ["ActorX 引擎材质标志保存在自定义属性中，不会自动生成着色网络。", "ActorX engine material flags are kept as custom properties; no shader graph is generated.", "ActorX 引擎材質旗標保存在自訂屬性中，不會自動產生著色網路。"],
         "actorx_auxiliary_material": ["辅助材质索引不会导出。", "Auxiliary material indices are not exported.", "輔助材質索引不會匯出。"],
+        "fbx_bake_bounded": ["仅当预算、键间距或精度限制细分时，允许矩阵分量误差和蒙皮位置误差（厘米）从 0.0005 放宽至 0.002。导出后请查看各片段的实测值。", "Only when refinement is limited, allow matrix component and skin position (cm) errors up to 0.002 instead of 0.0005. Check per-clip results.", "僅當預算、鍵間距或精度限制細分時，允許矩陣分量誤差和蒙皮位置誤差（公分）從 0.0005 放寬至 0.002。匯出後請查看各片段的實測值。"],
+        "fbx_bake_precision_reduced": ["部分片段已使用有限降级。请在详情中查看原因和误差。", "Some clips used bounded accuracy. See details for the cause and errors.", "部分片段已使用有限降級。請在詳情中查看原因和誤差。"],
+        "fbx_shared_timeline_rate": ["同一 FBX 共用首个片段的帧率，各片段保留原时长。需要各自的帧率时，请按片段分文件。", "One FBX uses the first clip’s frame rate and keeps each duration. Export separate files for individual rates.", "同一 FBX 共用首個片段的影格率，各片段保留原時長。需要各自的影格率時，請按片段分檔。"],
+        "fbx_dense_keys": ["包含密集子帧关键帧。导入时请保留子帧，避免合并相邻键。", "Dense sub-frame keys. Preserve sub-frames on import and avoid merging adjacent keys.", "包含密集子影格關鍵影格。匯入時請保留子影格，避免合併相鄰鍵。"],
         "psa_companion_unmatched_rule": ["PSA 同名 .config 中有规则没有匹配到任何轨道：{d}", "A rule in the PSA .config matched no track: {d}", "PSA 同名 .config 中有規則沒有比對到任何軌道：{d}"],
         "external_texture_unavailable": ["贴图无法读取或找不到，输出将缺少该贴图：{d}", "A texture could not be read or found; the output will lack it: {d}", "貼圖無法讀取或找不到，輸出將缺少該貼圖：{d}"],
         "morph_mesh_omitted": ["“只导出动画”不包含网格，基于网格的形态键（Blend Shape）被省略。", "Animation-only output has no mesh, so mesh-based blend shapes are omitted.", "「只匯出動畫」不含網格，基於網格的形態鍵（Blend Shape）被省略。"],
@@ -89,6 +93,8 @@ QtObject {
 
     // Specific messages; first match wins and replaces the generic headline.
     readonly property var messages: ([
+        [/FBX (?:source curve\/mesh estimate exceeds export budget|bake budget exhausted)/, ["超出 FBX 烘焙预算。请按片段分文件，或提高单个文件的预算。", "FBX bake budget exceeded. Export separate clips or raise the budget per file.", "超出 FBX 烘焙預算。請按片段分檔，或提高單一檔案的預算。"]],
+        [/FBX (?:curve precision|rotation bake) cannot meet requested/, ["无法达到指定的动画精度。请查看误差详情，或在烘焙精度中选择有限降级后预检。", "Requested accuracy cannot be met. Review the errors or preflight a bounded bake.", "無法達到指定的動畫精度。請查看誤差詳情，或在烘焙精度中選擇有限降級後預檢。"]],
         [/Desktop directory unavailable/, ["无法取得当前用户的桌面位置。请检查 Windows 桌面文件夹设置后重试。", "The current user's Desktop location is unavailable. Check the Windows Desktop folder settings and retry.", "無法取得目前使用者的桌面位置。請檢查 Windows 桌面資料夾設定後重試。"]],
         [/Directory unavailable:/, ["目录不可用。请检查路径和访问权限后重试。", "The folder is unavailable. Check the path and permissions and retry.", "目錄無法使用。請檢查路徑和存取權限後重試。"]],
         [/ABC archive contains no polygon meshes; unsupported schemas: (.+)$/, ["此 ABC 文件没有可预览的多边形网格，只包含暂不支持的对象类型：{1}。曲线、点、细分曲面与 NURBS 目前只识别、不显示。", "This ABC file has no previewable polygon meshes; it only contains unsupported object types: {1}. Curves, points, subdivision surfaces and NURBS are recognised but not displayed.", "此 ABC 檔案沒有可預覽的多邊形網格，只包含暫不支援的物件類型：{1}。曲線、點、細分曲面與 NURBS 目前只辨識、不顯示。"]],

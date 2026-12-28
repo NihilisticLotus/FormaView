@@ -120,7 +120,8 @@ struct ImageTaskGroups::Impl {
       const auto path = directory + '/' + name;
       if (!QFileInfo::exists(path + "/index.json")) continue; // Uncommitted creation is never adopted.
       auto g = std::make_shared<Group>();
-      g->manifest = load(path + "/index.json");
+      const auto saved = load(path + "/index.json");
+      g->manifest = saved;
       if (g->manifest["version"] != 1 || g->manifest["id"] != "group-" + name ||
           !g->manifest["batches"].isArray() || g->manifest["batches"].toArray().isEmpty())
         fail(ErrorCode::Io, "Invalid conversion group manifest");
@@ -132,11 +133,15 @@ struct ImageTaskGroups::Impl {
         if (requests.isEmpty() || requests.size() > 64) fail(ErrorCode::Io, "Invalid conversion group batch");
         const auto records = path + '/' + QString::number(i) + "/records";
         ImageBatchService child(scope, std::filesystem::path(records.toStdWString()), limits);
-        // Recover a submission committed just before its group index update.
-        for (const auto &file : QDir(records).entryList({"*.json"}, QDir::Files, QDir::Name)) {
-          const auto data = load(records + '/' + file);
-          if (data["kind"] == "plan") b["plan_id"] = data["id"];
-          if (data["kind"] == "job") b["job_id"] = data["id"];
+        // Recover a submission committed just before the group index update.
+        // The child already validated and reconciled its records. Reuse its
+        // inventory instead of rereading every file on every reconnect.
+        for (const auto kind : {"plan", "job"}) {
+          auto q = query("list_jobs");
+          q["kind"] = kind;
+          const auto rows = checked(child.request(q))["items"].toArray();
+          if (rows.size() > 1) fail(ErrorCode::Io, "Ambiguous child batch history");
+          if (!rows.isEmpty()) b[QString::fromLatin1(kind) + "_id"] = rows.first().toObject()["id"];
         }
         append(plans, childSnapshot(child, b["plan_id"].toString(), "get_plan", requests), i);
         if (g->manifest.contains("job_id")) {
@@ -168,7 +173,7 @@ struct ImageTaskGroups::Impl {
         }
         g->job = snapshot(g, true, jobs);
       }
-      save(path + "/index.json", g->manifest);
+      if (g->manifest != saved) save(path + "/index.json", g->manifest);
       groups.emplace(g->manifest["id"].toString(), g);
     }
   }
@@ -442,7 +447,7 @@ struct ImageTaskGroups::Impl {
                 items[offset] = item;
                 { const std::lock_guard lock(state); g->job = snapshot(g, true, items); }
                 if (!active(planned["state"].toString())) break;
-                std::unique_lock lock(state); wake.wait_for(lock, std::chrono::milliseconds(40));
+                child.wait_for_terminal(b["plan_id"].toString(), std::chrono::milliseconds(40));
               }
             }
           }
@@ -508,7 +513,7 @@ struct ImageTaskGroups::Impl {
           if (job) g->manifest["job_state"] = result["state"] == "paused" ? "paused" : g->pause_requested ? "pausing" : "running";
           { const std::lock_guard lock(state); (job ? g->job : g->plan) = snapshot(g, job, items); }
           if (!active(result["state"].toString())) break;
-          std::unique_lock lock(state); wake.wait_for(lock, std::chrono::milliseconds(40));
+          child.wait_for_terminal(b[job ? "job_id" : "plan_id"].toString(), std::chrono::milliseconds(40));
         }
         if (!job) {
           b["approval_digest"] = result["approval_digest"]; batches[i] = b;
@@ -633,11 +638,17 @@ struct ImageTaskGroups::Impl {
     if (!QDir().mkpath(path(g))) fail(ErrorCode::Io, "Cannot create conversion group directory");
     auto privacy = PrivateDirectory::open(std::filesystem::path(path(g).toStdWString()));
     QJsonArray batches, items;
-    // Model results contain sizeable verification evidence. Keep each model
-    // in its own durable record instead of accumulating it past the journal cap.
-    const qsizetype chunkSize = direct || std::any_of(requests.begin(), requests.end(), [](const auto &v) {
+    // Large animation reports need individual records. Static-only batches
+    // amortize scheduler, directory, journal and guard setup across meshes.
+    // Keep the one-at-a-time desktop check/commit contract unchanged.
+    const bool staticBatch = std::all_of(requests.begin(), requests.end(), [](const auto &v) {
+      const auto options = v.toObject()["options"].toObject();
+      return options["target"] == "fbx" && options["static_mesh"] == true;
+    });
+    const bool hasModels = std::any_of(requests.begin(), requests.end(), [](const auto &v) {
       return v.toObject()["options"].toObject()["target"] == "fbx";
-    }) ? 1 : 64;
+    });
+    const qsizetype chunkSize = direct ? 1 : staticBatch ? 16 : hasModels ? 1 : 64;
     for (qsizetype offset = 0; offset < requests.size(); offset += chunkSize) {
       if (progress) progress({{"stage", "record"}, {"completed", offset}, {"total", requests.size()}});
       if (stop.stop_requested()) fail(ErrorCode::Cancelled, "Conversion group preparation cancelled");
@@ -815,7 +826,14 @@ struct ImageTaskGroups::Impl {
       QJsonArray items; const std::lock_guard lock(state);
       // The worker mutates manifest outside state; only published snapshots
       // may be read here while a batch is running.
-      for (const auto &[id, g] : groups) { (void)id; if (!g->job.isEmpty()) items.append(QJsonObject{{"id", g->job.value("id")}, {"plan_id", g->plan.value("id")}, {"state", g->job.value("state")}, {"grouped", true}, {"name", g->job.value("name")}, {"category", g->job.value("category")}, {"created_at", g->job.value("created_at")}, {"total", g->job.value("total")}}); }
+      const bool plans = q["kind"] == "plan";
+      for (const auto &[id, g] : groups) {
+        const auto &view = plans ? g->plan : g->job;
+        if (view.isEmpty() || (plans && view["direct"].toBool())) continue;
+        items.append(QJsonObject{{"id", view["id"]}, {"plan_id", id}, {"state", view["state"]},
+            {"grouped", true}, {"name", view["name"]}, {"category", view["category"]},
+            {"created_at", view["created_at"]}, {"total", view["total"]}});
+      }
       return {{"items", items}, {"next_offset", QJsonValue::Null}};
     }
     if (op == "cancel") {
@@ -867,7 +885,21 @@ struct ImageTaskGroups::Impl {
     if (op == "create_plan") return create(q["items"].toArray(), q["protected_inputs"].toArray(), q, false, stop, progress);
     if (op == "create_job") return create(q["items"].toArray(), q["protected_inputs"].toArray(), q, true, stop, progress);
     if (op == "retry_plan") {
-      auto g = find(q["id"].toString()); QJsonObject job;
+      auto g = find(q["id"].toString());
+      if (q["kind"] == "plan") {
+        {
+          const std::lock_guard lock(state);
+          if (g->plan.value("id") != q["id"] || g->plan.value("direct").toBool() ||
+              g->plan.value("state") != "interrupted" || !g->job.isEmpty())
+            fail(ErrorCode::Conflict, "Only interrupted preflights can be restarted");
+        }
+        // Re-snapshot all sources, including dependencies. Do not transfer
+        // approval or launch a write from a previous worker's partial plan.
+        return create(allRequests(g), protectedPaths(g), g->manifest, false, stop, progress);
+      }
+      if (q.contains("kind") && q["kind"] != "job")
+        fail(ErrorCode::InvalidArgument, "Expected job or plan");
+      QJsonObject job;
       { const std::lock_guard lock(state); job = g->job; }
       if (job["id"].toString() != q["id"].toString())
         fail(ErrorCode::InvalidArgument, "Requested job identifier does not match group job");

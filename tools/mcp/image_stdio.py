@@ -81,6 +81,8 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 batch_enabled = bool(desktop_link or configured_endpoint or background_scope)
 desktop_enabled = bool(desktop_link or background_scope or (configured_endpoint and os.environ.get('FORMAVIEW_DESKTOP') == '1'))
 active_endpoint = configured_endpoint
+export_endpoint = None
+export_lock = asyncio.Lock()
 window_endpoint = None
 window_process = None
 window_asset = None
@@ -147,12 +149,60 @@ async def background_endpoint():
         return active_endpoint
 
 
+def attach_export_worker():
+    """Attach to the same scope's job service without tying its lifetime to stdio."""
+    import msvcrt
+    import pywintypes
+    import win32pipe
+    scope = Path(background_scope)
+    executable = host_executable.with_name('formaview_image_service.exe')
+    if not scope.is_absolute() or not scope.is_file() or not executable.is_file():
+        raise ValueError('Use the packaged adapter with --scope <absolute path to an existing scope.json>.')
+    # Do not use an asyncio child transport: closing its event loop can kill
+    # the worker. No inherited stdio handles; only the startup line is read.
+    process = subprocess.Popen([str(executable), '--mcp-worker', str(scope)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
+    with process.stdout as stream:
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        # Cold recovery of tens of thousands of exports may take more than
+        # 30 s. Keep this above the native owner's acquisition timeout.
+        deadline = time.monotonic() + 120
+        while process.poll() is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Timed out attaching to the scoped export worker.')
+            try:
+                if win32pipe.PeekNamedPipe(handle, 0)[1]:
+                    break
+            except (OSError, pywintypes.error):
+                break
+            time.sleep(0.025)
+        line = stream.readline(4096)
+    if not line:
+        raise RuntimeError('Export worker unavailable. Check the --scope policy, roots and journal.')
+    ready = json.loads(line)
+    if ready.get('ready') is not True or not isinstance(ready.get('endpoint'), str):
+        raise RuntimeError('Invalid export worker startup message.')
+    return ready['endpoint']
+
+
+async def scoped_export_endpoint(stale=None):
+    global export_endpoint
+    async with export_lock:
+        if not export_endpoint or export_endpoint == stale:
+            export_endpoint = await asyncio.to_thread(attach_export_worker)
+        return export_endpoint
+
+
 instructions = 'FormaView: inspect images and models. Query get_image_capabilities with an input extension for targets. '
 if batch_enabled:
     instructions += (
         'Export models/animations to FBX with plan_fbx_export (one file), plan_fbx_batch, plan_fbx_clips '
         'or plan_abc_samples (static samples). Use inspect_model for clip IDs. For FBX and images, '
-        'review get_image_plan, submit_image_job only after approval, then poll get_image_job. ')
+        'review get_image_plan, submit_image_job only after approval, then poll get_image_job. '
+        'Keep the plan ID, job ID and idempotency key. Reconnect with the same scope to continue. '
+        'For many static meshes use plan_fbx_batch with include_animations=false and source_root + '
+        'source_format instead of sending thousands of paths. ')
 if desktop_enabled:
     instructions += 'Use open_asset for image/video playback. Pause before stepping. '
 if desktop_link:
@@ -169,6 +219,10 @@ def response_payload_size(frame: bytes | bytearray, *, partial: bool = False) ->
     if frame.endswith(b'\n') or (partial and frame.endswith(b'\r')):
         return len(frame) - 1
     return len(frame)
+
+
+class PipeNotOpened(RuntimeError):
+    """No bytes were sent. Only this failure permits reconnecting and retrying a write."""
 
 
 def pipe_request(endpoint: str, message: bytes) -> dict[str, Any]:
@@ -188,6 +242,8 @@ def pipe_request(endpoint: str, message: bytes) -> dict[str, Any]:
             break
         except pywintypes.error as error:
             if error.winerror != 231 or time.monotonic() >= connection_deadline:
+                if error.winerror in (2, 3):
+                    raise PipeNotOpened('Cannot connect to image service') from error
                 raise RuntimeError('Cannot connect to image service') from error
             try: win32pipe.WaitNamedPipe(name, 100)
             except pywintypes.error: pass
@@ -250,6 +306,9 @@ async def native_request(request: dict[str, Any], *, endpoint=None) -> dict[str,
                 caps['connection'] = dict(state='desktop_offline', next_step=DESKTOP_HELP)
                 return caps
             raise RuntimeError(DESKTOP_HELP) from error
+    scoped_export = bool(background_scope and not endpoint and not request['operation'].startswith('desktop.'))
+    if scoped_export:
+        endpoint = await scoped_export_endpoint()
     endpoint = endpoint or active_endpoint
     if not endpoint and background_scope:
         endpoint = await background_endpoint()
@@ -265,7 +324,17 @@ async def native_request(request: dict[str, Any], *, endpoint=None) -> dict[str,
     lane = controls if request.get('operation') in ('get_plan', 'get_plan_outputs', 'get_plan_summary', 'get_job', 'get_job_progress', 'list_jobs', 'cancel', 'pause', 'resume', 'get_discovery') else workers
     async with lane:
         if endpoint:
-            communication = asyncio.create_task(asyncio.to_thread(pipe_request, endpoint, message))
+            async def communicate():
+                try:
+                    return await asyncio.to_thread(pipe_request, endpoint, message)
+                except PipeNotOpened:
+                    # An idle, scoped worker retires. Never replay after a
+                    # partial write, read error, timeout or user cancellation.
+                    if not scoped_export:
+                        raise
+                    fresh = await scoped_export_endpoint(stale=endpoint)
+                    return await asyncio.to_thread(pipe_request, fresh, message)
+            communication = asyncio.create_task(communicate())
             try:
                 result = await asyncio.shield(communication)
                 if endpoint == window_endpoint and result.get('asset_id'):
@@ -928,6 +997,24 @@ async def animation_frame_plan(input, output_directory, first_frame, frame_count
 FbxAxes = Literal['source', 'maya', 'houdini', 'unreal', '3ds-max', 'cinema4d', 'blender', 'unity']
 FbxUnit = Literal['source', 'cm', 'm', 'mm', 'in']
 FbxPairing = Literal['strict-records', 'reference-skeleton']
+FbxBakePolicy = Literal['bounded', 'strict']
+
+
+def bake_options(is_psa, policy, memory, subdivisions):
+    if not is_psa and any(value is not None for value in (policy, memory, subdivisions)):
+        raise ValueError('Bake controls require a PSA animation.')
+    # Declare the fallback in the plan so a submitter must acknowledge it.
+    # Raw direct jobs keep the native strict target.
+    options = {'bake_policy': policy or 'bounded'} if is_psa else {}
+    if memory is not None:
+        if not 1 <= memory <= 4096:
+            raise ValueError('bake_memory_mib must be 1..4096 within the host limit.')
+        options['bake_memory_mib'] = memory
+    if subdivisions is not None:
+        if not 1 <= subdivisions <= 16384 or subdivisions & (subdivisions - 1):
+            raise ValueError('max_sample_subdivisions must be a power of two from 1 to 16384.')
+        options['max_sample_subdivisions'] = subdivisions
+    return options
 
 
 def fbx_options(input, axes, unit, include_mesh, animation, reference, pairing_policy=None, companion=None):
@@ -960,6 +1047,8 @@ async def plan_fbx_export(
     animation: str | None = None, reference: str | None = None, abc_sample: int | None = None,
     conflict: Literal['skip', 'rename', 'overwrite'] = 'skip',
     pairing_policy: FbxPairing | None = None, companion: str | None = None,
+    bake_policy: FbxBakePolicy | None = None, bake_memory_mib: int | None = None,
+    max_sample_subdivisions: int | None = None,
 ) -> dict[str, Any]:
     """Convert a model or animation to FBX: preflight one export with optional output axes and units.
 
@@ -967,7 +1056,11 @@ async def plan_fbx_export(
     Pair PSK/PSKX with animation=PSA, or PSA with reference=PSK/PSKX. Pairing is strict by default.
     Choose reference-skeleton to use the matched PSK hierarchy and bind pose when PSA records differ.
     An explicit companion track config overrides the PSA's same-name .config. For Alembic
-    choose a zero-based sample for a static mesh. Review get_image_plan before submit_image_job.
+    choose a zero-based sample for a static mesh. PSA: bounded (default) audits at 0.0005,
+    allowing up to 0.002 only after loss approval; strict forbids relaxation. Optional
+    bake_memory_mib (1..4096) and max_sample_subdivisions (power of two <=16384).
+    Mixed frame rates share the first clip's timeline. For large rigs or independent
+    timelines, use plan_fbx_clips. Review get_image_plan before submit_image_job.
     """
     if Path(output).suffix.lower() != '.fbx':
         raise ValueError('Choose an .fbx output filename.')
@@ -975,7 +1068,9 @@ async def plan_fbx_export(
     if abc_sample is not None and source_ext != '.abc':
         raise ValueError('abc_sample selects a frame from an .abc input.')
     options = fbx_options(input, output_axes, output_unit, include_mesh, animation, reference, pairing_policy, companion)
-    if clip_ids is None and (source_ext == '.psa' or animation is not None):
+    is_psa = source_ext == '.psa' or animation is not None
+    options.update(bake_options(is_psa, bake_policy, bake_memory_mib, max_sample_subdivisions))
+    if clip_ids is None and is_psa:
         inventory = await inspect_model(animation or input)
         if 'error' in inventory:
             return inventory
@@ -1028,15 +1123,27 @@ async def plan_abc_samples(
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
 async def plan_fbx_batch(
-    inputs: list[str], output_directory: str, output_axes: FbxAxes = 'source', output_unit: FbxUnit = 'source',
+    inputs: list[str] | None = None, *, output_directory: str, output_axes: FbxAxes = 'source', output_unit: FbxUnit = 'source',
     include_animations: bool = True, abc_sample: int | None = None,
     conflict: Literal['skip', 'rename', 'overwrite'] = 'skip',
     reference: str | None = None, pairing_policy: FbxPairing | None = None,
     name_template: str | None = None, source_root: str | None = None,
+    bake_policy: FbxBakePolicy | None = None, bake_memory_mib: int | None = None,
+    max_sample_subdivisions: int | None = None,
+    source_format: Literal['psk', 'pskx', 'fbx', 'obj', 'pmx', 'gltf', 'glb', 'vrm'] | None = None,
+    recursive: bool = False, page_size: int = 256, page_offset: int = 0,
+    membership_digest: str | None = None,
 ) -> dict[str, Any]:
     """Batch convert models to FBX: preflight one file per source using shared axes and units.
 
     Includes meshes and, by default, every embedded animation as a separate stack.
+    For static meshes set include_animations=false. Either supply inputs, or omit inputs and
+    give source_root + source_format (e.g. psk) to page a directory, optionally recursive.
+    Use separate input/output trees. Each page (1..512, default 256) is one reviewable plan.
+    Continue with directory_page.next_offset as page_offset and its membership_digest until
+    next_offset is null. If files are added or removed, restart at zero with conflict=skip.
+    Directory pages preserve relative paths; custom name_template requires explicit inputs.
+    Optional bake controls apply only to PSA inputs (same as plan_fbx_export).
     For ABC inputs specify the zero-based sample to bake as static geometry.
     Select paths from discover_export_sources. name_template accepts {name}, {index} (1-based), {ext},
     and {clip} for a single clip, model-only output (model), or ABC sample (frameN).
@@ -1046,11 +1153,32 @@ async def plan_fbx_batch(
     The native plan reports format-specific losses and dependencies before approval.
     Set source_root to keep its relative directory structure under the existing output directory.
     """
+    directory_page = None
+    if inputs is None:
+        if not source_root or not source_format or include_animations or name_template is not None:
+            raise ValueError('Provide inputs, or use source_root, source_format and include_animations=false without a template.')
+        root, output = Path(source_root), Path(output_directory)
+        if (not root.is_absolute() or not output.is_absolute() or '..' in root.parts or '..' in output.parts or
+                root.is_relative_to(output) or output.is_relative_to(root)):
+            raise ValueError('Directory batches need separate, absolute input and output trees.')
+        if not 1 <= page_size <= 512 or page_offset < 0 or (page_offset and not membership_digest):
+            raise ValueError('Use page_size 1..512 and the returned membership_digest for subsequent pages.')
+        page = dict(format=source_format, offset=page_offset, limit=page_size)
+        if membership_digest is not None:
+            page['membership_digest'] = membership_digest
+        directory_page = await native_request(dict(version=1, operation='discover', source_kind='model',
+                                                   directory=source_root, recursive=recursive, mesh_page=page))
+        if 'error' in directory_page:
+            return directory_page
+        inputs = directory_page.pop('files')
+    elif source_format is not None or recursive or page_offset or membership_digest is not None or page_size != 256:
+        raise ValueError('Directory paging parameters cannot be combined with explicit inputs.')
     destinations = batch_destinations(inputs, output_directory, 'fbx', conflict, name_template, source_root)
     has_abc = any(Path(path).suffix.lower() == '.abc' for path in inputs)
     if has_abc != (abc_sample is not None) or (has_abc and abc_sample < 0):
         raise ValueError('Specify a non-negative abc_sample only when the selection contains an ABC file.')
     has_psa = any(Path(path).suffix.lower() == '.psa' for path in inputs)
+    controls_psa = bake_options(has_psa, bake_policy, bake_memory_mib, max_sample_subdivisions)
     if has_psa and not include_animations:
         raise ValueError('PSA contains animation. Enable include_animations or remove the PSA inputs.')
     if reference is not None and not has_psa:
@@ -1067,7 +1195,11 @@ async def plan_fbx_batch(
         if ext == '.abc':
             label = f'frame{abc_sample}'
             options['abc_sample'] = abc_sample
-        elif include_animations:
+        # These formats cannot contain embedded animation clips. Their native
+        # preflight still validates the actual format and every dependency.
+        elif include_animations and ext not in ('.psk', '.pskx', '.obj', '.pmx'):
+            if ext == '.psa':
+                options.update(controls_psa)
             inventory = await inspect_model(path)
             if 'error' in inventory:
                 return dict(inventory, input=path)
@@ -1077,12 +1209,17 @@ async def plan_fbx_batch(
                 clips = inventory['clips']
                 label = (clips[0]['name'] or 'clip') if len(clips) == 1 else None
                 options['clip_ids'] = [clip['id'] for clip in clips]
+        if ext != '.abc' and (not include_animations or ext in ('.psk', '.pskx', '.obj', '.pmx')):
+            options['static_mesh'] = True
         clip_names.append(label)
         item = {'input': path, 'output': str(output), 'options': options, 'conflict': conflict}
         if source_root is not None:
             item['output_tree_root'] = output_directory
         items.append(item)
-    return await batch_plan(items, name_template, 'fbx', clip_names)
+    response = await batch_plan(items, name_template, 'fbx', clip_names)
+    if directory_page is not None and 'plan_id' in response:
+        response['directory_page'] = directory_page
+    return response
 
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
@@ -1092,9 +1229,16 @@ async def plan_fbx_clips(
     animation: str | None = None, reference: str | None = None,
     conflict: Literal['skip', 'rename', 'overwrite'] = 'skip',
     pairing_policy: FbxPairing | None = None, companion: str | None = None,
-    name_template: str | None = None,
+    name_template: str | None = None, clips_per_file: int = 1,
+    bake_policy: FbxBakePolicy | None = None, bake_memory_mib: int | None = None,
+    max_sample_subdivisions: int | None = None,
 ) -> dict[str, Any]:
-    """Preflight one FBX file per animation clip in an existing authorized output directory.
+    """Preflight animation exports in an existing authorized output directory.
+
+    One file per clip by default. For large rigs choose clips_per_file (1..4096)
+    to split into bounded parts in source order, starting a new file when FPS changes.
+    All parts are reviewed together and committed independently. Optional PSA bake controls
+    are the same as plan_fbx_export.
 
     Omit clip_ids for all source clips (maximum 4096 per plan), or select IDs from
     inspect_model. Default filenames include the original clip index so duplicate names
@@ -1105,6 +1249,8 @@ async def plan_fbx_clips(
     directory = Path(output_directory)
     if not directory.is_absolute():
         raise ValueError('Choose an absolute output directory.')
+    if not 1 <= clips_per_file <= MAX_EXPORT_ITEMS:
+        raise ValueError('clips_per_file must be 1..4096.')
     inventory = await inspect_model(animation or input)
     if 'error' in inventory:
         return inventory
@@ -1118,12 +1264,28 @@ async def plan_fbx_clips(
     base = fbx_options(input, output_axes, output_unit, include_mesh, animation, reference, pairing_policy, companion)
     items = []
     clip_names = []
+    base.update(bake_options(Path(animation or input).suffix.lower() == '.psa',
+                             bake_policy, bake_memory_mib, max_sample_subdivisions))
+    parts = []
     for index, clip in enumerate(clips, 1):
-        if clip['id'] in selected:
-            clip_names.append(clip['name'] or 'clip')
-            name = f"{source}-{index:02d}-{filename_part(clip['name'], 'clip')}.fbx"
-            items.append({'input': input, 'output': str(directory / name), 'conflict': conflict,
-                          'options': dict(base, clip_id=clip['id'])})
+        if clip['id'] not in selected:
+            continue
+        if (not parts or len(parts[-1]) == clips_per_file or
+                parts[-1][0][1].get('fps') != clip.get('fps')):
+            parts.append([])
+        parts[-1].append((index, clip))
+    for part in parts:
+        index, first = part[0]
+        label = first['name'] or 'clip'
+        if len(part) == 1:
+            options = dict(base, clip_id=first['id'])
+        else:
+            label = f"{label}-through-{part[-1][0]:02d}"
+            options = dict(base, clip_ids=[clip['id'] for _, clip in part])
+        clip_names.append(label)
+        name = f"{source}-{index:02d}-{filename_part(label, 'clip')}.fbx"
+        items.append({'input': input, 'output': str(directory / name), 'conflict': conflict,
+                      'options': options})
     return await batch_plan(items, name_template, 'fbx', clip_names)
 
 
@@ -1191,9 +1353,14 @@ async def get_image_job(job_id: str, offset: int = 0, limit: int = 100, summary_
 
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-async def list_image_jobs(offset: int = 0, limit: int = 100) -> dict[str, Any]:
-    """Discover retained jobs after reconnecting; reports journal recovery states."""
-    return await native_request({'version': 1, 'operation': 'list_jobs', 'offset': offset, 'limit': limit})
+async def list_image_jobs(offset: int = 0, limit: int = 100, kind: Literal['job', 'plan'] = 'job') -> dict[str, Any]:
+    """Rediscover exports after reconnecting to the same scope. Use kind=plan to recover preflight IDs.
+    Resume polling get_image_plan or get_image_job with the original ID, without resubmitting.
+    """
+    request = {'version': 1, 'operation': 'list_jobs', 'offset': offset, 'limit': limit}
+    if kind == 'plan':
+        request['kind'] = kind
+    return await native_request(request)
 
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
@@ -1213,8 +1380,18 @@ async def cancel_image_work(work_id: str, kind: str = 'job') -> dict[str, Any]:
 
 
 @batch_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
-async def retry_image_plan(job_id: str) -> dict[str, Any]:
-    """Create fresh preflight for only unfinished/failed/cancelled items of a terminal job. Never automatically resubmit; review and approve the new plan. Interrupted items may have an uncertain output outcome."""
+async def retry_image_plan(job_id: str | None = None, plan_id: str | None = None) -> dict[str, Any]:
+    """Create a fresh preflight after interruption. Pass exactly one ID.
+
+    job_id retries only unfinished/failed/cancelled items of a terminal job.
+    plan_id restarts the full read-only preflight only if its worker was interrupted.
+    Never automatically resubmit. Review and approve the new plan. Interrupted items may
+    have an uncertain output outcome. A normal stdio reconnect needs only polling.
+    """
+    if (job_id is None) == (plan_id is None):
+        raise ValueError('Provide either a job_id or an interrupted plan_id.')
+    if plan_id is not None:
+        return await native_request(dict(version=1, operation='retry_plan', id=plan_id, kind='plan'))
     return await native_request({'version': 1, 'operation': 'retry_plan', 'id': job_id})
 
 

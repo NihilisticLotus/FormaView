@@ -39,8 +39,8 @@ AppToolWindow {
         ownedPlan = ""; ownedJob = ""
         results.acknowledged = false
         previousPlan = service.plan.id || ""
-        // A frame export always declares losses: preflight shows them here.
-        if (preset !== "texture" && preset !== "abcFrame") {
+        // An ABC frame or bounded animation bake needs loss review before submission.
+        if (preset !== "texture" && preset !== "abcFrame" && options.bake_policy !== "bounded") {
             autoContinue = false
             phase = "direct"
             service.startExport(inputs, scope, options, nameTemplate, conflict, metadata)

@@ -539,7 +539,16 @@ void ImageJobs::prepare(const QStringList &inputs, const QVariantMap &scope,
             } else itemOptions["reference"] = paired;
           }
           itemOptions["include_mesh"] = content != "animation";
-          if (content == "model") itemOptions.remove("pairing_policy");
+          if (content == "model") {
+            itemOptions.remove("pairing_policy");
+            if (suffix != "abc" && suffix != "psa") itemOptions["static_mesh"] = true;
+          }
+          // Mixed batches must never send PSA-only controls to a scene writer.
+          if (!actorx || content == "model") {
+            itemOptions.remove("bake_policy");
+            itemOptions.remove("bake_memory_mib");
+            itemOptions.remove("max_sample_subdivisions");
+          }
           // Read-only snapshot before any access: Qt's non-const operator[]
           // inserts a null value on a missing key, which used to plant an
           // empty "error" here and permanently disable the guards below.

@@ -432,7 +432,11 @@ const InputSnapshot &InputLease::snapshot() const { return impl_->snapshot; }
 FileDiscovery discover_files(const AccessScope &scope,
                              const std::filesystem::path &root, bool recursive,
                              std::span<const std::wstring_view> extensions,
-                             std::stop_token stop, bool bounded_membership) {
+                             std::stop_token stop, DiscoveryMode mode) {
+  // A mesh page is ephemeral. Only the selected paths enter a normal plan;
+  // keep the existing directory, entry and rejection limits for MCP scans.
+  const auto max_path_bytes = mode == DiscoveryMode::Snapshot ? 1024ULL * 1024 :
+      mode == DiscoveryMode::StaticMeshPage ? 32ULL * 1024 * 1024 : 128ULL * 1024 * 1024;
   const auto full = normal(root);
   authorize(full, scope.input_roots);
   std::vector<std::filesystem::path> pending{full};
@@ -468,7 +472,7 @@ FileDiscovery discover_files(const AccessScope &scope,
       const std::wstring name(data.cFileName);
       if (name == L"." || name == L"..")
         continue;
-      if (++result.visited_entries > 100000 && bounded_membership)
+      if (++result.visited_entries > 100000 && mode != DiscoveryMode::Desktop)
         fail(ErrorCode::ResourceLimit, "Discovery exceeds 100000 entries");
       std::filesystem::path path;
       try {
@@ -480,7 +484,7 @@ FileDiscovery discover_files(const AccessScope &scope,
           fail(ErrorCode::ResourceLimit, "Discovery exceeds 100 rejected path entries");
         const auto rejected = current / name;
         path_bytes += rejected.wstring().size() * sizeof(wchar_t);
-        if (path_bytes > (bounded_membership ? 1024ULL * 1024 : 128ULL * 1024 * 1024))
+        if (path_bytes > max_path_bytes)
           fail(ErrorCode::ResourceLimit, "Discovery membership exceeds bounded storage");
         result.rejected_paths.push_back({rejected, error.error});
         continue;
@@ -508,8 +512,8 @@ FileDiscovery discover_files(const AccessScope &scope,
         continue;
       }
       path_bytes += path.wstring().size() * sizeof(wchar_t);
-      if ((bounded_membership && result.files.size() >= 4096) ||
-          path_bytes > (bounded_membership ? 1024ULL * 1024 : 128ULL * 1024 * 1024))
+      if ((mode == DiscoveryMode::Snapshot && result.files.size() >= 4096) ||
+          path_bytes > max_path_bytes)
         fail(ErrorCode::ResourceLimit,
              "Discovery membership exceeds bounded storage");
       result.files.push_back(path);
@@ -526,7 +530,7 @@ FileDiscovery discover_files(const AccessScope &scope,
       if (result.rejected_paths.size() >= 100)
         fail(ErrorCode::ResourceLimit, "Discovery exceeds 100 rejected path entries");
       path_bytes += current.wstring().size() * sizeof(wchar_t);
-      if (path_bytes > (bounded_membership ? 1024ULL * 1024 : 128ULL * 1024 * 1024))
+      if (path_bytes > max_path_bytes)
         fail(ErrorCode::ResourceLimit, "Discovery membership exceeds bounded storage");
       result.rejected_paths.push_back({current, error.error});
     }

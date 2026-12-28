@@ -298,7 +298,7 @@ bool roundtrip(const sk::ActorAsset &a, const sk::ActorAsset *m, std::size_t cli
         if (d.nodes[i].bone)
             names.emplace(d.nodes[i].source.original_name, static_cast<std::uint32_t>(i));
     bool ok =
-        d.clips.size() == 1 && names.size() == a.bones.size() && std::abs(d.fps - bake.bake_fps) < 1e-8 &&
+        d.clips.size() == 1 && names.size() == a.bones.size() && std::abs(d.fps - bake.source_fps) < 1e-8 &&
         d.clips[0].source.original_name == s.source.original_name && std::abs(d.clips[0].start) < 1e-9 &&
         std::abs(d.clips[0].end - s.time.source_end_seconds) < 1e-8;
     for (const auto &b : a.bones)

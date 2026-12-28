@@ -5,6 +5,7 @@
 #include <QJsonArray>
 #include <cmath>
 #include <QLocalServer>
+#include <QElapsedTimer>
 #include <QLocalSocket>
 #include <QPointer>
 #include <QRegularExpression>
@@ -148,6 +149,7 @@ struct ImageEndpoint::Impl {
   QLocalServer server;
   int requestTimeoutMs{};
   int clients{};
+  QElapsedTimer lastConnection;
   std::vector<TaskHandle> requests;
   Impl(ImageEndpoint *owner, std::shared_ptr<ImageBatchService> s,
        const QString &name, std::shared_ptr<ImageTaskGroups> g, std::chrono::milliseconds requestTimeout)
@@ -158,6 +160,7 @@ struct ImageEndpoint::Impl {
     if (!QRegularExpression("^[A-Za-z0-9_-]{1,128}$").match(name).hasMatch())
       throw skeletal::Failure(ErrorCode::InvalidArgument,
                               "Invalid local endpoint name");
+    lastConnection.start();
     server.setSocketOptions(QLocalServer::UserAccessOption);
     server.setMaxPendingConnections(16);
     if (!server.listen(name))
@@ -173,10 +176,12 @@ struct ImageEndpoint::Impl {
               continue;
             }
             ++clients;
+            lastConnection.restart();
             socket->setReadBufferSize(1024 * 1024 + 1);
             QObject::connect(socket, &QLocalSocket::disconnected, &server,
                              [this, socket] {
                                --clients;
+                               lastConnection.restart();
                                socket->deleteLater();
                              });
             auto buffer = std::make_shared<QByteArray>();
@@ -316,6 +321,10 @@ ImageEndpoint::ImageEndpoint(std::shared_ptr<ImageBatchService> service,
       impl_(std::make_unique<Impl>(this, std::move(service), name, std::move(groups), requestTimeout)) {}
 ImageEndpoint::~ImageEndpoint() = default;
 void ImageEndpoint::stop() { desktopRequest = {}; impl_->stop(); }
+bool ImageEndpoint::inactive_for(std::chrono::milliseconds duration) const {
+  return !impl_->clients && !impl_->server.hasPendingConnections() &&
+         impl_->lastConnection.elapsed() >= duration.count() && idle();
+}
 bool ImageEndpoint::idle() const {
   const auto s = impl_->control.stats();
   const auto h = impl_->heavy.stats();

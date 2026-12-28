@@ -34,6 +34,9 @@ ColumnLayout {
     }
     readonly property bool multipleStacks: organization.currentIndex === 1
     readonly property bool hasActorX: (inputs || []).some(p => /\.(psk|pskx|psa)$/i.test(String(p)))
+    readonly property bool bakeVisible: hasActorX && contentValue !== "model" && !abcFrame
+    readonly property bool reviewBake: bakeVisible && bakePolicy.currentIndex === 1
+    readonly property var bakeBudgets: [0, 2048, 1024, 512, 256, 128, 64]
     readonly property string contentLabel: content.displayText
     readonly property string coordinateLabel: axes.displayText + " · " + unit.displayText
     readonly property string contentValue: ["combined", "model", "animation"][content.currentIndex]
@@ -57,6 +60,10 @@ ColumnLayout {
             pairing_policy: pairing.currentIndex === 0 ? "strict-records" : "reference-skeleton",
             output_axes: ["source", "maya", "houdini", "unreal", "3ds-max", "cinema4d", "blender", "unity"][axes.currentIndex],
             output_unit: ["source", "cm", "m", "mm", "in"][unit.currentIndex]}
+        if (bakeVisible) {
+            result.bake_policy = reviewBake ? "bounded" : "strict"
+            if (budget.currentIndex > 0) result.bake_memory_mib = bakeBudgets[budget.currentIndex]
+        }
         if (clipMode.currentIndex === 1) result.selected_clips = selectedClips
         if (abcFrame) {
             result.export_content = "model"; result.abc_sample = abcSample; result.abc_seconds = abcSeconds
@@ -94,6 +101,22 @@ ColumnLayout {
             }
             Label { Layout.fillWidth: true; visible: root.hasActorX && content.currentIndex !== 1; font.pixelSize: Theme.noteText; color: Theme.muted; wrapMode: Text.WordWrap; text: pairing.notes[pairing.currentIndex] }
             Readout { form: true; Layout.fillWidth: true; visible: root.hasActorX && content.currentIndex !== 1; label: Theme.t("PSA 配置 · 自动适配", "PSA config · Automatic", "PSA 設定 · 自動適配"); value: Theme.t("自动查找同目录同名 .config；预检列明采用路径、RemoveTracks 与参考恢复规则。", "Find same-directory, same-basename .config; preflight lists the applied file, RemoveTracks and reference recovery rules.", "自動尋找同目錄同名 .config；預檢列明採用路徑、RemoveTracks 與參考恢復規則。") }
+            RowLayout { Layout.fillWidth: true; visible: root.bakeVisible
+                Label { Layout.preferredWidth: 148; font.pixelSize: Theme.formText; color: Theme.muted; text: Theme.t("烘焙精度", "Bake accuracy", "烘焙精度") }
+                Choice { id: bakePolicy; objectName: "modelExportBakePolicy"; currentIndex: 0; form: true; Layout.fillWidth: true
+                    labels: [Theme.t("严格", "Strict", "嚴格"), Theme.t("允许有限降级（先预检）", "Allow bounded error (review first)", "允許有限降級（先預檢）")]
+                    notes: [Theme.t("检查误差超过 0.0005 时停止。", "Stop if audited error exceeds 0.0005.", "檢查誤差超過 0.0005 時停止。"),
+                            Theme.t("仅在无法继续细分时放宽至 0.002，逐片段报告实测误差。", "If refinement is limited, permit up to 0.002 and report each clip’s errors.", "僅在無法繼續細分時放寬至 0.002，逐片段報告實測誤差。")]
+                    onActivated: root.edited(); Accessible.name: Theme.t("烘焙精度", "Bake accuracy", "烘焙精度")
+                }
+            }
+            RowLayout { Layout.fillWidth: true; visible: root.bakeVisible
+                Label { Layout.preferredWidth: 148; font.pixelSize: Theme.formText; color: Theme.muted; text: Theme.t("烘焙预算", "Bake budget", "烘焙預算") }
+                Choice { id: budget; objectName: "modelExportBakeBudget"; currentIndex: 0; form: true; Layout.fillWidth: true
+                    labels: root.bakeBudgets.map(m => m ? m + " MiB" : Theme.t("使用服务上限", "Service limit", "使用服務上限"))
+                    onActivated: root.edited(); Accessible.name: Theme.t("单个文件的烘焙估算预算", "Estimated bake budget per file", "單一檔案的烘焙估算預算")
+                }
+            }
             RowLayout { Layout.fillWidth: true; visible: content.currentIndex !== 1
                 Label { Layout.preferredWidth: 148; font.pixelSize: Theme.formText; color: Theme.muted; text: Theme.t("动作片段", "Animation clips", "動作片段") }
                 Choice { id: clipMode; objectName: "modelExportClipMode"; form: true; Layout.fillWidth: true

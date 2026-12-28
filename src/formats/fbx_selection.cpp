@@ -7,6 +7,7 @@
 #include <set>
 #include <vector>
 #include <bit>
+#include <cmath>
 
 namespace formaview::scene_export {
 namespace {
@@ -85,6 +86,15 @@ public:
     at += size;
     return result;
   }
+  QString stackName(qsizetype at, const Node &n) const {
+    auto raw = string(at, n);
+    const auto separator = raw.indexOf(QByteArray("\0\1", 2));
+    if (separator >= 0)
+      raw.truncate(separator);
+    if (raw.startsWith("AnimStack::"))
+      raw.remove(0, 11);
+    return QString::fromUtf8(raw);
+  }
   void endOffset(QByteArray &out, qsizetype at, qsizetype end) const {
     if (header == 25)
       qToLittleEndian<quint64>(static_cast<quint64>(end), out.data() + at);
@@ -110,6 +120,64 @@ public:
   }
 };
 } // namespace
+void apply_actorx_rates(const QByteArray &source, QJsonArray &catalog, std::stop_token stop) {
+  if (catalog.isEmpty() || source.size() < 27 ||
+      !source.startsWith(QByteArray("Kaydara FBX Binary  \0\x1a\0", 23)) ||
+      !source.contains("FormaViewSourceFPS"))
+    return;
+  const Binary b(source, qFromLittleEndian<quint32>(source.constData() + 23) >= 7500, stop);
+  std::map<QString, qsizetype> byName;
+  for (qsizetype i = 0; i < catalog.size(); ++i)
+    byName.emplace(catalog[i].toObject()["name"].toString(), i);
+  auto updated = catalog;
+  try {
+    // The structure has already been checked. Skip the (potentially huge)
+    // curve, geometry and media records using absolute binary end offsets.
+    for (qsizetype top = 27; top < source.size();) {
+      const auto objects = b.node(top, source.size());
+      if (!objects.end) break;
+      top = objects.end;
+      if (objects.name != "Objects") continue;
+      std::set<QString> seen;
+      for (auto pos = objects.children; pos < objects.end;) {
+        const auto stack = b.node(pos, objects.end);
+        if (!stack.end) break;
+        pos = stack.end;
+        if (stack.name != "AnimationStack") continue;
+        auto at = stack.properties;
+        (void)b.integer(at, stack);
+        const auto name = b.stackName(at, stack);
+        const auto found = byName.find(name);
+        if (found == byName.end() || !seen.insert(name).second) return;
+        double fps{}, frames{};
+        for (const auto &block : b.children(stack)) {
+          if (block.name != "Properties70") continue;
+          for (const auto &p : b.children(block)) {
+            if (p.name != "P") continue;
+            at = p.properties;
+            const auto key = b.string(at, p);
+            if (key != "FormaViewSourceFPS" && key != "FormaViewSourceFrames") continue;
+            for (int k = 0; k < 3; ++k) (void)b.string(at, p);
+            if (p.propertyEnd - at != 9 || source[at] != 'D') continue;
+            const auto value = std::bit_cast<double>(b.read<quint64>(at + 1));
+            (key == "FormaViewSourceFPS" ? fps : frames) = value;
+          }
+        }
+        auto clip = updated[found->second].toObject();
+        const auto duration = clip["end"].toDouble() - clip["start"].toDouble();
+        if (fps > 0 && fps <= 141120000 && frames >= 1 && frames <= INT32_MAX &&
+            frames == std::floor(frames) && std::abs(frames / fps - duration) < 1e-8) {
+          clip["fps"] = fps;
+          updated[found->second] = clip;
+        }
+      }
+      if (seen.size() == byName.size()) catalog = std::move(updated);
+      return;
+    }
+  } catch (const Invalid &) {
+    // Unknown metadata: use the scene time mode, never guess an editing rate.
+  }
+}
 std::optional<QByteArray> select_fbx_takes(const QByteArray &source,
                                            const QJsonArray &catalog,
                                            const QJsonArray &selected,
@@ -163,13 +231,7 @@ std::optional<QByteArray> select_fbx_takes(const QByteArray &source,
         throw Invalid{};
       animationOffsets.emplace(n.begin, id);
       if (n.name == "AnimationStack") {
-        auto raw = b.string(at, n);
-        const auto separator = raw.indexOf(QByteArray("\0\1", 2));
-        if (separator >= 0)
-          raw.truncate(separator);
-        if (raw.startsWith("AnimStack::"))
-          raw.remove(0, 11);
-        if (!stacks.emplace(QString::fromUtf8(raw), id).second)
+        if (!stacks.emplace(b.stackName(at, n), id).second)
           throw Invalid{};
       }
     }

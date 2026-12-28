@@ -64,10 +64,18 @@ struct FileDiscovery {
   std::uint64_t visited_entries{}, ignored_files{};
 };
 // Membership snapshot only; content is revalidated by InputLease in preflight.
+enum class DiscoveryMode { Snapshot, Desktop, StaticMeshPage };
 [[nodiscard]] FileDiscovery
 discover_files(const AccessScope &, const std::filesystem::path &,
                bool recursive, std::span<const std::wstring_view> extensions,
-               std::stop_token = {}, bool bounded_membership = true);
+               std::stop_token, DiscoveryMode);
+[[nodiscard]] inline FileDiscovery
+discover_files(const AccessScope &scope, const std::filesystem::path &root,
+               bool recursive, std::span<const std::wstring_view> extensions,
+               std::stop_token stop = {}, bool bounded_membership = true) {
+  return discover_files(scope, root, recursive, extensions, stop,
+                        bounded_membership ? DiscoveryMode::Snapshot : DiscoveryMode::Desktop);
+}
 struct FileCommit {
   bool skipped{};
   std::filesystem::path path;

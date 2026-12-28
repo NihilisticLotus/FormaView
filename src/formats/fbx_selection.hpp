@@ -14,6 +14,9 @@ std::optional<QByteArray> select_fbx_takes(const QByteArray &,
                                            const QJsonArray &catalog,
                                            const QJsonArray &selected,
                                            std::stop_token);
+// Recover the per-take source rate written by our ActorX exporter without
+// importing animation curves. Only use timing consistent with the take span.
+void apply_actorx_rates(const QByteArray &, QJsonArray &catalog, std::stop_token);
 // Structural bound check for binary FBX before the SDK allocates from
 // declared counts. Throws InvalidArgument; ASCII files are left to the SDK.
 void validate_fbx_structure(const QByteArray &, std::uint64_t decoded_budget,

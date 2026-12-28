@@ -69,7 +69,7 @@ FocusScope {
                 onEdited: { root.service.invalidatePlan(); results.acknowledged = false }
                 onBack: root.close()
                 onPreflight: (scope, options, nameTemplate, conflict, metadata) => {
-                    if (root.modelMode) {
+                    if (root.modelMode && options.bake_policy !== "bounded") {
                         tabs.currentIndex = 2
                         root.service.startExport(root.inputs, scope, options, nameTemplate, conflict, metadata)
                     } else {

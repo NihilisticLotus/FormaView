@@ -23,10 +23,10 @@ DESKTOP = FBX | {'open_asset', 'capture_video_frame', 'plan_image_conversion', '
 
 
 @contextmanager
-def client(command, env, *args, **extra):
+def client(command, env, *args, rpc_timeout=90, **extra):
     with subprocess.Popen([*command, *args], env={**env, **extra}, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, cwd=env['LOCALAPPDATA']) as proc:
-        watchdog = threading.Timer(90, proc.kill)
+        watchdog = threading.Timer(rpc_timeout, proc.kill)
         watchdog.start()
         sequence = 0
 
@@ -154,6 +154,15 @@ def check(root, runtime):
                     outside.write_bytes(src.read_bytes())
                 assert 'error' in call('inspect_model', input=str(outside))
                 export(call, src, files / ('argument.fbx' if args else 'environment.fbx'))
+                assert len(call('list_image_jobs', kind='plan')['items']) == (1 if args else 2)
+    # Do not delete a still-running service's private profile out from
+    # under it when TemporaryDirectory exits.
+    if runtime:
+        deadline = time.monotonic() + 45
+        while list((root / 'history').glob('mcp-exports/*/worker.lock')):
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Scoped export worker did not retire after idle')
+            time.sleep(.2)
     print('MCP discovery checks passed')
 
 

@@ -116,11 +116,16 @@ struct FbxWriteOptions {
   std::uint32_t max_sample_subdivisions{
       0}; // Zero: refine until accurate, bounded by memory/time representation.
           // Nonzero power of two: explicit caller work limit (not accuracy).
+  // Zero keeps the strict contract. Nonzero explicitly permits a measured
+  // fallback at a work/precision limit, never an unaudited result.
+  double fallback_error_limit{};
 };
 struct FbxWriteResult {
   std::uint32_t sample_subdivisions{};
   double source_fps{}, bake_fps{}, audited_world_matrix_error{};
   std::uint64_t samples{};
+  double audited_skin_position_bound{};
+  std::string precision_limit; // Empty when the requested accuracy was reached.
 };
 // Optional Autodesk SDK target; only ActorX conversion, not general FBX
 // transcoding. Writes to a new path, never overwrites. Caller owns

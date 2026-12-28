@@ -4,7 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <fbxsdk.h>
+#include "fbx_timing.hpp"
 #include <limits>
 #include <memory>
 #include <set>
@@ -76,6 +76,12 @@ void cancelled(std::stop_token stop) {
 bool progress(void *user, float, const char *) {
     return !static_cast<std::stop_token *>(user)->stop_requested();
 }
+// FBX 2014 (7.4) stores legacy KTime ticks. The SDK converts from its
+// internal tick rate on export. Round once, using the same clock for the
+// scene, stack, terminal hold and every curve, rather than truncating seconds.
+FbxTime animation_time(double seconds) {
+    return FbxTime(std::llround(seconds * static_cast<double>(FBXSDK_TC_SECOND)));
+}
 FbxAMatrix sdk_matrix(const Matrix4 &value) {
     FbxAMatrix m;
     for (int row = 0; row < 4; ++row)
@@ -141,6 +147,8 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         options.output_metres_per_unit > 1e6 || options.output_metres_per_unit < 1e-9)
         throw Failure(ErrorCode::InvalidArgument, "Invalid output length unit");
     if (!std::isfinite(options.max_world_matrix_error) || options.max_world_matrix_error <= 0 ||
+        !std::isfinite(options.fallback_error_limit) ||
+        (options.fallback_error_limit != 0 && options.fallback_error_limit < options.max_world_matrix_error) ||
         (options.max_sample_subdivisions && !std::has_single_bit(options.max_sample_subdivisions)))
         throw Failure(ErrorCode::InvalidArgument, "Invalid FBX bake accuracy or subdivision limit");
     if (model_only && (a.animation || !a.mesh || !options.include_mesh || options.psa_config))
@@ -163,9 +171,10 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
     const auto &seq = a.sequences[selected];
     if (seq.frame_count <= 0 || !std::isfinite(seq.fps) || seq.fps <= 0 || !seq.uniform_key_deltas)
         throw Failure(ErrorCode::Unsupported, "Invalid or unsupported first_clip timing");
-    const auto maximum_seconds = static_cast<double>(FBXSDK_TC_INFINITY) / FBXSDK_TC_SECOND;
+    const auto maximum_seconds = static_cast<double>(FBXSDK_TC_INFINITY) / FBXSDK_TC_LEGACY_SECOND;
     if (!std::isfinite(seq.time.source_end_seconds) || seq.time.source_end_seconds <= 0 ||
-        seq.time.source_end_seconds >= maximum_seconds)
+        seq.time.source_end_seconds >= maximum_seconds || seq.fps > FBXSDK_TC_SECOND ||
+        animation_time(seq.time.source_end_seconds).Get() < seq.frame_count)
         throw Failure(ErrorCode::Unsupported, "Clip duration exceeds FBX tick range");
     }
     const auto name_supported = [](const std::string &name) {
@@ -222,12 +231,17 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         std::uint64_t rotation_channels{}, source_keys{};
     };
     std::vector<CurveProfile> profiles;
-    std::uint64_t estimate{};
+    std::uint64_t estimate{}, remaining_refinement_cost{};
     const auto charge = [&](std::uint64_t count, std::uint64_t bytes) {
         if (count > (options.limits.decoded_bytes - estimate) / bytes)
-            throw Failure(ErrorCode::ResourceLimit, "FBX curve memory estimate exceeds export budget");
+            throw Failure(ErrorCode::ResourceLimit, "FBX source curve/mesh estimate exceeds export budget; "
+                          "use plan_fbx_clips with fewer clips per file or raise bake_memory_mib");
         estimate += count * bytes;
     };
+    // Reserve source keys for ALL stacks before allowing any one stack to
+    // refine. Include the audit and both generations of the adaptive grid.
+    constexpr std::uint64_t grid_bytes = 64;
+    charge(initial_samples, grid_bytes);
     for (const auto selected : selection) {
         const auto &seq = a.sequences[selected];
         const auto pose_at = [&](double seconds) {
@@ -262,6 +276,11 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
                 profile.source_keys += keys;
                 if (group == 1 && !constant[group]) profile.rotation_channels += 3;
             }
+        // Cost of adding one midpoint to each moving source interval.
+        // Already bounded by the charged grid and uncompressed source keys.
+        if (profile.rotation_channels)
+            remaining_refinement_cost += (profile.rotation_channels * 256 + grid_bytes) *
+                                         static_cast<std::uint64_t>(seq.frame_count - 1);
         profiles.push_back(std::move(profile));
     }
     if (paired && options.include_mesh) {
@@ -421,11 +440,7 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
     scene->GetGlobalSettings().SetAxisSystem(FbxAxisSystem(
         FbxAxisSystem::eZAxis, static_cast<FbxAxisSystem::EFrontVector>(-FbxAxisSystem::eParityEven),
         FbxAxisSystem::eRightHanded));
-    scene->GetGlobalSettings().SetTimeMode(FbxTime::eCustom);
-    // Blender places imported keys using integer scene FPS but plays them using
-    // FPS / fps_base. An integer editing rate avoids that importer mismatch;
-    // original fractional FPS stays in clip metadata and key times stay in seconds.
-    scene->GetGlobalSettings().SetCustomFrameRate(model_only ? 30 : std::max(1.0, std::round(first_sequence.fps)));
+    fbx_timing::set_playback_rate(scene->GetGlobalSettings(), model_only ? 30.0 : first_sequence.fps);
     auto *info = FbxDocumentInfo::Create(manager.get(), "Source information");
     info->mTitle = model_only ? "ActorX model" : first_sequence.source.original_name.c_str();
     info->mAuthor = "FormaView";
@@ -441,7 +456,7 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
     info->mComment = model_only ? "ActorX source model; no animation generated" : provenance.c_str();
     scene->SetSceneInfo(info);
     std::vector<fbxsdk::FbxNode *> nodes;
-    std::vector<FbxAMatrix> reference_rotations;
+    std::vector<FbxAMatrix> inverse_reference_rotations;
     const auto first_pose = model_only ? Pose{} : (paired
         ? evaluate_paired(a, pairing, selection.front(), 0, options.psa_config, options.stop)
         : evaluate(a, selection.front(), 0, options.stop));
@@ -546,7 +561,7 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         const auto r = model_only ? rotation(t) : basis_candidates[j][best].Inverse().GetR();
         FbxAMatrix reference_rotation;
         reference_rotation.SetR(r);
-        reference_rotations.push_back(reference_rotation);
+        inverse_reference_rotations.push_back(reference_rotation.Inverse());
         n->LclTranslation.Set(FbxDouble3(t.translation.x, t.translation.y, t.translation.z));
         // PreRotation * LclRotation retains both animation and the unanimated
         // reference pose, irrespective of the fixed basis chosen above.
@@ -581,7 +596,6 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         }
     FbxWriteResult result;
     double scene_end{};
-    double editing_fps = model_only ? 30 : std::max(1.0, std::round(first_sequence.fps));
     std::size_t profile_index{};
     for (const auto selected : selection) {
     const auto &profile = profiles[profile_index++];
@@ -592,15 +606,12 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
     auto *stack = FbxAnimStack::Create(scene, seq.source.original_name.c_str());
     auto *layer = FbxAnimLayer::Create(scene, "BaseLayer");
     stack->AddMember(layer);
-    FbxTime begin, end;
-    begin.SetSecondDouble(0);
-    end.SetSecondDouble(seq.time.source_end_seconds);
+    const FbxTime begin = animation_time(0), end = animation_time(seq.time.source_end_seconds);
     FbxTimeSpan span(begin, end);
     stack->SetLocalTimeSpan(span);
     stack->SetReferenceTimeSpan(span);
     scene_end = std::max(scene_end, seq.time.source_end_seconds);
-    FbxTime scene_stop;
-    scene_stop.SetSecondDouble(scene_end);
+    const auto scene_stop = animation_time(scene_end);
     FbxTimeSpan scene_span(begin, scene_stop);
     scene->GetGlobalSettings().SetTimelineDefaultTimeSpan(scene_span);
     std::vector<std::array<FbxAnimCurve *, 9>> curves(nodes.size());
@@ -617,34 +628,36 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         return paired ? evaluate_paired(a, pairing, clip, seconds, options.psa_config, options.stop)
                       : evaluate(a, clip, seconds, options.stop);
     };
-    std::vector<std::uint32_t> interval_subdivisions(static_cast<std::size_t>(seq.frame_count), 1);
+    // A knot describes the cell to its right. Splitting a failing cell must
+    // not double every other key in the same source interval (or stack).
+    struct Knot {
+        double seconds;
+        std::uint32_t divisions;
+        bool source;
+    };
+    std::vector<Knot> grid;
+    grid.reserve(static_cast<std::size_t>(samples));
+    for (std::int32_t i = 0; i < seq.frame_count; ++i)
+        grid.push_back({static_cast<double>(i) / seq.fps, 1, true});
+    grid.push_back({seq.time.source_end_seconds, 1, true});
+    const auto sample_bytes = profile.rotation_channels * 256 + grid_bytes;
+    const auto spare = std::min<std::uint64_t>(
+        options.limits.elements - total_curve_samples,
+        (options.limits.decoded_bytes - estimate) / sample_bytes);
+    // Soft share in bounded mode only. An easy earlier take must not use
+    // every spare byte when later takes will also need to refine. Unused
+    // space carries forward; the hard ceiling still applies to the file.
+    const auto intervals = profile.rotation_channels ? samples - 2 : 0;
+    const auto share = remaining_refinement_cost == 0 ? spare : std::min(spare,
+        static_cast<std::uint64_t>(static_cast<double>(options.limits.decoded_bytes - estimate) *
+                                   intervals / remaining_refinement_cost));
+    remaining_refinement_cost -= intervals * sample_bytes;
+    const auto allowed_error = std::max(options.max_world_matrix_error, options.fallback_error_limit);
+    const auto display_frames = a.sequences[selection.front()].fps / seq.fps;
     double skin_position_bound{};
     for (;;) {
-        std::uint64_t bake_samples = 1;
-        for (const auto count : interval_subdivisions)
-            bake_samples += count;
-        const auto subdivisions =
-            *std::max_element(interval_subdivisions.begin(), interval_subdivisions.end());
-        const auto sample_bytes = profile.rotation_channels * 256;
-        if (bake_samples - samples > options.limits.elements - total_curve_samples ||
-            (sample_bytes && bake_samples - samples > (options.limits.decoded_bytes - estimate) / sample_bytes))
-            throw Failure(ErrorCode::ResourceLimit,
-                          "FBX bake accuracy exceeds export memory budget; previous subdivisions=" +
-                              std::to_string(result.sample_subdivisions) +
-                              "; audit error=" + std::to_string(result.audited_world_matrix_error));
-        const auto bake_fps = seq.fps * subdivisions;
-        std::vector<double> key_seconds;
-        std::vector<std::size_t> source_intervals;
-        key_seconds.reserve(static_cast<std::size_t>(bake_samples));
-        source_intervals.reserve(static_cast<std::size_t>(bake_samples - 1));
-        for (std::size_t source = 0; source < interval_subdivisions.size(); ++source)
-            for (std::uint32_t cell = 0; cell < interval_subdivisions[source]; ++cell) {
-                key_seconds.push_back((static_cast<double>(source) +
-                                       static_cast<double>(cell) / interval_subdivisions[source]) /
-                                      seq.fps);
-                source_intervals.push_back(source);
-            }
-        key_seconds.push_back(seq.time.source_end_seconds);
+        const auto bake_samples = grid.size();
+        std::uint32_t subdivisions = 1;
         for (auto &cs : curves)
             for (auto *c : cs) {
                 c->KeyClear();
@@ -653,21 +666,26 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         std::vector<FbxVector4> previous(nodes.size());
         for (std::uint64_t frame = 0; frame < bake_samples; ++frame) {
             cancelled(options.stop);
-            const auto seconds = key_seconds[static_cast<std::size_t>(frame)];
+            const auto &knot = grid[static_cast<std::size_t>(frame)];
+            subdivisions = std::max(subdivisions, knot.divisions);
+            const auto seconds = knot.seconds;
             const auto pose = pose_at(seconds);
-            FbxTime time;
-            time.SetSecondDouble(seconds);
-            const bool source_key = frame == 0 || frame + 1 == bake_samples ||
-                source_intervals[static_cast<std::size_t>(frame)] != source_intervals[static_cast<std::size_t>(frame - 1)];
+            const auto time = animation_time(seconds);
+            const bool source_key = knot.source;
             for (std::size_t j = 0; j < nodes.size(); ++j) {
+                const auto &constant = profile.constant[j];
+                if (frame && constant[1] && (!source_key || (constant[0] && constant[2]))) continue;
                 const auto &t = pose.local[j];
-                FbxAMatrix animated_rotation;
-                animated_rotation.SetQ(FbxQuaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w));
-                auto r = (reference_rotations[j].Inverse() * animated_rotation).GetR();
-                if (frame)
-                    for (int c = 0; c < 3; ++c)
-                        r[c] += 360 * std::round((previous[j][c] - r[c]) / 360);
-                previous[j] = r;
+                FbxVector4 r(0, 0, 0);
+                if (!frame || !constant[1]) {
+                    FbxAMatrix animated_rotation;
+                    animated_rotation.SetQ(FbxQuaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w));
+                    r = (inverse_reference_rotations[j] * animated_rotation).GetR();
+                    if (frame)
+                        for (int c = 0; c < 3; ++c)
+                            r[c] += 360 * std::round((previous[j][c] - r[c]) / 360);
+                    previous[j] = r;
+                }
                 const std::array<double, 9> values{
                     t.translation.x, t.translation.y, t.translation.z, r[0], r[1], r[2],
                     t.scale.x,       t.scale.y,       t.scale.z};
@@ -703,69 +721,134 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
         }
         scene->SetCurrentAnimationStack(stack);
         scene->GetAnimationEvaluator()->Reset();
-        double error{}, world_error{};
+        // Audit every knot, including the terminal hold. For a candidate
+        // that already fails even the hard limit, midpoint probes are
+        // sufficient to request refinement. Every accepted candidate also
+        // passes both quarter-point probes in every cell.
+        double error{}, world_error{}, key_error{};
         skin_position_bound = 0;
-        std::vector<double> interval_errors(interval_subdivisions.size());
-        std::vector<std::string> interval_diagnostics(interval_subdivisions.size());
-        for (std::uint64_t interval = 0; interval + 1 < bake_samples; ++interval) {
-            const auto source = source_intervals[static_cast<std::size_t>(interval)];
-            if (interval_errors[source] > options.max_world_matrix_error)
-                continue;
-            for (const auto fraction : {0.25, 0.5, 0.75}) {
-                cancelled(options.stop);
-                const auto index = static_cast<std::size_t>(interval);
-                const auto seconds =
-                    key_seconds[index] + fraction * (key_seconds[index + 1] - key_seconds[index]);
-                const auto expected = pose_at(seconds);
-                FbxTime time;
-                time.SetSecondDouble(seconds);
-                for (std::size_t j = 0; j < nodes.size(); ++j) {
-                    const auto actual = nodes[j]->EvaluateGlobalTransform(time);
-                    for (int row = 0; row < 4; ++row)
-                        for (int col = 0; col < 4; ++col) {
-                            const auto delta = std::abs(expected.world[j][row * 4 + col] - actual[col][row]);
-                            if (!std::isfinite(delta))
-                                throw Failure(ErrorCode::Unsupported, "Nonfinite FBX bake audit matrix");
-                            world_error = std::max(world_error, delta);
-                            if (delta > interval_errors[source]) {
-                                interval_errors[source] = delta;
-                                if (options.max_sample_subdivisions == 0 || interval_subdivisions[source] == options.max_sample_subdivisions)
-                                    interval_diagnostics[source] = "; bone=" + a.bones[j].source.original_name +
-                                        "; time=" + std::to_string(seconds) + "; row=" + std::to_string(row) +
-                                        "; col=" + std::to_string(col);
-                            }
-                        }
-                    if (!skin_bounds.empty() && skin_bounds[j].active) {
-                        Matrix4 actual_world{};
-                        for (int row = 0; row < 4; ++row) for (int col = 0; col < 4; ++col)
-                            actual_world[row*4+col] = actual[col][row];
-                        const auto bound = skin_error_bound(j, actual_world, expected.world[j]);
-                        skin_position_bound = std::max(skin_position_bound, bound);
-                        if (bound > interval_errors[source]) {
-                            interval_errors[source] = bound;
-                            if (options.max_sample_subdivisions == 0 || interval_subdivisions[source] == options.max_sample_subdivisions)
-                                interval_diagnostics[source] = "; skin bone=" + a.bones[j].source.original_name +
-                                    "; time=" + std::to_string(seconds);
-                        }
+        std::size_t worst_bone{};
+        double worst_time{};
+        const auto audit = [&](double seconds) {
+            cancelled(options.stop);
+            const auto expected = pose_at(seconds);
+            const auto time = animation_time(seconds);
+            double peak{};
+            for (std::size_t j = 0; j < nodes.size(); ++j) {
+                const auto &actual = nodes[j]->EvaluateGlobalTransform(time);
+                Matrix4 world{};
+                double delta{};
+                for (int row = 0; row < 4; ++row)
+                    for (int col = 0; col < 4; ++col) {
+                        const auto index = row * 4 + col;
+                        world[index] = actual[col][row];
+                        const auto difference = std::abs(expected.world[j][index] - world[index]);
+                        if (!std::isfinite(difference))
+                            throw Failure(ErrorCode::Unsupported, "Nonfinite FBX bake audit matrix");
+                        delta = std::max(delta, difference);
                     }
+                world_error = std::max(world_error, delta);
+                if (!skin_bounds.empty() && skin_bounds[j].active) {
+                    const auto bound = skin_error_bound(j, world, expected.world[j]);
+                    skin_position_bound = std::max(skin_position_bound, bound);
+                    delta = std::max(delta, bound);
+                }
+                peak = std::max(peak, delta);
+                if (delta > error) {
+                    error = delta;
+                    worst_bone = j;
+                    worst_time = seconds;
                 }
             }
-            error = std::max(error, interval_errors[source]);
-        }
-        result = {subdivisions, seq.fps, bake_fps, world_error, bake_samples};
-        if (error <= options.max_world_matrix_error) {
-            break;
-        }
-        for (std::size_t source = 0; source < interval_subdivisions.size(); ++source)
-            if (interval_errors[source] > options.max_world_matrix_error) {
-                if (interval_subdivisions[source] == options.max_sample_subdivisions ||
-                    interval_subdivisions[source] > std::numeric_limits<std::uint32_t>::max() / 2)
-                    throw Failure(ErrorCode::Unsupported,
-                                  "FBX rotation bake cannot meet requested transform accuracy; interval=" +
-                                      std::to_string(source) +
-                                      "; error=" + std::to_string(interval_errors[source]) + interval_diagnostics[source]);
-                interval_subdivisions[source] *= 2;
+            return peak;
+        };
+        std::vector<double> errors(bake_samples - 1);
+        std::vector<std::size_t> split;
+        for (std::size_t i = 0; i < bake_samples; ++i) {
+            key_error = std::max(key_error, audit(grid[i].seconds));
+            if (i + 1 == bake_samples) break;
+            const auto width = grid[i + 1].seconds - grid[i].seconds;
+            errors[i] = audit(grid[i].seconds + width * 0.5);
+            if (errors[i] <= allowed_error) {
+                for (const auto fraction : {0.25, 0.75})
+                    errors[i] = std::max(errors[i], audit(grid[i].seconds + width * fraction));
             }
+            if (errors[i] > options.max_world_matrix_error) split.push_back(i);
+        }
+        result = {subdivisions, seq.fps, seq.fps * subdivisions, world_error,
+                  bake_samples, skin_position_bound, {}};
+        if (error <= options.max_world_matrix_error) break;
+
+        const auto used = bake_samples - samples;
+        const auto available = spare - used;
+        // FBX float key values have a precision floor, e.g. on a long
+        // skinned lever. More interpolated keys cannot fix an existing key.
+        // Some DCCs merge adjacent keys within 0.01 display frames. Use
+        // the actual shared playback rate, even for mixed-rate files.
+        const auto diagnostic = [&] {
+            return "; clip=" + seq.source.original_name + "; bone=" + a.bones[worst_bone].source.original_name +
+                   "; seconds=" + std::to_string(worst_time) + "; subdivisions=" + std::to_string(subdivisions) +
+                   "; audit error=" + std::to_string(error);
+        };
+        const auto accept = [&](const char *reason) {
+            if (error > options.fallback_error_limit) return false;
+            result.precision_limit = reason;
+            return true;
+        };
+        if (key_error > options.max_world_matrix_error && accept("key_precision")) break;
+        const auto dense = [&](std::size_t i) {
+            return display_frames <= 0.02 * grid[i].divisions;
+        };
+        const bool pressure = used + split.size() > share;
+        if (pressure && accept("memory_budget")) break;
+        if (options.fallback_error_limit) {
+            // A difficult cell elsewhere must not force further subdivision
+            // of a cell already at its cap and inside the approved tolerance.
+            const auto limit = options.max_sample_subdivisions;
+            const auto bounded = [&](std::size_t i) {
+                return errors[i] <= allowed_error &&
+                       (pressure || dense(i) || grid[i].divisions == limit);
+            };
+            if (!split.empty() && std::all_of(split.begin(), split.end(), bounded) &&
+                accept(std::any_of(split.begin(), split.end(), dense) ? "key_spacing" : "subdivision_limit"))
+                break;
+            std::erase_if(split, bounded);
+        }
+        if (split.empty() || !profile.rotation_channels || key_error > allowed_error)
+            throw Failure(ErrorCode::Unsupported, "FBX curve precision cannot meet requested accuracy" + diagnostic());
+        if (available == 0)
+            throw Failure(ErrorCode::ResourceLimit, "FBX bake budget exhausted; use fewer clips per file or raise "
+                          "bake_memory_mib within the host limit" + diagnostic());
+
+        // Spend the remaining space on the worst cells first, without
+        // constructing an over-budget candidate or losing the last audit.
+        if (split.size() > available) {
+            std::partial_sort(split.begin(), split.begin() + available, split.end(),
+                [&](auto l, auto r) { return errors[l] == errors[r] ? l < r : errors[l] > errors[r]; });
+            split.resize(static_cast<std::size_t>(available));
+            std::sort(split.begin(), split.end());
+        }
+        std::vector<Knot> refined;
+        refined.reserve(grid.size() + split.size());
+        auto next = split.begin();
+        for (std::size_t i = 0; i < grid.size(); ++i) {
+            refined.push_back(grid[i]);
+            if (next == split.end() || *next != i) continue;
+            ++next;
+            const auto middle = (grid[i].seconds + grid[i + 1].seconds) * 0.5;
+            if (grid[i].divisions == options.max_sample_subdivisions ||
+                grid[i].divisions > std::numeric_limits<std::uint32_t>::max() / 2 ||
+                animation_time(middle) <= animation_time(grid[i].seconds) ||
+                animation_time(middle) >= animation_time(grid[i + 1].seconds)) {
+                if (accept("subdivision_limit")) break;
+                throw Failure(ErrorCode::Unsupported, "FBX rotation bake cannot meet requested transform accuracy" +
+                              diagnostic());
+            }
+            refined.back().divisions *= 2;
+            refined.push_back({middle, grid[i].divisions * 2, false});
+        }
+        if (!result.precision_limit.empty()) break;
+        grid.swap(refined);
     }
     const auto metadata = [&](const char *name, double value) {
         auto property = FbxProperty::Create(stack, FbxDoubleDT, name);
@@ -782,6 +865,8 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
     metadata("FormaViewBakeFPS", result.bake_fps);
     metadata("FormaViewBakeSubdivisions", result.sample_subdivisions);
     metadata("FormaViewAuditedWorldMatrixError", result.audited_world_matrix_error);
+    metadata("FormaViewTargetError", options.max_world_matrix_error);
+    metadata("FormaViewPrecisionReduced", result.precision_limit.empty() ? 0.0 : 1.0);
     if (!skin_bounds.empty()) metadata("FormaViewAuditedSkinPositionBound", skin_position_bound);
     metadata("FormaViewCurveKeys", static_cast<double>(profile.source_keys +
         (result.samples - samples) * profile.rotation_channels));
@@ -790,12 +875,7 @@ static FbxWriteResult write_actor_fbx(const ActorAsset &a, std::size_t first_cli
     auto source_id = FbxProperty::Create(stack, FbxStringDT, "FormaViewSourceClipID");
     source_id.ModifyFlag(FbxPropertyFlags::eUserDefined, true);
     source_id.Set(FbxString(seq.source.identity.stable_id().value.c_str()));
-    // Blender FCurve.update() deduplicates keys within 0.01 frame. Keep
-    // at least 0.02 frame between the finest bake samples, without declaring
-    // the entire bake frequency as the timeline rate. No curve is resampled.
-    while (editing_fps < result.bake_fps * 0.02) editing_fps *= 2;
-    scene->GetGlobalSettings().SetCustomFrameRate(editing_fps);
-    estimate += (result.samples - samples) * profile.rotation_channels * 256;
+    estimate += (result.samples - samples) * sample_bytes;
     total_curve_samples += result.samples - samples;
     if (clip_results) clip_results->push_back(result);
     } // Pure models contain no animation stacks or curves.

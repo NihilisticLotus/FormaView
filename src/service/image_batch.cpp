@@ -5,6 +5,7 @@
 #include "formaview/scheduler.hpp"
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -356,26 +357,36 @@ struct ImageBatchService::Impl {
   ImageBatchContext context;
   // Disk serialisation never holds the state mutex used by queries/cancel.
   std::mutex mutation, state;
+  std::condition_variable completed;
   std::map<QString, std::shared_ptr<Record>> records;
-  QJsonArray jobSummaries() {
+  QJsonArray jobSummaries(bool plans = false) {
     QJsonArray items;
     const std::lock_guard lock(state);
-    for (const auto &[key, record] : records)
-      if (record->data["kind"] == "job")
-        items.append(QJsonObject{{"id", key}, {"state", record->data["state"]},
-                                 {"plan_id", record->data["plan_id"]}});
+    for (const auto &[key, record] : records) {
+      const auto &data = record->data;
+      if (data["kind"] != (plans ? "plan" : "job")) continue;
+      QJsonObject row{{"id", key}, {"state", data["state"]},
+                      {"plan_id", plans ? QJsonValue(key) : data["plan_id"]}};
+      if (plans) {
+        row["total"] = data["items"].toArray().size();
+        row["created_at"] = data["created_at"];
+      }
+      items.append(row);
+    }
     return items;
   }
   std::unique_ptr<QLockFile> owner;
   std::optional<PrivateDirectory> private_directory;
   QJsonArray preserved_journal_temporaries;
-  Scheduler scheduler;
+  // Many child journals are opened only to restore history. Do not start a
+  // scheduler thread for each one unless new work is actually admitted.
+  std::unique_ptr<Scheduler> scheduler;
   bool closing{};
 
   Impl(AccessScope s, std::filesystem::path dir, ImageBatchLimits l,
        ImageBatchContext c)
       : scope(std::move(s)), directory(QDir::cleanPath(QString::fromStdWString(dir.wstring()))),
-        limits(l), context(std::move(c)), scheduler(scheduler_limits(l)) {
+        limits(l), context(std::move(c)) {
     if (!dir.is_absolute() || !limits.items ||
         limits.items > 64 || !limits.queue)
       fail(ErrorCode::InvalidArgument,
@@ -489,7 +500,7 @@ struct ImageBatchService::Impl {
     }
     for (auto &stop : stops)
       stop.request_stop();
-    scheduler.shutdown();
+    if (scheduler) scheduler->shutdown();
     // Queued callbacks may not run during scheduler shutdown. Persist them as
     // interrupted, never as successful or implicitly resubmitted.
     try {
@@ -585,13 +596,18 @@ struct ImageBatchService::Impl {
     return it->second;
   }
   void update_item(const std::shared_ptr<Record> &record, qsizetype index,
-                   const QJsonObject &item) {
+                   const QJsonObject &item, bool checkpoint = true) {
     const std::lock_guard write(mutation);
     auto data = copy(record);
     auto items = data["items"].toArray();
     items[index] = item;
     data["items"] = items;
-    publish(record, data);
+    if (checkpoint) {
+      publish(record, data);
+    } else {
+      const std::lock_guard lock(state);
+      record->data = std::move(data);
+    }
   }
   void finish(const std::shared_ptr<Record> &record, const QString &status,
               QJsonObject error = {}) {
@@ -608,6 +624,7 @@ struct ImageBatchService::Impl {
           {"implementation", "M05-batch-v1"}});
     }
     publish(record, data);
+    if (!active(status)) completed.notify_all();
   }
   void run(const std::shared_ptr<Record> &record, bool planning,
            std::stop_token scheduler_stop) {
@@ -769,6 +786,14 @@ struct ImageBatchService::Impl {
         }
         auto entry = entries[index].toObject();
         auto request = entry["request"].toObject();
+        // A grouped static child has at most 16 read-only preflights. Report
+        // progress live, checkpoint the reviewable plan once in finish().
+        // A crash before that barrier requires a fresh preflight. A running
+        // job is already durable with pending items; never defer a write
+        // intent, committed outcome, cancellation or failure.
+        const auto options = request["options"].toObject();
+        const bool static_group = context.guarded_inventory && entries.size() > 1 &&
+            options["target"] == "fbx" && options["static_mesh"] == true;
         try {
           if (stop.stop_requested())
             fail(ErrorCode::Cancelled, "Batch cancellation requested");
@@ -779,7 +804,7 @@ struct ImageBatchService::Impl {
                 entry["preflight"].toObject()["approval_digest"];
             request["acknowledge_losses"] = data["acknowledge_losses"];
             entry["status"] = "running";
-            update_item(record, index, entry);
+            update_item(record, index, entry, !static_group);
           }
           const auto allocation = ImageAdmission(false, stop);
           auto reserved_outputs = allocated_outputs;
@@ -809,6 +834,9 @@ struct ImageBatchService::Impl {
           if (planning)
             allocated_outputs.emplace_back(
                 text(result, "output").toStdWString());
+          // A terminal result replaces the write-ahead intent in the same
+          // atomic snapshot. Retaining both duplicates every clip report.
+          entry.remove("commit_intent");
           entry[planning ? "preflight" : "result"] = result;
           entry["status"] = planning ? QJsonValue("ready") : result["status"];
           ++succeeded;
@@ -826,7 +854,7 @@ struct ImageBatchService::Impl {
                           skeletal::Failure(ErrorCode::Internal, error.what()));
           ++failed;
         }
-        update_item(record, index, entry);
+        update_item(record, index, entry, !static_group || !planning || entry["status"] != "ready");
       }
       finish(record, cancelled_count ? "cancelled"
                      : failed   ? (succeeded ? "partially_succeeded" : "failed")
@@ -846,6 +874,7 @@ struct ImageBatchService::Impl {
         }
       }
       record->data["items"] = unfinished;
+      completed.notify_all();
     }
   }
   std::shared_ptr<Record> enqueue(QJsonObject data, bool planning) {
@@ -856,8 +885,9 @@ struct ImageBatchService::Impl {
         fail(ErrorCode::ShuttingDown, "Service is stopping");
       if (limits.records && records.size() >= limits.records)
         fail(ErrorCode::ResourceLimit, "Retained record limit reached");
+      if (!scheduler) scheduler = std::make_unique<Scheduler>(scheduler_limits(limits));
     }
-    const auto stats = scheduler.stats();
+    const auto stats = scheduler->stats();
     if (stats.queued >= limits.queue)
       fail(ErrorCode::QueueFull, "Batch queue is full");
     auto record = std::make_shared<Record>();
@@ -873,7 +903,7 @@ struct ImageBatchService::Impl {
       run(record, planning, stop);
       return TaskResult{};
     };
-    const auto submitted = scheduler.submit(std::move(task));
+    const auto submitted = scheduler->submit(std::move(task));
     if (!submitted.task) {
       data["state"] = "failed";
       data["admission_error"] =
@@ -907,6 +937,7 @@ struct ImageBatchService::Impl {
                                  {"kind", "plan"},
                                  {"id", id()},
                                  {"state", "planning"},
+                                 {"created_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
                                  {"items", items}},
                                 true);
     const auto data = copy(record);
@@ -948,7 +979,7 @@ struct ImageBatchService::Impl {
       return execute_image_request(request, scope, limits.image, stop);
     }
     if (operation == "discover") {
-      fields(request, {"version", "operation", "directory", "recursive", "source_kind"});
+      fields(request, {"version", "operation", "directory", "recursive", "source_kind", "mesh_page"});
       if (request.contains("recursive") && !request["recursive"].isBool())
         fail(ErrorCode::InvalidArgument, "Recursive discovery must be boolean");
       const auto kind = request.contains("source_kind") ? text(request, "source_kind") : QStringLiteral("image");
@@ -968,12 +999,53 @@ struct ImageBatchService::Impl {
       if (kind == "model")
         fail(ErrorCode::Unsupported, "Model export is unavailable in this build");
 #endif
+      const bool paged = request.contains("mesh_page");
+      const auto selection = request["mesh_page"].toObject();
+      if (paged) {
+        fields(selection, {"format", "offset", "limit", "membership_digest"});
+        const auto format = text(selection, "format");
+        if (kind != "model" || !model_formats.contains(format) || format == "psa" || format == "abc")
+          fail(ErrorCode::InvalidArgument, "Select one supported static model format");
+        names = {L"." + format.toStdWString()};
+      }
       std::vector<std::wstring_view> extensions;
       for (const auto &name : names) extensions.push_back(name);
       const auto found = discover_files(
           scope,
           std::filesystem::path(text(request, "directory").toStdWString()),
-          request["recursive"].toBool(), extensions, stop);
+          request["recursive"].toBool(), extensions, stop,
+          paged ? DiscoveryMode::StaticMeshPage : DiscoveryMode::Snapshot);
+      if (paged) {
+        const auto total = static_cast<int>(found.files.size());
+        const auto offset = selection["offset"].toInt(-1);
+        const auto limit = selection["limit"].toInt(-1);
+        if (offset < 0 || limit < 1 || limit > 512 || (offset && !selection.contains("membership_digest")))
+          fail(ErrorCode::InvalidArgument, "Invalid static directory page or missing membership_digest");
+        // Paths are already in deterministic native order. A changed member
+        // list invalidates offsets. Content is separately pinned at preflight.
+        QCryptographicHash digest(QCryptographicHash::Sha256);
+        for (const auto &path : found.files) {
+          if (stop.stop_requested()) fail(ErrorCode::Cancelled, "Directory page cancelled");
+          digest.addData(QByteArrayView(reinterpret_cast<const char *>(path.c_str()),
+              static_cast<qsizetype>((path.native().size() + 1) * sizeof(wchar_t))));
+        }
+        const auto membership = QString::fromLatin1(digest.result().toHex());
+        if (selection.contains("membership_digest") && selection["membership_digest"] != membership)
+          fail(ErrorCode::InputChanged, "Static directory membership changed; restart at offset 0");
+        if (offset >= total)
+          fail(ErrorCode::InvalidArgument, "No matching static models at this offset");
+        const auto end = std::min(total, offset + limit);
+        QJsonArray files;
+        for (int i = offset; i < end; ++i)
+          files.append(QString::fromStdWString(found.files[static_cast<std::size_t>(i)].wstring()));
+        if (QJsonDocument(files).toJson(QJsonDocument::Compact).size() > 512 * 1024)
+          fail(ErrorCode::ResourceLimit, "Static directory page too large; lower page_size");
+        return {{"version", 1}, {"files", files}, {"membership_digest", membership}, {"total", total},
+                {"offset", offset}, {"count", end - offset},
+                {"next_offset", end < total ? QJsonValue(end) : QJsonValue(QJsonValue::Null)},
+                {"rejected_paths", static_cast<qint64>(found.rejected_paths.size())},
+                {"rejected_reparse_points", static_cast<qint64>(found.rejected_reparse_points.size())}};
+      }
       QJsonArray items, rejected, rejectedPaths;
       for (const auto &path : found.files) {
         const auto input = QString::fromStdWString(path.wstring());
@@ -1045,8 +1117,10 @@ struct ImageBatchService::Impl {
       return page(data, request);
     }
     if (operation == "list_jobs") {
-      fields(request, {"version", "operation", "offset", "limit"});
-      const auto items = jobSummaries();
+      fields(request, {"version", "operation", "offset", "limit", "kind"});
+      if (request.contains("kind") && request["kind"] != "job" && request["kind"] != "plan")
+        fail(ErrorCode::InvalidArgument, "Expected job or plan");
+      const auto items = jobSummaries(request["kind"] == "plan");
       return page({{"version", 1}, {"items", items},
                    {"preserved_journal_temporaries", preserved_journal_temporaries}}, request);
     }
@@ -1075,15 +1149,20 @@ struct ImageBatchService::Impl {
       return {{"accepted", true}};
     }
     if (operation == "retry_plan") {
-      fields(request, {"version", "operation", "id"});
-      const auto data = copy(find(text(request, "id"), "job"));
+      fields(request, {"version", "operation", "id", "kind"});
+      const bool preflight = request["kind"] == "plan";
+      if (!preflight && request.contains("kind") && request["kind"] != "job")
+        fail(ErrorCode::InvalidArgument, "Expected job or plan");
+      const auto data = copy(find(text(request, "id"), preflight ? "plan" : "job"));
+      if (preflight && data["state"] != "interrupted")
+        fail(ErrorCode::Conflict, "Only interrupted preflights can be restarted");
       if (active(data["state"].toString()))
         fail(ErrorCode::Conflict, "Cannot retry an active job");
       QJsonArray items;
       for (const auto &value : data["items"].toArray()) {
         const auto item = value.toObject();
         const auto status = item["status"].toString();
-        if (status != "succeeded" && status != "skipped")
+        if (preflight || (status != "succeeded" && status != "skipped"))
           items.append(item["request"]);
       }
       // A fresh plan requires fresh approval, including any uncertain outcome.
@@ -1157,8 +1236,17 @@ ImageBatchService::ImageBatchService(AccessScope scope,
     : impl_(std::make_unique<Impl>(std::move(scope), std::move(journal),
                                    limits, std::move(context))) {}
 ImageBatchService::~ImageBatchService() = default;
+void ImageBatchService::wait_for_terminal(const QString &id, std::chrono::milliseconds timeout) const {
+  std::unique_lock lock(impl_->state);
+  impl_->completed.wait_for(lock, timeout, [&] {
+    const auto record = impl_->records.find(id);
+    return record == impl_->records.end() || !active(record->second->data.value("state").toString());
+  });
+}
 bool ImageBatchService::has_active_work() const {
-  const auto stats = impl_->scheduler.stats();
+  const std::lock_guard lock(impl_->state);
+  if (!impl_->scheduler) return false;
+  const auto stats = impl_->scheduler->stats();
   return stats.running != 0 || stats.queued != 0;
 }
 bool ImageBatchService::has_submission_key(const QString &key) const {

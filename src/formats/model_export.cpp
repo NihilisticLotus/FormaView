@@ -108,6 +108,7 @@ std::vector<std::byte> bytes(const QString &p, std::uint64_t limit) {
     std::memcpy(result.data(), b.constData(), result.size());
   return result;
 }
+constexpr double bounded_bake_error = 0.002;
 void loss(QJsonArray &out, const char *code, const QString &detail) {
   out.append(QJsonObject{{"code", code}, {"detail", detail}});
 }
@@ -166,7 +167,7 @@ void validate_options(const QJsonObject &o) {
       "target",       "coordinates", "clip_id",    "clip_ids",
       "reference",    "animation",   "companion",  "pairing_policy",
       "include_mesh", "output_axes", "output_unit", "abc_sample", "abc_seconds",
-      "abc_source_sha256"};
+      "abc_source_sha256", "static_mesh", "bake_policy", "bake_memory_mib", "max_sample_subdivisions"};
   for (auto it = o.begin(); it != o.end(); ++it)
     if (!allowed.contains(it.key()))
       fail(ErrorCode::InvalidArgument, "Unknown model export option");
@@ -180,6 +181,21 @@ void validate_options(const QJsonObject &o) {
            "Expected nonempty model export string option");
   (void)axes(o["output_axes"].toString("source"));
   (void)unit(o["output_unit"].toString("source"));
+  if (o.contains("static_mesh") &&
+      (o["static_mesh"] != true || o.contains("clip_id") || o.contains("clip_ids") ||
+       o.contains("animation") || o.contains("reference") || o.contains("abc_sample") ||
+       !o["include_mesh"].toBool(true)))
+    fail(ErrorCode::InvalidArgument, "static_mesh requires a mesh without animation or sample selection");
+  if (o.contains("bake_policy") && o["bake_policy"] != "bounded" && o["bake_policy"] != "strict")
+    fail(ErrorCode::InvalidArgument, "bake_policy must be bounded or strict");
+  if (o.contains("bake_memory_mib") &&
+      (o["bake_memory_mib"].toInt() < 1 || o["bake_memory_mib"].toInt() > 4096))
+    fail(ErrorCode::InvalidArgument, "bake_memory_mib must be an integer from 1 to 4096");
+  if (o.contains("max_sample_subdivisions")) {
+    const int n = o["max_sample_subdivisions"].toInt();
+    if (n < 1 || n > 16384 || (n & (n - 1)) != 0)
+      fail(ErrorCode::InvalidArgument, "max_sample_subdivisions must be a power of two from 1 to 16384");
+  }
   if (o.contains("abc_sample") &&
       (!o["abc_sample"].isDouble() || o["abc_sample"].toDouble() < 0 ||
        o["abc_sample"].toDouble() != std::floor(o["abc_sample"].toDouble()) ||
@@ -224,6 +240,16 @@ QJsonObject capabilities() {
       {"clip_selection",
        "clip_id or clip_ids; one independent stack per selected source clip"},
       {"file_organization", QJsonArray{"per-clip", "multiple-stacks"}},
+      {"static_mesh_batch", "plan_fbx_batch with include_animations=false; validate before a single encode"},
+      {"static_directory_pages", QJsonObject{{"max_page_size", 512}, {"max_visited_entries", 100000},
+                                            {"max_directories", 512}, {"max_path_mib", 32}}},
+      {"actorx_bake", QJsonObject{
+          {"policies", QJsonArray{"bounded", "strict"}}, {"default_policy", "strict"},
+          {"mcp_fbx_tools_default_policy", "bounded"},
+          {"target_error", sk::FbxWriteOptions{}.max_world_matrix_error},
+          {"bounded_error_limit", bounded_bake_error},
+          {"bake_memory_mib", "1..4096, cannot exceed the host limit"},
+          {"max_sample_subdivisions", "optional power of two, 1..16384"}}},
       {"output_axes", QJsonArray{"source", "maya", "houdini", "unreal",
                                  "3ds-max", "cinema4d", "blender", "unity"}},
       {"output_units", QJsonArray{"source", "cm", "m", "mm", "in"}},
@@ -362,6 +388,17 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
   }
   std::vector<std::size_t> selected;
   if (animation) {
+    // Direct/legacy jobs cannot acknowledge potential precision loss. Only
+    // reviewed plans may opt into a bounded fallback (including MCP FBX tools).
+    if (o["bake_policy"] == "bounded")
+      write.fallback_error_limit = bounded_bake_error;
+    write.max_sample_subdivisions = static_cast<std::uint32_t>(o["max_sample_subdivisions"].toInt());
+    if (o.contains("bake_memory_mib")) {
+      const auto bytes = static_cast<std::uint64_t>(o["bake_memory_mib"].toInt()) * 1024 * 1024;
+      if (bytes > export_working_bytes)
+        fail(ErrorCode::InvalidArgument, "bake_memory_mib exceeds the host export budget");
+      write.limits.decoded_bytes = bytes;
+    }
     // Absent selection must not degrade to an empty id that fails matching
     // with an unrelated message: animation export always requires explicit
     // clip ids from inspect (the MCP contract tests rely on this).
@@ -382,8 +419,10 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
       selected.push_back(
           static_cast<std::size_t>(it - animation->sequences.begin()));
     }
-  } else if (o.contains("clip_id") || o.contains("clip_ids") ||
-             o.contains("pairing_policy"))
+  } else if (o.contains("bake_policy") || o.contains("bake_memory_mib") || o.contains("max_sample_subdivisions"))
+    fail(ErrorCode::InvalidArgument, "FBX bake options require a PSA animation");
+  else if (o.contains("clip_id") || o.contains("clip_ids") ||
+           o.contains("pairing_policy"))
     fail(ErrorCode::InvalidArgument,
          "Model-only output cannot select an animation");
   if (companion) {
@@ -423,8 +462,9 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
     fail(ErrorCode::InvalidArgument, "FBX output requires .fbx suffix");
   if (conflict == ConflictPolicy::Rename && output.exists)
     fail(ErrorCode::Conflict, "Approved name is occupied; preflight again");
-  for (const auto &s : inputs)
-    (void)inspect_output(scope, output.path, s, conflict, tree);
+  // Compare the single inspected identity against the full held batch,
+  // rather than reopening the destination and every parent per source.
+  require_output_not_input(output, inputs);
   QJsonArray losses, notices;
   actor_losses(source, losses, notices, write.include_mesh);
   if (secondary)
@@ -433,6 +473,28 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
     for (const auto &warning : companion->warnings)
       loss(losses, "psa_companion_unmatched_rule",
            QString::fromStdString(warning));
+  QJsonObject bake_settings;
+  if (animation) {
+    const double fps = animation->sequences[selected.front()].fps;
+    const bool mixed = std::any_of(selected.begin(), selected.end(), [&](auto i) {
+      return animation->sequences[i].fps != fps;
+    });
+    bake_settings = {{"policy", write.fallback_error_limit ? "bounded" : "strict"},
+                     {"memory_bytes", static_cast<qint64>(write.limits.decoded_bytes)},
+                     {"max_sample_subdivisions", static_cast<qint64>(write.max_sample_subdivisions)},
+                     {"target_error", write.max_world_matrix_error},
+                     {"error_limit", std::max(write.max_world_matrix_error, write.fallback_error_limit)},
+                     {"timeline_fps", fps}, {"mixed_source_fps", mixed}};
+    if (write.fallback_error_limit)
+      loss(losses, "fbx_bake_bounded",
+           "If key spacing, precision or budget limits refinement, allow audited error up to 0.002 "
+           "instead of 0.0005 (matrix components and skinned positions in source cm). "
+           "Results report any reduction per clip. Use bake_policy=strict to forbid it.");
+    if (mixed)
+      loss(notices, "fbx_shared_timeline_rate",
+           "FBX has one timeline rate. The first selected clip sets it; each stack keeps its seconds "
+           "and source FPS. Use plan_fbx_clips for a separate timeline per clip.");
+  }
   QJsonArray roots_in, roots_out;
   for (const auto &p : scope.input_roots)
     roots_in.append(qpath(p));
@@ -452,7 +514,8 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
             {"scope_outputs", roots_out},
             {"overwrite", scope.allow_overwrite},
             {"revision", QString::fromStdString(scope.policy_revision)},
-            {"implementation", "actorx-fbx-v7-fast-preflight"}});
+            {"bake", bake_settings},
+            {"implementation", "actorx-fbx-v9-adaptive-source-time"}});
   if (operation == "convert") {
     if (request["approval_digest"] != approval)
       fail(ErrorCode::InputChanged,
@@ -463,14 +526,29 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
   }
   std::vector<sk::FbxWriteResult> bakes;
   std::vector<std::byte> encoded;
-  if (operation == "preflight")
-    sk::validate_fbx_export(animation ? *animation : source, selected, model, write);
-  else encoded = animation ? sk::encode_fbx_clips(*animation, selected,
-                                                        model, write, &bakes)
-                                 : sk::encode_fbx_model(source, write);
+  try {
+    if (operation == "preflight")
+      sk::validate_fbx_export(animation ? *animation : source, selected, model, write);
+    else
+      encoded = animation ? sk::encode_fbx_clips(*animation, selected, model, write, &bakes)
+                          : sk::encode_fbx_model(source, write);
+  } catch (sk::Failure &failure) {
+    // Replaying an identical approved job is not a remedy. Advertise the
+    // parameters of a fresh plan without silently changing its destinations.
+    if (animation && failure.error.code == ErrorCode::ResourceLimit) {
+      auto &detail = failure.error.details;
+      detail["bake_memory_bytes"] = std::to_string(write.limits.decoded_bytes);
+      detail["host_limit_bytes"] = std::to_string(export_working_bytes);
+      detail["selected_clips"] = std::to_string(selected.size());
+      detail["next_step"] = selected.size() > 1 ? "plan_fbx_clips" : "review_bake_budget";
+      if (selected.size() > 1) detail["clips_per_file"] = "1";
+    }
+    throw;
+  }
   QJsonArray exported_clips;
   std::uint64_t bake_samples{};
-  double audit_error{};
+  double audit_error{}, skin_error{};
+  int reduced{}, dense{};
   for (std::size_t i = 0; i < selected.size(); ++i) {
     const auto &seq = animation->sequences[selected[i]];
     exported_clips.append(QJsonObject{
@@ -482,12 +560,31 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
     if (i < bakes.size()) {
       auto clip = exported_clips.last().toObject();
       clip["bake_samples"] = static_cast<qint64>(bakes[i].samples);
-      clip["audited_world_matrix_error"] = bakes[i].audited_world_matrix_error;
+      const auto &bake = bakes[i];
+      clip["audited_world_matrix_error"] = bake.audited_world_matrix_error;
+      clip["audited_skin_position_bound"] = bake.audited_skin_position_bound;
+      clip["sample_subdivisions"] = static_cast<qint64>(bake.sample_subdivisions);
+      clip["bake_fps"] = bake.bake_fps;
+      clip["precision_reduced"] = !bake.precision_limit.empty();
+      if (!bake.precision_limit.empty()) {
+        clip["precision_limit"] = QString::fromStdString(bake.precision_limit);
+        ++reduced;
+      }
+      const double spacing = bake_settings["timeline_fps"].toDouble() / bake.bake_fps;
+      clip["min_key_spacing_frames"] = spacing;
+      if (spacing <= 0.01) ++dense;
+      skin_error = std::max(skin_error, bake.audited_skin_position_bound);
       exported_clips.replace(exported_clips.size() - 1, clip);
       bake_samples += bakes[i].samples;
       audit_error = std::max(audit_error, bakes[i].audited_world_matrix_error);
     }
   }
+  if (reduced)
+    loss(notices, "fbx_bake_precision_reduced",
+         QString("%1 clip(s) used bounded accuracy. See precision_limit and audited errors in clips.").arg(reduced));
+  if (dense)
+    loss(notices, "fbx_dense_keys",
+         QString("%1 clip(s) contain keys <= 0.01 timeline frames apart. Some DCC importers merge them.").arg(dense));
   QJsonObject result{
       {"version", 1},
       {"input", snapshot(input)},
@@ -516,6 +613,14 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
            : QJsonValue(QJsonValue::Null)},
       {"bake_samples", static_cast<qint64>(bake_samples)},
       {"audited_world_matrix_error", audit_error}};
+  if (animation) {
+    result["bake"] = bake_settings;
+    if (operation == "convert") {
+      result["precision_reduced_clips"] = reduced;
+      result["audited_skin_position_bound"] = skin_error;
+      result["dense_key_clips"] = dense;
+    }
+  }
   if (operation == "preflight") {
     result.remove("encoded_bytes");
     result.remove("bake_samples");

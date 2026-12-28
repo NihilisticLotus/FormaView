@@ -36,7 +36,8 @@ Rectangle {
                 Label { Layout.fillWidth: true; color: root.entry.status === "failed" ? Theme.error : Theme.accent; elide: Text.ElideRight; text: Theme.state(root.entry.status) + (root.entry.error ? " · " + root.entry.error.code : "") + (root.result.output_exists ? Theme.t(" · 目标存在", " · Target exists", " · 目標已存在") : "") }
                 ExplainedText { objectName: "conversionItemError"; Layout.fillWidth: true; kind: "error"; visible: root.preflight; raw: root.entry.error ? root.entry.error.code + ": " + root.entry.error.message : "" }
                 Repeater {
-                    model: root.preflight ? (root.result.losses || []).concat(root.result.notices || []) : []
+                    model: root.preflight ? (root.result.losses || []).concat(root.result.notices || [])
+                                          : (root.result.notices || []).filter(n => n.code === "fbx_bake_precision_reduced")
                     ExplainedText { required property var modelData; objectName: "conversionItemLoss"; Layout.fillWidth: true; kind: "loss"; code: modelData.code; detail: modelData.detail; tone: (root.result.notices || []).some(n => n.code === modelData.code) ? Theme.muted : Theme.accent }
                 }
                 Label { Layout.fillWidth: true; visible: !!root.entry.temporary_cleanup_error || !!root.entry.outcome_uncertain; color: Theme.error; elide: Text.ElideRight; text: Theme.t("需检查中断或临时文件清理结果。", "Review interrupted output or temporary-file cleanup.", "需檢查中斷或暫存檔清理結果。") }

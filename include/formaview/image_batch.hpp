@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include "formaview/image_requests.hpp"
 #include <QJsonArray>
 #include <map>
@@ -61,6 +62,9 @@ public:
   [[nodiscard]] QJsonArray job_summaries() const;
   [[nodiscard]] bool has_submission_key(const QString &key) const;
   [[nodiscard]] bool has_active_work() const;
+  // In-process group orchestration: wake on completion, not on a fixed
+  // polling tick. Bound waits so pause/cancel and progress remain responsive.
+  void wait_for_terminal(const QString &id, std::chrono::milliseconds timeout) const;
 
 private:
   struct Impl;

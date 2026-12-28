@@ -20,7 +20,8 @@ void check(bool ok, const char *msg) {
         throw std::runtime_error(msg);
 }
 void near(double a, double b, double tolerance = 1e-7) {
-    check(std::abs(a - b) <= tolerance, "Numeric mismatch");
+    if (!(std::abs(a - b) <= tolerance))
+        throw std::runtime_error("Numeric mismatch: " + std::to_string(a) + " vs " + std::to_string(b));
 }
 void u32(Bytes &b, std::uint32_t x) {
     for (unsigned i = 0; i < 4; ++i)
@@ -604,6 +605,7 @@ void fbx(const std::filesystem::path &directory) {
         stream.close();
         const auto back = read_fbx_traced(file);
         const auto &data = back.data();
+        near(data.fps, multi.sequences[selection.front()].fps, 1e-9);
         check(data.clips.size() == 2 && data.meshes.empty() && audits.size() == 2,
               "Multiple independent stacks or skeleton-only output lost");
         for (std::size_t i = 0; i < selection.size(); ++i) {
@@ -645,9 +647,7 @@ void fbx(const std::filesystem::path &directory) {
                   d.source.coordinates.forward == formaview::Axis::PositiveX &&
                   d.source.coordinates.handedness == formaview::Handedness::Right,
               "FBX source axes lost");
-        auto editing_rate = std::max(1.0, std::round(a.sequences[clip].fps));
-        while (editing_rate < written.bake_fps * 0.02) editing_rate *= 2;
-        near(d.fps, editing_rate);
+        near(d.fps, written.source_fps, 1e-9);
         near(d.clips[0].end, a.sequences[clip].time.source_end_seconds);
         for (int frame = 0; frame < a.sequences[clip].frame_count; ++frame) {
             const auto seconds = static_cast<double>(frame) / a.sequences[clip].fps;
@@ -774,6 +774,39 @@ void fbx(const std::filesystem::path &directory) {
     check(bake.sample_subdivisions > 1 && bake.audited_world_matrix_error <= 0.0005,
           "Coupled rotation was not refined");
     const auto coupled_back = read_fbx_traced(refined);
+    // One fewer slot than a successful strict bake must not allocate an
+    // over-budget candidate. An explicit bounded policy may retain the last
+    // fully audited grid instead, but only if its measured error is allowed.
+    sk::FbxWriteOptions constrained;
+    constrained.limits.elements = bake.samples - 1;
+    reject([&] { (void)sk::encode_fbx_clip(coupled, 0, &m, constrained); },
+           formaview::ErrorCode::ResourceLimit);
+    constrained.fallback_error_limit = 0.002;
+    sk::FbxWriteResult reduced;
+    const auto coarse_bytes = sk::encode_fbx_clip(coupled, 0, &m, constrained, &reduced);
+    const auto maximum = std::max(reduced.audited_world_matrix_error, reduced.audited_skin_position_bound);
+    check(!coarse_bytes.empty() && !reduced.precision_limit.empty() && reduced.samples < bake.samples &&
+          maximum > constrained.max_world_matrix_error && maximum <= constrained.fallback_error_limit,
+          "Bounded bake did not disclose its measured precision loss");
+    // This error is in the FBX float key itself; no subdivision can repair
+    // it. Reproduce the reported 0.001164 floor without thousands of keys.
+    auto quantized = a;
+    for (int i = 0; i < quantized.sequences[0].frame_count; ++i) {
+        const auto index = i * quantized.bones.size();
+        quantized.keys[index].translation.x = 32768.001164;
+        quantized.scale_keys[index].scale = {1, 1, 1};
+    }
+    sk::FbxWriteOptions plateau;
+    reject([&] { (void)sk::encode_fbx_clip(quantized, 0, nullptr, plateau); },
+           formaview::ErrorCode::Unsupported);
+    plateau.fallback_error_limit = .002;
+    const auto floor_bytes = sk::encode_fbx_clip(quantized, 0, nullptr, plateau, &reduced);
+    check(!floor_bytes.empty() && reduced.precision_limit == "key_precision" && reduced.sample_subdivisions == 1,
+          "Float precision floor was not detected");
+    near(reduced.audited_world_matrix_error, .001164, 1e-8);
+    plateau.fallback_error_limit = .001;
+    reject([&] { (void)sk::encode_fbx_clip(quantized, 0, nullptr, plateau); },
+           formaview::ErrorCode::Unsupported);
     auto lever_model = m;
     for (auto &point : lever_model.mesh->points) point.x += 200;
     const auto lever_path = directory / "skin-lever-arm.fbx";
@@ -838,9 +871,8 @@ void fbx(const std::filesystem::path &directory) {
         }
     }
     near(bake.source_fps, coupled.sequences[0].fps);
-    auto coupled_editing_rate = std::max(1.0, std::round(coupled.sequences[0].fps));
-    while (coupled_editing_rate < bake.bake_fps * 0.02) coupled_editing_rate *= 2;
-    near(coupled_back.data().fps, coupled_editing_rate);
+    near(coupled_back.data().fps, coupled.sequences[0].fps, 1e-9);
+    near(lever_back.data().fps, coupled.sequences[0].fps, 1e-9);
     check(coupled_back.data().fps < bake.bake_fps, "Bake frequency leaked into timeline");
     near(coupled_back.data().clips[0].end, coupled.sequences[0].time.source_end_seconds);
     auto fractional = coupled;
@@ -850,11 +882,21 @@ void fbx(const std::filesystem::path &directory) {
     std::filesystem::remove(fractional_path);
     const auto fractional_bake = write_fbx_traced(fractional, 0, fractional_path, &m);
     const auto fractional_back = read_fbx_traced(fractional_path);
-    auto fractional_editing_rate = 30.0;
-    while (fractional_editing_rate < fractional_bake.bake_fps * 0.02) fractional_editing_rate *= 2;
-    near(fractional_back.data().fps, fractional_editing_rate);
+    near(fractional_back.data().fps, fractional.sequences[0].fps, 1e-9);
     near(fractional_bake.source_fps, fractional.sequences[0].fps);
     near(fractional_back.data().clips[0].end, fractional.sequences[0].time.source_end_seconds);
+    for (const auto fps : {24., 25., 30., 48., 50., 60., 120.}) {
+        auto standard = a;
+        auto &seq = standard.sequences.front();
+        seq.fps = fps;
+        seq.time.source_end_seconds = seq.frame_count / fps;
+        const auto file = directory / ("source-" + std::to_string(static_cast<int>(fps)) + "fps.fbx");
+        std::filesystem::remove(file);
+        write_fbx_traced(standard, 0, file, &m);
+        const auto imported = read_fbx_traced(file);
+        near(imported.data().fps, fps, 1e-9);
+        near(imported.data().clips.at(0).end, seq.time.source_end_seconds, 1e-8);
+    }
     auto collapsed = coupled;
     collapsed.sequences[0].fps = 1e30;
     collapsed.sequences[0].time.source_end_seconds = 2e-30;

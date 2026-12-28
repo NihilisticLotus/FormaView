@@ -8285,7 +8285,11 @@ private slots:
     for (int mode = 0; mode < 4; ++mode) {
       if (mode) { auto *steps = item("conversionSteps"); QVERIFY(steps); steps->setProperty("currentIndex", 0); }
       choose("modelExportContent", mode == 0 ? 0 : mode == 2 ? 1 : 2);
-      if (mode != 2) choose("modelExportPairing", mode % 2);
+      if (mode != 2) {
+        choose("modelExportPairing", mode % 2);
+        choose("modelExportBakeBudget", 2);
+        choose("modelExportBakePolicy", mode == 1 ? 1 : 0);
+      }
       if (mode == 1) {
         choose("modelExportOrganization", 1);
         choose("modelExportAxes", 3);
@@ -8338,7 +8342,17 @@ private slots:
         QTest::qWait(80);
       }
       save("model-settings-" + QString::number(mode));
+      const auto previousJob = service->job().value("id");
       click("createImagePlan");
+      if (mode == 1) {
+        QTRY_VERIFY2_WITH_TIMEOUT(!service->busy() && service->plan().value("state") == "ready",
+                                  qPrintable(service->error()), 20000);
+        QCOMPARE(item("conversionSteps")->property("currentIndex").toInt(), 1);
+        QVERIFY(item("submitImagePlan") && !item("submitImagePlan")->isEnabled());
+        click("acknowledgeImageLosses");
+        click("submitImagePlan");
+      }
+      QTRY_VERIFY_WITH_TIMEOUT(service->job().value("id") != previousJob, 20000);
       QTRY_VERIFY2_WITH_TIMEOUT(!service->busy() && !service->job().value("id").toString().isEmpty() &&
           !(QStringList{"queued", "running", "planning"}).contains(service->job().value("state").toString()), qPrintable(service->error()), 30000);
       QCOMPARE(item("conversionSteps")->property("currentIndex").toInt(), 2);
@@ -8348,6 +8362,14 @@ private slots:
       for (const auto &v : items) {
         const auto entry = v.toMap();
         const auto request = entry.value("request").toMap();
+        const auto options = request.value("options").toMap();
+        if (mode != 2) {
+          QCOMPARE(options.value("bake_memory_mib").toInt(), 1024);
+          QCOMPARE(options.value("bake_policy").toString(), mode == 1 ? QString("bounded") : QString("strict"));
+        } else {
+          QVERIFY(!options.contains("bake_memory_mib") && !options.contains("bake_policy"));
+          QVERIFY(options.value("static_mesh").toBool());
+        }
         if (mode != 2) QCOMPARE(request.value("options").toMap().value("pairing_policy").toString(),
                                mode % 2 ? QString("reference-skeleton") : QString("strict-records"));
         if (entry.value("status") == "failed") QVERIFY(!QFile::exists(request.value("output").toString()));
@@ -16771,7 +16793,7 @@ int main(int argc, char **argv) {
   QCoreApplication::setOrganizationName("FormaViewTests");
   QCoreApplication::setApplicationName("Desktop");
   if (workflowHeadless()) {
-    const QSet<QString> allowed{"modelAnimationCapability", "modelAnimationAvailability", "desktopQuickNavigation", "fileViewPreferenceCompatibility", "fileViewModes", "fileViewResetDuringIncubation", "iconAlignment", "quickExportWorkflow", "settingsDirtyLeaveCallbacks", "conversionEditorPlanBinding", "imageJobsCancelAndShutdown", "folderMenuIsolationAndPaths", "folderNavigationInteraction", "imageHistoryBeyondTwoPages", "preparedModelTreesTransferOwnership", "convertOnlyInputsAndFutureFormats", "abcGeometryCachePreview", "abcCurrentFrameExport", "filesPaneSplitterCanBeDraggedAndPersistsWidth", "imageViewSurvivesSessionDestruction", "imageViewGuardsAndReentrancy", "imagePaneRepeatedOpenGcSoak"};
+    const QSet<QString> allowed{"modelAnimationCapability", "modelAnimationAvailability", "desktopQuickNavigation", "fileViewPreferenceCompatibility", "fileViewModes", "fileViewResetDuringIncubation", "iconAlignment", "quickExportWorkflow", "modelExportGuiLifecycle", "settingsDirtyLeaveCallbacks", "conversionEditorPlanBinding", "imageJobsCancelAndShutdown", "folderMenuIsolationAndPaths", "folderNavigationInteraction", "imageHistoryBeyondTwoPages", "preparedModelTreesTransferOwnership", "convertOnlyInputsAndFutureFormats", "abcGeometryCachePreview", "abcCurrentFrameExport", "filesPaneSplitterCanBeDraggedAndPersistsWidth", "imageViewSurvivesSessionDestruction", "imageViewGuardsAndReentrancy", "imagePaneRepeatedOpenGcSoak"};
     auto selected = 0;
     const auto arguments = app.arguments();
     for (auto i = 1; i < arguments.size(); ++i) {

@@ -16,6 +16,8 @@ public:
   ~ImageEndpoint() override;
   void stop();
   [[nodiscard]] bool idle() const;
+  // Only used on the endpoint's owning thread by the on-demand worker.
+  [[nodiscard]] bool inactive_for(std::chrono::milliseconds duration) const;
   std::function<void(const QJsonObject &)> observedClient;
   // Delivered on this object's thread after a state-changing request. Hosts
   // can resume observation after becoming idle, including metadata-free clients.
