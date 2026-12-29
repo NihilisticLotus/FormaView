@@ -21,7 +21,7 @@ ComboBox {
     delegate: ItemDelegate {
         id: row
         required property int index
-        width: control.width; height: Theme.rowHeight
+        width: Math.max(0, options.width - optionsBar.gutter); height: Theme.rowHeight
         highlighted: control.highlightedIndex === index
         hoverEnabled: true
         Accessible.name: control.labels.length ? control.labels[index] : control.textAt(index)
@@ -33,10 +33,28 @@ ComboBox {
         background: Rectangle { color: row.highlighted ? Theme.selection : row.hovered ? Theme.hover : Theme.panel }
     }
     popup: Popup {
-        y: control.height + 2; width: control.width; padding: 1
+        id: choices
+        readonly property int listLimit: 280
+        // Narrow timeline pickers still need room for both the clip ID and its rail.
+        width: control.count * Theme.rowHeight > listLimit ? Math.max(180, control.width) : control.width
+        y: control.height + 2
+        padding: 1
         implicitHeight: contentItem.implicitHeight + 2
         contentItem: Column {
-            ListView { width: parent.width; height: Math.min(contentHeight, 280); clip: true; model: control.popup.visible ? control.delegateModel : null; currentIndex: control.highlightedIndex; ScrollIndicator.vertical: ScrollIndicator {} }
+            ListView {
+                id: options
+                objectName: control.objectName ? control.objectName + "PopupList" : ""
+                width: parent.width
+                height: Math.min(contentHeight, choices.listLimit)
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                model: control.popup.visible ? control.delegateModel : null
+                currentIndex: control.highlightedIndex
+                ScrollBar.vertical: AppScrollBar {
+                    id: optionsBar
+                    objectName: control.objectName ? control.objectName + "ScrollBar" : ""
+                }
+            }
             Label { width: parent.width; padding: 10; visible: !!text; text: control.noteAt(control.highlightedIndex); font.pixelSize: Theme.compactText; color: Theme.text; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
         }
         background: Rectangle { color: Theme.panel; border.color: Theme.line; radius: Theme.radius }

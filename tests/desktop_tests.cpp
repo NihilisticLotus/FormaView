@@ -326,6 +326,36 @@ class DesktopTests final : public QObject {
       result.append(visualItems(child, name));
     return result;
   }
+  // Popups can flip or move when their delegates finish the first layout pass.
+  void waitForLayoutFrame() {
+    QSignalSpy frame(window_, &QQuickWindow::frameSwapped);
+    window_->update();
+    QTRY_VERIFY(!frame.isEmpty());
+  }
+  // Grab the margin of the handle, not the painted centre. A passive indicator
+  // or a list delegate overlapping the track must not pass this check.
+  void dragVerticalBar(QQuickItem *bar, QQuickItem *view) {
+    QVERIFY(bar && view && bar->inherits("QQuickScrollBar"));
+    waitForLayoutFrame();
+    QVERIFY(bar->property("interactive").toBool());
+    QVERIFY(bar->width() >= 16);
+    auto *thumb = bar->property("contentItem").value<QQuickItem *>();
+    QVERIFY(thumb);
+    QTRY_VERIFY(thumb->height() >= 35 && thumb->height() < bar->height());
+    const auto before = view->property("contentY").toReal();
+    const auto start = thumb->mapToScene({2, thumb->height() * .5}).toPoint();
+    const auto end = bar->mapToScene({bar->width() - 2, bar->height() - 1}).toPoint();
+    QTest::mouseMove(window_, start);
+    QTest::mousePress(window_, Qt::LeftButton, {}, start);
+    const bool grabbed = bar->property("pressed").toBool();
+    QTest::mouseMove(window_, (start + end) / 2, 20);
+    QTest::mouseMove(window_, end, 20);
+    QTest::mouseRelease(window_, Qt::LeftButton, {}, end);
+    QVERIFY(grabbed);
+    QVERIFY(!bar->property("pressed").toBool());
+    QTRY_VERIFY(view->property("contentY").toReal() > before + 10);
+    QTRY_VERIFY(view->property("atYEnd").toBool());
+  }
   QPoint fileTabCenter(QQuickItem *tabs, const QString &path) {
     for (auto *tab : visualItems(tabs, "assetTab"))
       if (tab->property("filePath").toString() == path)
@@ -334,10 +364,7 @@ class DesktopTests final : public QObject {
   }
   void clickVisibleMenuItem(const char *name) {
     QTRY_VERIFY(item(name) && item(name)->isEnabled());
-    // Menu delegates get their final hit rectangles during the layout frame.
-    QSignalSpy frame(window_, &QQuickWindow::frameSwapped);
-    window_->update();
-    QTRY_VERIFY(!frame.isEmpty());
+    waitForLayoutFrame();
     auto *action = item(name);
     QVERIFY(action);
     QSignalSpy triggered(action, SIGNAL(triggered()));
@@ -2785,6 +2812,133 @@ private slots:
     QTRY_COMPARE(desktop_->asset().value("path").toString(), sibling);
     QTRY_COMPARE(list->rowCount(), 3);
   }
+  void choiceScrollDrag() {
+    QQmlComponent component(engine_.get());
+    component.loadFromModule("FormaView.TestUI", "Choice");
+    QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+    QStringList labels;
+    for (int i = 0; i < 1000; ++i)
+      labels << QString("Action %1").arg(i);
+    std::unique_ptr<QObject> object(component.createWithInitialProperties(
+        {{"objectName", "testChoice"}, {"labels", labels}, {"currentIndex", 0}}));
+    auto *choice = qobject_cast<QQuickItem *>(object.get());
+    QVERIFY(choice);
+    choice->setParentItem(window_->contentItem());
+    choice->setPosition({250, 140});
+    choice->setZ(100);
+    choice->setWidth(92);
+    QSignalSpy activated(choice, SIGNAL(activated(int)));
+    const auto open = [&] {
+      QTest::mouseClick(window_, Qt::LeftButton, {},
+                        choice->mapToScene(choice->boundingRect().center()).toPoint());
+    };
+    open();
+    QTRY_VERIFY(item("testChoicePopupList"));
+    waitForLayoutFrame();
+    auto *list = item("testChoicePopupList");
+    auto *bar = item("testChoiceScrollBar");
+    QVERIFY(bar);
+    auto *row = list->property("currentItem").value<QQuickItem *>();
+    QVERIFY(row && row->width() >= 138);
+    QVERIFY(row->mapRectToScene(row->boundingRect()).right() <= bar->mapToScene({0, 0}).x() + 1);
+    const auto point = list->mapToScene(list->boundingRect().center());
+    QTest::mouseMove(window_, point.toPoint());
+    QWheelEvent wheel(point, window_->mapToGlobal(point.toPoint()), {}, QPoint(0, -120),
+                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(window_, &wheel);
+    QTRY_VERIFY(list->property("contentY").toReal() > 0);
+    QTRY_VERIFY(!list->property("moving").toBool());
+    const auto scrolled = list->property("contentY").toReal();
+    QTest::mouseClick(window_, Qt::LeftButton, {}, bar->mapToScene(bar->boundingRect().center()).toPoint());
+    QTRY_VERIFY(list->property("contentY").toReal() > scrolled);
+    dragVerticalBar(bar, list);
+    QVERIFY(item("testChoicePopupList"));
+    QCOMPARE(activated.count(), 0);
+    QCOMPARE(choice->property("currentIndex").toInt(), 0);
+    QTest::mouseClick(window_, Qt::LeftButton, {}, list->mapToScene({24, list->height()-14}).toPoint());
+    QTRY_COMPARE(choice->property("currentIndex").toInt(), 999);
+    QCOMPARE(activated.count(), 1);
+    QTRY_VERIFY(!item("testChoicePopupList"));
+    choice->setProperty("currentIndex", 0);
+    choice->setProperty("labels", labels.mid(0, 3));
+    open();
+    QTRY_VERIFY(item("testChoicePopupList"));
+    QTRY_VERIFY(!item("testChoiceScrollBar"));
+    QTest::keyClick(window_, Qt::Key_Escape);
+    QTRY_VERIFY(!item("testChoicePopupList"));
+  }
+
+  void videoPlaylistScrollDrag() {
+    QTemporaryDir dir(root_ + "/playlist-scroll-XXXXXX");
+    QVERIFY(dir.isValid());
+    const auto clip = QFINDTESTDATA("fixtures/seek-clock.mp4");
+    for (int i = 0; i < 128; ++i)
+      QVERIFY(QFile::copy(clip, dir.filePath(QString("%1.mp4").arg(i, 3, 10, QChar('0')))));
+    const auto original = window_->size();
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); window_->resize(original); });
+    window_->resize(1280, 760);
+    desktop_->openPath(dir.filePath("000.mp4"));
+    QTRY_COMPARE(desktop_->videos()->rowCount(), 128);
+    QTRY_VERIFY(item("videoPlaylistItems") && item("videoPlaylistEntry"));
+    auto *list = item("videoPlaylistItems");
+    auto *bar = item("videoPlaylistScrollBar");
+    QVERIFY(bar);
+    auto *row = item("videoPlaylistEntry");
+    QVERIFY(row->mapRectToScene(row->boundingRect()).right() <= bar->mapToScene({0, 0}).x() + 1);
+    const int selected = list->property("currentIndex").toInt();
+    const auto playing = desktop_->asset().value("path");
+    dragVerticalBar(bar, list);
+    QCOMPARE(list->property("currentIndex").toInt(), selected);
+    QCOMPARE(desktop_->asset().value("path"), playing);
+    QVERIFY(!item("videoPlaylist")->property("explicitSelection").toBool());
+    QVERIFY(window_->grabWindow().save(root_ + "/playlist-scroll.png"));
+  }
+
+  void videoMenuScrollDrag() {
+    if (!QFileInfo::exists(QCoreApplication::applicationDirPath() + "/libmpv-2.dll"))
+      QSKIP("Requires the video runtime");
+    QTest::failOnWarning(QRegularExpression(".*(ReferenceError|TypeError|Binding loop detected|Unable to assign).*"));
+    const auto original = window_->size();
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); window_->resize(original); });
+    window_->resize(1280, 600);
+    desktop_->openPath(QFINDTESTDATA("fixtures/subtitle-choice.mkv"));
+    QTRY_VERIFY(item("videoSession") && item("videoPlayerPane"));
+    auto *session = qobject_cast<VideoSession *>(item("videoSession"));
+    auto *pane = item("videoPlayerPane");
+    QVERIFY(session);
+    QTRY_VERIFY_WITH_TIMEOUT(pane->property("subtitleIndex").toInt() > 0, 15000);
+    session->setOption("pause", "yes");
+    QTRY_VERIFY(session->status().value("pause").toBool());
+    const auto open = [&](const char *button) {
+      pane->setProperty("controlsShown", true);
+      QTRY_VERIFY(item(button) && item(button)->isEnabled());
+      auto *control = item(button);
+      waitForLayoutFrame();
+      QTest::mouseClick(window_, Qt::LeftButton, {},
+                        control->mapToScene(control->boundingRect().center()).toPoint());
+    };
+    const int selected = pane->property("subtitleIndex").toInt();
+    open("videoSubtitleTrackButton");
+    QTRY_VERIFY(item("videoSubtitleRowScrollBar") && item("videoSubtitleRowList"));
+    auto *tracks = item("videoSubtitleRowList");
+    QVERIFY(QMetaObject::invokeMethod(tracks, "positionViewAtBeginning"));
+    dragVerticalBar(item("videoSubtitleRowScrollBar"), tracks);
+    QCOMPARE(pane->property("subtitleIndex").toInt(), selected);
+    QVERIFY(item("videoSubtitleRowList"));
+    QTest::keyClick(window_, Qt::Key_Escape);
+    QTRY_VERIFY(!item("videoSubtitleRowList"));
+    open("videoMenuButton");
+    QTRY_VERIFY(item("videoOptionsList") && item("videoMenuScrollBar"));
+    auto *options = item("videoOptionsList");
+    auto *bar = item("videoMenuScrollBar");
+    dragVerticalBar(bar, options);
+    QVERIFY(item("videoOptionsList"));
+    QVERIFY(options->mapRectToScene(options->boundingRect()).right() <= bar->mapToScene({0, 0}).x() + 1);
+    QVERIFY(session->status().value("pause").toBool());
+    QTest::keyClick(window_, Qt::Key_Escape);
+    QTRY_VERIFY(!item("videoOptionsList"));
+  }
+
   void videoPlaylistRemoveSelection() {
     QTemporaryDir dir(root_ + "/playlist-remove-XXXXXX");
     QVERIFY(dir.isValid());
@@ -2813,10 +2967,7 @@ private slots:
     QTRY_VERIFY(menu && menu->property("visible").toBool());
     QCOMPARE(menu->property("targetPath").toString(), second);
     QVERIFY(window_->findChild<QObject *>("playlistRevealFile"));
-    auto *remove = item("playlistRemoveFile");
-    QVERIFY(remove);
-    QTest::mouseClick(window_, Qt::LeftButton, Qt::NoModifier,
-                      remove->mapToScene(remove->boundingRect().center()).toPoint());
+    clickVisibleMenuItem("playlistRemoveFile");
     QTRY_COMPARE(list->rowCount(), 1);
     QCOMPARE(desktop_->sessionRevision(), revision);
     QVERIFY(QFileInfo::exists(second) && QFileInfo::exists(third));
@@ -3254,12 +3405,18 @@ private slots:
     QVERIFY(toggle && entry);
     const auto compactHeight = entry->height();
     QVERIFY(compactHeight < 40);
+    QTRY_VERIFY(!item("videoPlaylistScrollBar"));
     click(toggle);
     QTRY_VERIFY(item("videoPlaylistThumbnail"));
 #ifdef FORMAVIEW_VIDEO_THUMBNAILS
     QTRY_COMPARE_WITH_TIMEOUT(item("videoPlaylistThumbnail")->property("status").toInt(), 1, 10000);
 #endif
     QCOMPARE(desktop_->asset().value("path").toString(), paths.first());
+    QTRY_VERIFY(item("videoPlaylistScrollBar"));
+    auto *playlist = item("videoPlaylistItems");
+    dragVerticalBar(item("videoPlaylistScrollBar"), playlist);
+    QCOMPARE(desktop_->asset().value("path").toString(), paths.first());
+    QVERIFY(QMetaObject::invokeMethod(playlist, "positionViewAtBeginning"));
     const auto entries = visualItems(item("videoPlaylistItems"), "videoPlaylistEntry");
     auto second = std::find_if(entries.cbegin(), entries.cend(), [&](auto *row) {
       return row->property("filePath").toString() == paths[1];
@@ -3747,6 +3904,74 @@ private slots:
     QSKIP("Model UI is disabled");
 #endif
   }
+  void modelInspectorScrollDrag() {
+#ifdef FORMAVIEW_MODEL_UI
+    const auto path = requireFixture("FORMAVIEW_REVIEW_MULTI_FBX", true);
+    if (path.isEmpty()) QSKIP("Requires a long list of animated FBX takes");
+    QTest::failOnWarning(QRegularExpression(".*(ReferenceError|TypeError|Binding loop detected|Unable to assign).*"));
+    const auto original = window_->size();
+    const auto appearance = desktop_->preferences().value("appearance", "light");
+    const auto restore = qScopeGuard([&] {
+      desktop_->clearAsset();
+      desktop_->preference("appearance", appearance);
+      window_->resize(original);
+    });
+    desktop_->preference("appearance", "dark");
+    window_->resize(1380, 720);
+    desktop_->openPath(path);
+    auto *session = qobject_cast<ModelSession *>(desktop_->model());
+    QVERIFY(session);
+    QTRY_VERIFY_WITH_TIMEOUT(session->path() == path && !session->busy() && session->frame() &&
+                             session->inspectable() && modelPanelsReady(), 90000);
+    QTRY_VERIFY(item("animClip") && item("animClip")->isEnabled() && item("modelSceneScroll"));
+    auto *choice = item("animClip");
+    if (choice->property("count").toInt() <= 10) QSKIP("Clip list fits in the popup");
+    auto *scene = item("modelSceneScroll");
+    auto *column = item("modelSceneColumn");
+    auto *expand = item("modelNodeMatrices");
+    QVERIFY(column && expand);
+    expand->setProperty("checked", true);
+    QTRY_VERIFY(item("modelSceneScrollBar"));
+    auto *bar = item("modelSceneScrollBar");
+    QTRY_VERIFY(column->mapRectToScene(column->boundingRect()).right() <= bar->mapToScene({0, 0}).x() + 1);
+    auto *view = scene->property("contentItem").value<QQuickItem *>();
+    QVERIFY(view);
+    waitForLayoutFrame();
+    QTest::mouseClick(window_, Qt::LeftButton, {}, choice->mapToScene(choice->boundingRect().center()).toPoint());
+    QTRY_VERIFY(item("animClipPopupList") && item("animClipScrollBar"));
+    const int selected = choice->property("currentIndex").toInt();
+    dragVerticalBar(item("animClipScrollBar"), item("animClipPopupList"));
+    QCOMPARE(choice->property("currentIndex").toInt(), selected);
+    QCOMPARE(session->clipIndex(), selected);
+    QTRY_VERIFY(item("animClipPopupList"));
+    QVERIFY(window_->grabWindow().save(root_ + "/animation-scroll.png"));
+    QTest::keyClick(window_, Qt::Key_Escape);
+    QTRY_VERIFY(!item("animClipPopupList"));
+    dragVerticalBar(bar, view);
+    view->setProperty("contentY", view->property("originY"));
+    const auto checkTree = [&](const char *treeName, const char *barName) {
+      QTRY_VERIFY(item(treeName));
+      auto *tree = item(treeName);
+      QVERIFY(QMetaObject::invokeMethod(tree, "expandRecursively", Q_ARG(int, -1), Q_ARG(int, -1)));
+      QTRY_VERIFY(tree->property("rows").toInt() > 0);
+      if (tree->property("rows").toInt() * 32 <= tree->height()) return;
+      QTRY_VERIFY(item(barName));
+      auto *rail = item(barName);
+      dragVerticalBar(rail, tree);
+      QTRY_VERIFY(tree->property("contentWidth").toReal() <= tree->width() - rail->width() + 1);
+    };
+    checkTree("modelSceneTree", "modelSceneTreeBar");
+    QTRY_VERIFY(view->property("atYBeginning").toBool());
+    auto *skeletonTab = item("modelInspectorTab1");
+    QVERIFY(skeletonTab);
+    QTest::mouseClick(window_, Qt::LeftButton, {},
+                      skeletonTab->mapToScene(skeletonTab->boundingRect().center()).toPoint());
+    checkTree("modelBoneTree", "modelBoneTreeBar");
+#else
+    QSKIP("Model UI is disabled");
+#endif
+  }
+
   void modelFbxStackPlayback() {
 #ifdef FORMAVIEW_MODEL_UI
     const auto path = requireFixture("FORMAVIEW_REVIEW_MULTI_FBX", true);

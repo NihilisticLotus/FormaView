@@ -57,10 +57,10 @@ Rectangle {
         contentWidth: width; contentHeight: content.implicitHeight
         clip: true; interactive: contentHeight > height
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar {}
+        ScrollBar.vertical: AppScrollBar { id: infoBar; darkSurface: true }
         ColumnLayout {
             id: content
-            width: parent.width - 7
+            width: Math.max(0, parent.width - infoBar.gutter)
             spacing: 4
             Label { Layout.fillWidth: true; text: panel.fileName; textFormat: Text.PlainText; elide: Text.ElideMiddle; color: "#ffffff"; font.bold: true; font.pixelSize: 15 }
             Line { caption: qsTr("时间轴"); detail: panel.formatTime(panel.position) + " / " + (panel.stats.duration != null ? panel.formatTime(panel.stats.duration) : "—") + "  ·  " + panel.num(panel.stats.duration > 0 ? panel.position / panel.stats.duration : null, "%", 1, 100) }

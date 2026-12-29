@@ -61,12 +61,11 @@ Item {
                 onClicked: { root.tab = 4; root.activateAnimationSection() }
             }
         }
-        ScrollView {
+        AppScrollView {
             id: sceneScroll
             objectName: "modelSceneScroll"
             Layout.fillWidth: true; Layout.fillHeight: true
             visible: root.tab===0
-            contentWidth: availableWidth
             ColumnLayout {
                 objectName: "modelSceneColumn"
                 width: sceneScroll.availableWidth; spacing: 10
@@ -100,7 +99,9 @@ Item {
                     clip: true
                     editTriggers: TableView.NoEditTriggers
                     selectionModel: ItemSelectionModel { model: root.session.scene }
-                    columnWidthProvider: () => tree.width
+                    readonly property real rowWidth: Math.max(1, width - treeBar.gutter)
+                    // Rebind on gutter/viewport changes without forcing layout during a model reset.
+                    columnWidthProvider: { const w = tree.rowWidth; return () => w }
                     function revealSelection(): void {
                         if (!root.session.available) return
                         const selected = root.session.treeSelection()
@@ -120,14 +121,14 @@ Item {
                         required property string sourceLabel
                         required property int meshIndex
                         required property bool bone
-                        implicitWidth: tree.width; implicitHeight: Theme.rowHeight
+                        implicitWidth: tree.rowWidth; implicitHeight: Theme.rowHeight
                         text: sourceLabel
                         contentItem: Label { text: node.text; color: node.meshIndex===root.session.meshIndex ? Theme.text : Theme.muted; elide: Text.ElideMiddle; textFormat: Text.PlainText; verticalAlignment: Text.AlignVCenter; font.pixelSize: Theme.compactText }
                         background: Rectangle { color: node.meshIndex===root.session.meshIndex ? Theme.selection : node.hovered ? Theme.hover : "transparent"; radius: Theme.radius; border.color: node.activeFocus ? Theme.accent : "transparent"; border.width: 2 }
                         onClicked: root.session.selectTreeIndex(tree.index(row,column))
                         Accessible.name: node.sourceLabel
                     }
-                    ScrollBar.vertical: ScrollBar {}
+                    ScrollBar.vertical: AppScrollBar { id: treeBar; objectName: "modelSceneTreeBar" }
                 }
                 Choice { Layout.fillWidth: true; model: root.session.meshes; currentIndex: root.session.meshIndex; onActivated: root.session.selectMesh(currentIndex); Accessible.name: Theme.t("检查网格", "Inspected mesh", "檢查網格") }
                 ModelCameraPanel { Layout.fillWidth: true; session: root.session; modelPane: root.modelPane }
@@ -156,9 +157,9 @@ Item {
                 }
             }
         }
-        ScrollView {
+        AppScrollView {
             id: cacheScroll; Layout.fillWidth: true; Layout.fillHeight: true
-            visible: root.session.geometryCache && root.tab === 3; contentWidth: availableWidth; clip: true
+            visible: root.session.geometryCache && root.tab === 3
             ColumnLayout {
                 width: cacheScroll.availableWidth; spacing: 10
                 SectionHeader { id: cacheSection; objectName: "modelGeometryCache"; Layout.fillWidth: true; visible: root.session.geometryCache; checked: true; text: Theme.t("几何缓存", "Geometry cache", "幾何快取") }
@@ -193,11 +194,10 @@ Item {
                 }
             }
         }
-        ScrollView {
+        AppScrollView {
             id: motionInspector
             visible: root.tab === 4
             Layout.fillWidth: true; Layout.fillHeight: true
-            contentWidth: availableWidth; clip: true
             readonly property var currentClip: visible ? root.session.clipInfo : ({})
             readonly property var lock: visible ? root.session.rootLockInfo : ({})
             readonly property var roots: visible ? root.session.rootCandidates : []
@@ -324,11 +324,10 @@ Item {
             verticalAlignment: Text.AlignTop; wrapMode: Text.Wrap; color: Theme.muted
             text: Theme.t("几何缓存（Alembic）只包含逐采样的网格与变换，没有骨架、蒙皮权重或根运动；这些检查在 ABC 模式不可用，也不会被推断。", "Geometry caches (Alembic) contain per-sample meshes and transforms only, with no skeleton, skin weights or root motion; these inspections are unavailable for ABC and are never inferred.", "幾何快取（Alembic）只包含逐取樣的網格與變換，沒有骨架、蒙皮權重或根運動；這些檢查在 ABC 模式不可用，也不會被推斷。")
         }
-        ScrollView {
+        AppScrollView {
             id: materialScroll
             Layout.fillWidth: true; Layout.fillHeight: true
             visible: root.tab===2
-            contentWidth: availableWidth
             ModelMaterialPanel {
                 id: materialPanel
                 objectName: "modelMaterialPanel"

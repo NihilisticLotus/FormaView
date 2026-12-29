@@ -156,7 +156,7 @@ Rectangle {
             Keys.onEnterPressed: if (currentItem) root.openVideo(currentItem.filePath)
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar {}
+            ScrollBar.vertical: AppScrollBar { id: playlistBar; objectName: "videoPlaylistScrollBar" }
             delegate: ItemDelegate {
                 id: entry
                 objectName: "videoPlaylistEntry"
@@ -166,7 +166,7 @@ Rectangle {
                 required property string filePath
                 required property real fileModified
                 required property real fileBytes
-                width: items.width
+                width: Math.max(0, items.width - playlistBar.gutter)
                 height: VideoPreferences.playlistThumbnails ? 44 : 32
                 horizontalPadding: 8
                 verticalPadding: 2

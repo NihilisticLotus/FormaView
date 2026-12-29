@@ -38,11 +38,11 @@ ColumnLayout {
                 required property var modelData
                 required property int index
                 objectName: "modelInfluenceRow" + index
-                width: ListView.view.width; height: Theme.rowHeight
+                width: Math.max(0, ListView.view.width - influencesBar.gutter); height: Theme.rowHeight
                 Label { Layout.fillWidth: true; text: record.modelData.bone+" ["+record.modelData.index+"]"; color: Theme.text; elide: Text.ElideMiddle; textFormat: Text.PlainText }
                 Label { text: record.modelData.raw; color: Theme.text; font.pixelSize: Theme.compactText }
             }
-            ScrollBar.vertical: ScrollBar {}
+            ScrollBar.vertical: AppScrollBar { id: influencesBar }
         }
         Label {
             Layout.fillWidth: true; color: Theme.muted; wrapMode: Text.Wrap; font.pixelSize: Theme.noteText

@@ -146,12 +146,9 @@ GlassPanel {
         Item {
             id: fileArea
             Layout.fillWidth: true; Layout.fillHeight: true; Layout.leftMargin: 6; Layout.rightMargin: 6
-            component FileScrollBar: ScrollBar {
+            component FileScrollBar: AppScrollBar {
                 parent: fileArea
                 anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.right: parent.right
-                width: 14; interactive: true
-                minimumSize: Math.min(1, 24 / Math.max(1, height))
-                policy: size < 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
             }
             Component {
                 id: entryDelegate
@@ -213,11 +210,11 @@ GlassPanel {
             ListView {
                 id: list
                 objectName: "fileList"
-                anchors.fill: parent; anchors.rightMargin: 16; visible: !root.gridMode; clip: true
+                anchors.fill: parent; anchors.rightMargin: listRail.gutter; visible: !root.gridMode; clip: true
                 model: root.visible && visible && !root.modelResetting ? root.controller.files : null; delegate: entryDelegate; reuseItems: true; cacheBuffer: Theme.fileRowHeight * 2
                 focus: true; activeFocusOnTab: true
                 keyNavigationEnabled: false
-                ScrollBar.vertical: FileScrollBar { objectName: "fileListScroll"; visible: list.visible && size < 1 }
+                ScrollBar.vertical: FileScrollBar { id: listRail; objectName: "fileListScroll"; visible: list.visible && gutter > 0 }
                 Keys.onPressed: event => root.handleKey(event)
                 onMovementEnded: root.remember()
                 onContentHeightChanged: if (!root.gridMode) root.restoreGeometryChanged()
@@ -227,12 +224,12 @@ GlassPanel {
             GridView {
                 id: grid
                 objectName: "fileGrid"
-                anchors.fill: parent; anchors.rightMargin: 16; visible: root.gridMode; clip: true
+                anchors.fill: parent; anchors.rightMargin: gridRail.gutter; visible: root.gridMode; clip: true
                 model: root.visible && visible && !root.modelResetting ? root.controller.files : null
                 cellWidth: width / root.columns; cellHeight: root.tiles ? 80 : 116
                 delegate: entryDelegate; cacheBuffer: 116; activeFocusOnTab: visible
                 keyNavigationEnabled: false
-                ScrollBar.vertical: FileScrollBar { objectName: "fileGridScroll"; visible: grid.visible && size < 1 }
+                ScrollBar.vertical: FileScrollBar { id: gridRail; objectName: "fileGridScroll"; visible: grid.visible && gutter > 0 }
                 Keys.onPressed: event => root.handleKey(event)
                 onMovementEnded: root.remember()
                 onContentHeightChanged: if (root.gridMode) root.restoreGeometryChanged()

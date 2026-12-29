@@ -72,7 +72,9 @@ ColumnLayout {
             model: root.session.skeleton
             onCurrentChanged: (current, previous) => { if (current.valid) root.session.selectSkeletonIndex(current) }
         }
-        columnWidthProvider: () => tree.width
+        readonly property real rowWidth: Math.max(1, width - treeBar.gutter)
+        // Rebind on gutter/viewport changes without forcing layout during a model reset.
+        columnWidthProvider: { const w = tree.rowWidth; return () => w }
         function reveal(clearFilters: bool): void {
             if (clearFilters) {
                 search.text=""
@@ -100,7 +102,7 @@ ColumnLayout {
             required property string nodeKey
             required property int jointIndex
             readonly property bool chosen: root.selected.id===nodeKey && root.selected.boneIndex===jointIndex
-            implicitWidth: tree.width; implicitHeight: Theme.rowHeight
+            implicitWidth: tree.rowWidth; implicitHeight: Theme.rowHeight
             indentation: 12
             text: jointLabel
             contentItem: RowLayout {
@@ -117,7 +119,7 @@ ColumnLayout {
             onClicked: root.session.selectSkeletonIndex(tree.index(row,column))
             Accessible.name: jointLabel
         }
-        ScrollBar.vertical: ScrollBar {}
+        ScrollBar.vertical: AppScrollBar { id: treeBar; objectName: "modelBoneTreeBar" }
         Label {
             anchors.centerIn: parent; width: parent.width; horizontalAlignment: Text.AlignHCenter
             visible: tree.rows===0; wrapMode: Text.Wrap; color: Theme.muted
@@ -163,11 +165,10 @@ ColumnLayout {
               : Theme.t("此骨骼没有影响源点，热力图显示为零权重。", "This bone affects no source points; the heat map shows zero weight.", "此骨骼沒有影響來源點，熱力圖顯示為零權重。")
     }
     SectionHeader { id: advanced; objectName: "modelBindingMatrices"; Layout.fillWidth: true; text: Theme.t("高级详情", "Advanced details", "進階詳情") }
-    ScrollView {
+    AppScrollView {
         id: details
         Layout.fillWidth: true; Layout.preferredHeight: 180
         visible: advanced.checked
-        contentWidth: availableWidth
         ColumnLayout {
             width: details.availableWidth
             Loader { objectName: "modelBindingDetailsLoader"; Layout.fillWidth: true; active: advanced.checked && !!root.selected.inPalette; visible: active; sourceComponent: Component { ModelBindingDetails { session: root.session } } }

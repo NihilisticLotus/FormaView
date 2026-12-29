@@ -249,7 +249,7 @@ RowLayout {
                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true; reuseItems: true
                 model: root.controller.folderMenu.entries || []
                 currentIndex: count ? 0 : -1
-                ScrollBar.vertical: ScrollBar {}
+                ScrollBar.vertical: AppScrollBar { id: folderBar }
                 function selectPath() {
                     const entries = root.controller.folderMenu.entries || []
                     const current = entries.findIndex(entry => root.crumbs.some(crumb => crumb.path.toLowerCase() === entry.path.toLowerCase()))
@@ -266,7 +266,7 @@ RowLayout {
                 delegate: ItemDelegate {
                     id: child; required property var modelData; required property int index
                     objectName: "folderChild"; property string folderPath: modelData.path
-                    width: ListView.view.width; height: Theme.rowHeight
+                    width: Math.max(0, childList.width - folderBar.gutter); height: Theme.rowHeight
                     highlighted: ListView.isCurrentItem; hoverEnabled: true
                     text: modelData.name; Accessible.description: modelData.path
                     readonly property bool inPath: root.crumbs.some(crumb => crumb.path.toLowerCase() === child.modelData.path.toLowerCase())

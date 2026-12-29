@@ -88,10 +88,11 @@ GlassPanel {
             Layout.fillWidth: true; Layout.preferredHeight: Math.min(contentHeight,320)
             visible: resourcesSection.checked && root.resourceCount > 0
             clip: true; reuseItems: true; model: root.controller.resourceIssues
+            ScrollBar.vertical: AppScrollBar { id: resourcesBar }
             delegate: ColumnLayout {
                 id: issue
                 required property var modelData
-                width: ListView.view.width; spacing: 6
+                width: Math.max(0, ListView.view.width - resourcesBar.gutter); spacing: 6
                 Readout { Layout.fillWidth: true; label: Theme.t("预期资源", "Expected resource", "預期資源"); value: issue.modelData.expected }
                 ExplainedText { Layout.fillWidth: true; kind: "error"; raw: issue.modelData.detail }
                 Readout { Layout.fillWidth: true; visible: issue.modelData.candidate.length>0; label: Theme.t("候选路径", "Candidate path", "候選路徑"); value: issue.modelData.candidate }

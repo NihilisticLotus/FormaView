@@ -106,7 +106,7 @@ Rectangle {
             checked: root.onlyDifferences
             onToggled: root.onlyDifferences = checked
         }
-        ScrollView {
+        AppScrollView {
             Layout.fillWidth: true
             Layout.fillHeight: true
             ListView {

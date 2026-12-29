@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-ScrollView {
+AppScrollView {
     id: root
     required property var controller
     readonly property var session: controller.image
@@ -21,7 +21,6 @@ ScrollView {
             + (root.metadata["entry." + s.index + ".encoding"] ? " / " + root.metadata["entry." + s.index + ".encoding"] : "")
             + (root.metadata["entry." + s.index + ".directory_bits_per_pixel"] ? " / " + Theme.t("目录声明 ", "Header ", "目錄宣告 ") + root.metadata["entry." + s.index + ".directory_bits_per_pixel"] + " bpp" : "")
     }
-    clip: true
     ColumnLayout {
         width: root.availableWidth; spacing: 10
         Label { text: root.info.frameCount !== undefined ? Theme.t("动图信息","Animation information","動圖資訊") : Theme.t("图像信息","Image information","影像資訊"); font.bold: true; color: Theme.text }

@@ -389,6 +389,26 @@ FocusScope {
         }
         y: -height - 6
         padding: 6
+        rightPadding: padding + menuBar.gutter
+        contentItem: ListView {
+            id: menuList
+            objectName: "videoOptionsList"
+            implicitHeight: contentHeight
+            model: popup.contentModel
+            currentIndex: popup.currentIndex
+            interactive: contentHeight > height
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: AppScrollBar {
+                id: menuBar
+                objectName: "videoMenuScrollBar"
+                parent: menuList.parent
+                x: menuList.x + menuList.width
+                y: menuList.y
+                height: menuList.height
+                darkSurface: true
+            }
+        }
         background: PlaybackMenuSurface {}
     }
     component PlaybackMenuItem: MenuItem {
@@ -1040,11 +1060,11 @@ FocusScope {
                         if (currentIndex === count - 1 && trackMenu.searchable) search.forceActiveFocus()
                         else event.accepted = false
                     }
-                    ScrollBar.vertical: ScrollBar {}
+                    ScrollBar.vertical: AppScrollBar { id: trackBar; objectName: trackMenu.rowPrefix + "ScrollBar"; darkSurface: true }
                     delegate: PlaybackMenuItem {
                         required property int modelData
                         required property int index
-                        width: ListView.view.width
+                        width: Math.max(0, list.width - trackBar.gutter)
                         objectName: trackMenu.rowPrefix + modelData
                         text: (modelData === trackMenu.selectedIndex ? "✓   " : "     ") + trackMenu.labels[modelData]
                         Accessible.name: trackMenu.labels[modelData]
@@ -1206,10 +1226,10 @@ FocusScope {
                     text: Theme.t("关闭", "Close", "關閉"); onClicked: settings.close()
                 }
             }
-            contentItem: ScrollView {
-                clip: true
+            contentItem: AppScrollView {
+                id: videoSettingsScroll
                 ColumnLayout {
-                    width: settings.availableWidth - 16
+                    width: videoSettingsScroll.availableWidth
                     Choice {
                         visible: count > 0
                         Layout.fillWidth: true
