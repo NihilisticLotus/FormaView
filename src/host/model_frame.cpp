@@ -657,8 +657,79 @@ void appendModelGuides(render::Frame &frame, const ModelDocument &document) {
   appendGuides(frame, document);
 }
 namespace {
+// Bind-pose files have no triangles or timeline. Draw the actual joint
+// positions and a local-space axis marker, never a synthetic mesh or clip.
+std::shared_ptr<const render::Frame> referenceFrame(const ModelDocument &d,
+    const ModelRenderState &state, std::uint64_t revision, std::stop_token stop) {
+  auto frame = std::make_shared<render::Frame>();
+  frame->revision = revision;
+  frame->lines = true;
+  frame->rgba = {1, 1, 1, 1};
+  frame->worlds = d.referenceWorlds;
+  std::vector<QVector3D> joints;
+  joints.reserve(frame->worlds.size());
+  for (const auto &m : frame->worlds) {
+    if (stop.stop_requested())
+      throw skeletal::Failure(ErrorCode::Cancelled, "Reference pose cancelled");
+    const auto p = d.displayBasis.map(QVector3D(float(m[3]), float(m[7]), float(m[11])));
+    joints.push_back((p - d.center) / d.radius);
+  }
+  const auto line = [&](QVector3D a, QVector3D b, QVector3D colour) {
+    for (const auto &v : {a, b}) {
+      for (int k = 0; k < 3; ++k) {
+        if (!std::isfinite(v[k]))
+          throw skeletal::Failure(ErrorCode::InvalidArgument, "Non-finite reference pose");
+        frame->displayLow[k] = std::min(frame->displayLow[k], v[k]);
+        frame->displayHigh[k] = std::max(frame->displayHigh[k], v[k]);
+      }
+      frame->vertices.push_back({v.x(), v.y(), v.z(), 0, 0, 0, 0, 1, 0,
+                                 colour.x(), colour.y(), colour.z(), 1, -2, .5F});
+    }
+  };
+  // Add markers *after* normalization so even a lone translated root has
+  // visible extent. Rotate the selected triad by its source bind transform.
+  const bool coincident = std::all_of(joints.begin(), joints.end(),
+                                      [&](const auto &p) { return p == joints.front(); });
+  const int selected = state.highlightedNode.isEmpty() ? -1 : state.bone;
+  for (std::size_t i = 0; i < joints.size(); ++i) {
+    const auto &p = joints[i];
+    const auto parent = d.boneParents.at(i);
+    const bool active = selected == static_cast<int>(i);
+    if (parent >= 0)
+      line(joints.at(static_cast<std::size_t>(parent)), p,
+           active || parent == selected ? QVector3D(1, .65F, .25F) : QVector3D(.54F, .78F, .94F));
+    if (coincident && !active && (selected >= 0 || i != 0))
+      continue;
+    const auto &m = frame->worlds[i];
+    const auto axis = [&](int k) {
+      return d.displayBasis.mapVector(QVector3D(float(m[k]), float(m[4+k]), float(m[8+k])));
+    };
+    for (int k = 0; k < 3; ++k) {
+      const auto direction = axis(k);
+      const auto tick = direction * (coincident ? .08F : .014F);
+      line(p - tick, p + tick, QVector3D(1, .78F, .4F));
+      if (!active && !coincident)
+        continue;
+      const auto colour = k == 0 ? QVector3D(1, .32F, .29F)
+                        : k == 1 ? QVector3D(.34F, .89F, .48F)
+                                 : QVector3D(.36F, .66F, 1);
+      const float length = coincident ? .75F : .12F;
+      const auto tip = p + direction * length;
+      const auto base = p + direction * (.82F * length);
+      const auto wing = axis((k + 1) % 3) * (.075F * length);
+      line(p + tick, tip, colour);
+      line(tip, base + wing, colour);
+      line(tip, base - wing, colour);
+    }
+  }
+  frame->hasDisplayBounds = true;
+  frame->matrix.setToIdentity();
+  appendGuides(*frame, d);
+  return frame;
+}
+
 void validateModelState(const ModelDocument &d, const ModelRenderState &s) {
-  if (d.cameraOnly && d.meshes.empty() && s.mode == 0 && s.mesh == 0 &&
+  if ((d.cameraOnly || d.referenceSkeleton()) && d.meshes.empty() && s.mode == 0 && s.mesh == 0 &&
       s.bindings.empty() && s.uvs.empty() && s.visible.empty())
     return;
   if (s.mode < 0 || s.mode > 3 || s.mesh < 0 ||
@@ -692,6 +763,10 @@ ModelFrames buildModelFrames(const ModelDocument &d, const ModelRenderState &s,
   validateModelState(d,s);
   ModelFrames result;
   result.mode = s.mode;
+  if (d.referenceSkeleton()) {
+    result.model = referenceFrame(d, s, revision * 2, stop);
+    return result;
+  }
   auto modelState = s;
   if (s.mode == 1)
     modelState.isolated = true;

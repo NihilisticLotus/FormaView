@@ -19,10 +19,11 @@ Item {
         if (section === "lod") sceneScroll.contentItem.contentY = sceneScroll.contentItem.originY
         if (tab === 1) skeletonPane.showBindingDetails(section === "binding")
     }
-    property int tab: session.geometryCache ? 3 : 0
-    // Geometry-cache mode can resolve asynchronously when opening an archive.
-    readonly property bool cacheDocument: session.geometryCache
-    onCacheDocumentChanged: tab = cacheDocument ? 3 : 0
+    // The document type can resolve after the inspector is created.
+    readonly property bool referenceSkeleton: session.info.referenceSkeleton === true
+    readonly property int defaultTab: session.geometryCache ? 3 : referenceSkeleton ? 1 : 0
+    property int tab: defaultTab
+    onDefaultTabChanged: tab = defaultTab
     Connections {
         target: root.session
         function onDocumentChanged() { if (!root.session.path) root.tab = 0 }
@@ -46,7 +47,7 @@ Item {
                     objectName: "modelInspectorTab" + index
                     Layout.fillWidth: true
                     text: modelData; checked: root.tab===index
-                    visible: !(root.session.geometryCache && index===1)
+                    visible: root.referenceSkeleton ? index===1 : !(root.session.geometryCache && index===1)
                     enabled: !root.session.info.cameraOnly || index===0
                     onClicked: root.tab=index
                 }

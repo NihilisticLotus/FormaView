@@ -179,6 +179,16 @@ void reject(const std::function<void()> &f,
     check(rejected, "Invalid input was accepted");
 }
 void reading() {
+    // Skeleton exports use ACTRHEAD + REFSKELT only, without a points block.
+    Bytes rig_bytes;
+    block(rig_bytes, "ACTRHEAD", 0, {});
+    block(rig_bytes, "REFSKELT", 120, bones());
+    const auto rig = sk::read_actor(rig_bytes);
+    check(!rig.mesh && !rig.animation && rig.bones.size() == 7 && rig.sequences.empty(),
+          "Reference skeleton must not invent geometry or animation");
+    check(rig.source_bytes == rig_bytes && rig.bones[1].parent == 0U && rig.bones[1].bind_world,
+          "Reference skeleton lost its hierarchy or bind pose");
+    near((*rig.bones[1].bind_world)[3], 11, 1e-6);
     const auto m = sk::read_actor(mesh(true));
     const auto &g = *m.mesh;
     check(m.bones.size() == 7 && g.faces.size() == 2 && g.wedges.size() == 4, "Mesh counts");
@@ -273,6 +283,15 @@ void pose() {
     reject([&] { (void)sk::evaluate(overflow, 0, 0); });
 }
 void errors() {
+    Bytes header;
+    block(header, "ACTRHEAD", 0, {});
+    auto empty = header;
+    block(empty, "REFSKELT", 120, {});
+    reject([&] { (void)sk::read_actor(empty); });
+    auto partial = header;
+    block(partial, "REFSKELT", 120, bones());
+    block(partial, "VTXW0000", 16, Bytes(16));
+    reject([&] { (void)sk::read_actor(partial); });
     const auto original = mesh();
     const auto parsed = sk::read_actor(original);
     std::set<std::size_t> boundaries;
@@ -608,6 +627,13 @@ void fbx(const std::filesystem::path &directory) {
         near(data.fps, multi.sequences[selection.front()].fps, 1e-9);
         check(data.clips.size() == 2 && data.meshes.empty() && audits.size() == 2,
               "Multiple independent stacks or skeleton-only output lost");
+        sk::ReadOptions one_clip;
+        one_clip.limits.clips = 1;
+        reject([&] { (void)sk::FbxDocument::read(file, one_clip); }, formaview::ErrorCode::ResourceLimit);
+        std::stop_source cancelled;
+        cancelled.request_stop();
+        reject([&] { (void)back.evaluate_preview(0, 0., cancelled.get_token()); }, formaview::ErrorCode::Cancelled);
+        reject([&] { (void)back.evaluate_preview(2, 0.); }, formaview::ErrorCode::InvalidArgument);
         for (std::size_t i = 0; i < selection.size(); ++i) {
             const auto selected = selection[i];
             const auto &seq = multi.sequences[selected];
@@ -618,6 +644,9 @@ void fbx(const std::filesystem::path &directory) {
                 const auto time = std::min(half * .5 / seq.fps, seq.time.source_end_seconds);
                 const auto expected = sk::evaluate(multi, selected, time);
                 const auto actual = back.evaluate(i, std::min(time, data.clips[i].end));
+                const auto preview = back.evaluate_preview(i, std::min(time, data.clips[i].end));
+                check(actual.world == preview.world && actual.local == preview.local,
+                      "Preview transforms differ from full scene evaluation");
                 for (std::size_t j = 0; j < multi.bones.size(); ++j) {
                     const auto it = std::find_if(data.nodes.begin(), data.nodes.end(), [&](const auto &n) {
                         return n.bone && n.source.original_name == multi.bones[j].source.original_name;

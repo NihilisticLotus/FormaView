@@ -326,6 +326,12 @@ ActorAsset read_actor(std::span<const std::byte> bytes, const ReadOptions &optio
         const auto defaults = default_pose(a, options.stop);
         for (std::size_t i = 0; i < a.bones.size(); ++i)
             a.bones[i].bind_world = defaults.world[i];
+        // Standalone ActorX reference skeletons are exactly ACTRHEAD + REFSKELT.
+        // Never downgrade a partial mesh (e.g. wedges without points) to a rig.
+        if (a.chunks.size() == 2 && !a.bones.empty()) {
+            check_stop(options.stop);
+            return a;
+        }
         a.mesh.emplace();
         auto &m = *a.mesh;
         const auto points = chunk("PNTS0000", 12);

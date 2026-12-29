@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <span>
 #include <ufbx.h>
 
 namespace formaview::skeletal {
@@ -79,7 +80,8 @@ struct EvaluatedWorlds {
   std::vector<ufbx_matrix> values;
   bool complete{true};
 };
-EvaluatedWorlds sdk_worlds(const ufbx_scene &scene, std::stop_token stop) {
+EvaluatedWorlds sdk_worlds(const ufbx_scene &scene, std::stop_token stop,
+                           std::span<const ufbx_transform> sampled = {}) {
   EvaluatedWorlds result;
   result.values.resize(scene.nodes.count);
   std::vector<const ufbx_node *> order(scene.nodes.begin(), scene.nodes.end());
@@ -97,12 +99,13 @@ EvaluatedWorlds sdk_worlds(const ufbx_scene &scene, std::stop_token stop) {
     const auto &parent = result.values[node->parent->typed_id];
     auto inherited = parent;
     inherited.cols[3] = {0, 0, 0};
-    auto rotation = node->local_transform;
+    const auto &local = sampled.empty() ? node->local_transform : sampled[node->typed_id];
+    auto rotation = local;
     rotation.translation = {0, 0, 0};
     rotation.scale = {1, 1, 1};
     const auto localRotation = ufbx_transform_to_matrix(&rotation);
     auto scaling = ufbx_identity_transform;
-    scaling.scale = node->local_transform.scale;
+    scaling.scale = local.scale;
     const auto localScale = ufbx_transform_to_matrix(&scaling);
     if (node->inherit_mode == UFBX_INHERIT_MODE_IGNORE_PARENT_SCALE) {
       const auto scale = node->parent->local_transform.scale;
@@ -147,16 +150,19 @@ EvaluatedWorlds sdk_worlds(const ufbx_scene &scene, std::stop_token stop) {
       // its remaining inherited scale/shear stays before the local rotation.
       world = product(product(inherited, localRotation), localScale);
     }
-    world.cols[3] = ufbx_transform_position(&parent, node->local_transform.translation);
+    world.cols[3] = ufbx_transform_position(&parent, local.translation);
   }
   return result;
 }
 ufbx_matrix effective_local(const ufbx_node &node,
-                            const std::vector<ufbx_matrix> &worlds) {
+                            const std::vector<ufbx_matrix> &worlds,
+                            std::span<const ufbx_transform> sampled = {}) {
   if (!node.parent) return worlds[node.typed_id];
   const auto &parent = worlds[node.parent->typed_id];
   const auto determinant = ufbx_matrix_determinant(&parent);
-  if (determinant == 0 || !std::isfinite(determinant)) return node.node_to_parent;
+  if (determinant == 0 || !std::isfinite(determinant))
+    return sampled.empty() ? node.node_to_parent
+                           : ufbx_transform_to_matrix(&sampled[node.typed_id]);
   const auto inverse = ufbx_matrix_invert(&parent);
   return ufbx_matrix_mul(&inverse, &worlds[node.typed_id]);
 }
@@ -275,6 +281,7 @@ struct FbxDocument::Impl {
       nullptr, ufbx_free_scene};
   FbxData data;
   Limits limits;
+  bool directTransforms{};
 };
 FbxDocument::FbxDocument(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 const FbxData &FbxDocument::data() const noexcept { return impl_->data; }
@@ -444,12 +451,16 @@ FbxDocument FbxDocument::read_impl(const std::filesystem::path &path,
   opts.clean_skin_weights = false;
   opts.index_error_handling = UFBX_INDEX_ERROR_HANDLING_ABORT_LOADING;
   opts.node_depth_limit = options.limits.bones;
-  const auto share =
-      static_cast<std::size_t>((options.limits.decoded_bytes - size) / 3);
+  // Large animation stacks spend most of the budget on the retained curves.
+  // ufbx releases its load scratch before we build our snapshot, so these
+  // two phases can use the same quarter without raising the overall limit.
+  const bool largeFbx = !obj && size > Limits{}.decoded_bytes / 4;
+  const auto share = static_cast<std::size_t>(
+      (options.limits.decoded_bytes - size) / (largeFbx ? 4 : 3));
   if (!share)
     throw Failure(ErrorCode::ResourceLimit, "FBX memory budget is empty");
   opts.temp_allocator.memory_limit = share;
-  opts.result_allocator.memory_limit = share;
+  opts.result_allocator.memory_limit = largeFbx ? 3 * share : share;
   opts.progress_cb.fn = progress;
   opts.progress_cb.user = &stop;
   opts.progress_interval_hint = 65536;
@@ -466,6 +477,7 @@ FbxDocument FbxDocument::read_impl(const std::filesystem::path &path,
     lease.require_unchanged(lease.snapshot());
   d.resources = std::move(materials.resources);
   d.source.identity = {sha256(bytes, stop), "ufbx", "0.23.1", "scene"};
+  std::vector<std::byte>().swap(bytes);
   d.source.coordinates.metres_per_unit = s.settings.unit_meters;
   d.source.coordinates.source_convention =
       obj ? "OBJ axes and units unspecified"
@@ -516,6 +528,11 @@ FbxDocument FbxDocument::read_impl(const std::filesystem::path &path,
         .first->second;
   };
   budget(s.nodes.count, 2 * sizeof(FbxNode) + 512);
+  impl->directTransforms = !s.cameras.count && !s.constraints.count &&
+      std::all_of(s.nodes.begin(), s.nodes.end(), [](const ufbx_node *node) {
+        return node->inherit_mode == UFBX_INHERIT_MODE_NORMAL &&
+               !node->scale_helper && !node->is_scale_helper && !node->has_adjust_transform;
+      });
   const auto evaluated = sdk_worlds(s, stop);
   d.nodes.reserve(s.nodes.count);
   for (const auto *n : s.nodes) {
@@ -679,8 +696,11 @@ FbxDocument FbxDocument::read_impl(const std::filesystem::path &path,
     }
     d.meshes.push_back(std::move(out));
   }
+  if (s.anim_stacks.count > options.limits.clips)
+    throw Failure(ErrorCode::ResourceLimit, "FBX clip limit exceeded");
   budget(s.anim_stacks.count, 2 * sizeof(FbxClip) + 512);
   for (const auto *clip : s.anim_stacks) {
+    cancelled(stop);
     bool animated = false;
     for (const auto *layer : clip->layers)
       for (const auto &prop : layer->anim_props)
@@ -698,6 +718,14 @@ FbxDocument FbxDocument::read_impl(const std::filesystem::path &path,
 }
 MatrixPose FbxDocument::evaluate(std::size_t clip, double seconds,
                                  std::stop_token stop) const {
+  return evaluate_impl(clip, seconds, stop, false);
+}
+MatrixPose FbxDocument::evaluate_preview(std::size_t clip, double seconds,
+                                         std::stop_token stop) const {
+  return evaluate_impl(clip, seconds, stop, true);
+}
+MatrixPose FbxDocument::evaluate_impl(std::size_t clip, double seconds,
+                                      std::stop_token stop, bool preview) const {
   cancelled(stop);
   const auto &s = *impl_->scene;
   if (clip >= s.anim_stacks.count || !std::isfinite(seconds) ||
@@ -705,30 +733,41 @@ MatrixPose FbxDocument::evaluate(std::size_t clip, double seconds,
       seconds > s.anim_stacks[clip]->time_end)
     throw Failure(ErrorCode::InvalidArgument,
                   "FBX clip/time outside source range");
-  ufbx_evaluate_opts opts{};
-  opts.temp_allocator.memory_limit =
-      static_cast<std::size_t>(impl_->limits.decoded_bytes / 4);
-  opts.result_allocator.memory_limit = opts.temp_allocator.memory_limit;
-  ufbx_error error{};
-  std::unique_ptr<ufbx_scene, decltype(&ufbx_free_scene)> pose{
-      ufbx_evaluate_scene(&s, s.anim_stacks[clip]->anim, seconds, &opts,
-                          &error),
-      ufbx_free_scene};
-  if (!pose)
-    failed(error);
-  cancelled(stop);
-  const auto evaluated = sdk_worlds(*pose, stop);
+  const auto *anim = s.anim_stacks[clip]->anim;
+  std::vector<ufbx_transform> sampled;
+  std::unique_ptr<ufbx_scene, decltype(&ufbx_free_scene)> full{nullptr, ufbx_free_scene};
+  if (preview && impl_->directTransforms) {
+    // A scene clone walks every curve in every take on each frame. For plain
+    // hierarchies sample only the requested stack, using the same world math.
+    sampled.resize(s.nodes.count);
+    for (const auto *node : s.nodes) {
+      cancelled(stop);
+      sampled[node->typed_id] = ufbx_evaluate_transform(anim, node, seconds);
+    }
+  } else {
+    ufbx_evaluate_opts opts{};
+    opts.temp_allocator.memory_limit =
+        static_cast<std::size_t>(impl_->limits.decoded_bytes / 4);
+    opts.result_allocator.memory_limit = opts.temp_allocator.memory_limit;
+    ufbx_error error{};
+    full.reset(ufbx_evaluate_scene(&s, anim, seconds, &opts, &error));
+    if (!full)
+      failed(error);
+    cancelled(stop);
+  }
+  const auto &pose = full ? *full : s;
+  const auto evaluated = sdk_worlds(pose, stop, sampled);
   MatrixPose result;
   result.local.reserve(s.nodes.count);
   result.world.reserve(s.nodes.count);
-  for (const auto *n : pose->nodes) {
+  for (const auto *n : pose.nodes) {
     cancelled(stop);
-    result.local.push_back(convert(effective_local(*n, evaluated.values)));
+    result.local.push_back(convert(effective_local(*n, evaluated.values, sampled)));
     result.world.push_back(convert(evaluated.values[n->typed_id]));
   }
   result.cameras.reserve(impl_->data.cameras.size());
   for (const auto &info : impl_->data.cameras) {
-    const auto *node = pose->nodes[info.node];
+    const auto *node = pose.nodes[info.node];
     result.cameras.push_back(camera_sample(*node->camera,
                                            result.world.at(info.node)));
   }

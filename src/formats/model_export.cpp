@@ -314,6 +314,9 @@ execute(const QJsonObject &request, const AccessScope &scope, sk::Limits limits,
             {"root_motion", "source"},
             {"bones", static_cast<qint64>(source.bones.size())},
             {"has_mesh", source.mesh.has_value()}};
+  if (!source.animation && !source.mesh)
+    fail(ErrorCode::InvalidArgument,
+         "This ActorX file contains a reference skeleton only; choose a PSK/PSKX with mesh geometry for export");
   const auto o = request["options"].toObject();
   validate_options(o);
   std::optional<sk::ActorAsset> secondary;

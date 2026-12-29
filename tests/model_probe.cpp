@@ -2,6 +2,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -15,14 +16,20 @@ int main(int argc, char **argv) {
     return 64;
   ModelSession session;
   QJsonArray records;
+  qint64 timeoutMs = 30000;
   const auto wait = [&] {
     QElapsedTimer deadline;
     deadline.start();
     while ((session.busy() || session.preparing()) &&
-           deadline.elapsed() < 30000) {
+           deadline.elapsed() < timeoutMs) {
       QCoreApplication::processEvents();
       QThread::msleep(2);
     }
+    if (session.busy() || session.preparing())
+      throw std::runtime_error(
+          session.busy() ? "Model load timed out"
+                         : "Preparing model mode " + std::to_string(session.mode()) +
+                               " timed out");
     if (!session.inspectable())
       throw std::runtime_error(
           (session.error() + session.frameError()).toStdString());
@@ -31,7 +38,7 @@ int main(int argc, char **argv) {
     QElapsedTimer deadline;
     deadline.start();
     while ((!session.renderedStateCurrent() || !session.frame() ||
-            session.frame()->vertices.empty()) && deadline.elapsed() < 30000) {
+            session.frame()->vertices.empty()) && deadline.elapsed() < timeoutMs) {
       QCoreApplication::processEvents();
       QThread::msleep(2);
     }
@@ -39,18 +46,26 @@ int main(int argc, char **argv) {
         session.frame()->vertices.empty())
       throw std::runtime_error("Requested model frame did not arrive");
   };
+  const auto openAndWait = [&](const QString &path) {
+    // Sanitized builds can spend over 30 s expanding a large take library
+    // or preparing its CPU UV/weight buffers. Recompute on a retry, too.
+    timeoutMs = QFileInfo(path).size() > (256LL << 20) ? 120000 : 30000;
+    session.open(path);
+    wait();
+  };
   try {
     for (int i = 2; i < args.size(); ++i) {
       QElapsedTimer elapsed;
       elapsed.start();
-      session.open(args[i]);
-      wait();
+      openAndWait(args[i]);
       const auto ms = elapsed.elapsed();
       const auto info = session.info();
       // Record the actual UI hierarchy, including zero-weight ancestors. A
       // cluster-count-only check misses parser containers displayed as bones.
       QJsonArray skeletonTree;
-      const auto treeDocument = readModelDocument(args[i], {});
+      // Use the actual landed document. Reopening a large scene just to read
+      // hierarchy and source details used to retain up to three copies.
+      const auto treeDocument = session.documentSnapshot();
       if (treeDocument->skeletonOnly && args[i].endsWith(".fbx", Qt::CaseInsensitive)) {
         const auto source = formaview::skeletal::FbxDocument::read(
             std::filesystem::path(args[i].toStdWString()));
@@ -86,7 +101,7 @@ int main(int argc, char **argv) {
       QJsonArray sourceMeshes;
       QJsonArray sourceNodes;
       if (qEnvironmentVariableIsSet("FORMAVIEW_PROBE_SOURCE_DETAILS")) {
-        const auto document = readModelDocument(args[i], {});
+        const auto &document = treeDocument;
         sourceNodes = QJsonArray::fromVariantList(document->nodes);
         for (const auto &mesh : document->meshes) {
           const auto vector = [](const QVector3D &v) {
@@ -223,8 +238,7 @@ int main(int argc, char **argv) {
     QCoreApplication::processEvents();
     if (session.available() || session.busy())
       throw std::runtime_error("Cancelled result became current");
-    session.open(args[2]);
-    wait();
+    openAndWait(args[2]);
     session.clear();
   } catch (const std::exception &e) {
     qCritical("%s", e.what());

@@ -21,6 +21,12 @@
 #include <cstring>
 #include <limits>
 #include <utility>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+// Legacy Windows macros conflict with camera clipping planes.
+#undef near
+#undef far
+#endif
 
 QByteArray modelSourceDigest(const ModelDocument &document) {
   QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -59,6 +65,31 @@ using namespace formaview;
 using Mesh = ModelMesh;
 using Skin = ModelSkin;
 QString text(const std::string &s) { return QString::fromStdString(s); }
+// Keep larger limits local to interactive FBX reads. The input lease and the
+// decoder must agree, including when a clip is attached to an open model.
+InputLease openPreviewInput(const AccessScope &scope, const std::filesystem::path &source,
+                            bool fbx, skeletal::ReadOptions &options) {
+  auto &limits = options.limits;
+  const bool largeFiles = fbx && sizeof(std::size_t) >= 8;
+  if (largeFiles)
+    limits.input_bytes = 1ULL << 30;
+  auto lease = InputLease::open(scope, source, limits.input_bytes, options.stop);
+  if (largeFiles) {
+    // A compressed stack can contain millions of expanded curve keys. This
+    // is a ceiling, not a reservation. Leave headroom for the UI and GPU.
+    std::uint64_t ceiling = 8ULL << 30;
+#ifdef Q_OS_WIN
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory))
+      ceiling = std::min<std::uint64_t>(ceiling,
+          std::min(memory.ullAvailPhys, memory.ullAvailPageFile) / 2);
+#endif
+    limits.decoded_bytes = std::max(limits.decoded_bytes,
+        std::min<std::uint64_t>(ceiling, 8 * lease.snapshot().size_bytes));
+  }
+  return lease;
+}
 bool validAnimationWeights(const ModelSkin &skin) {
   for (const auto &point : skin.weights) {
     double sum=0;
@@ -242,10 +273,10 @@ QVariantMap transformDiagnostics(const skeletal::transform::Evidence &a,
   return published;
 }
 
-void initializeAnimationBounds(ModelDocument &document) {
-  const auto worlds = document.worldAt(0, document.animationClips.front().start);
+void initializeSkeletonBounds(ModelDocument &document,
+                              const std::vector<Matrix4> &worlds) {
   if (worlds.empty())
-    throw skeletal::Failure(ErrorCode::InvalidArgument, "Empty animation skeleton");
+    throw skeletal::Failure(ErrorCode::InvalidArgument, "Empty skeleton");
   QVector3D low, high;
   bool first = true;
   for (const auto &world : worlds) {
@@ -266,7 +297,28 @@ void initializeAnimationBounds(ModelDocument &document) {
   document.radius = std::max((high - low).length() * .5F, 1e-6F);
   if (!std::isfinite(document.radius))
     throw skeletal::Failure(ErrorCode::InvalidArgument,
-                            "Animation bounds exceed display precision");
+                            "Skeleton bounds exceed display precision");
+  // A lone joint (or coincident joints) has no intrinsic span.
+  if (document.referenceSkeleton() && low == high)
+    document.radius = 1;
+}
+void initializeAnimationBounds(ModelDocument &document) {
+  initializeSkeletonBounds(document, document.worldAt(0, document.animationClips.front().start));
+}
+QVariantMap actorBoneNode(const skeletal::Bone &bone, std::size_t index) {
+  return {{"id", QString("bone/%1").arg(index)},
+          {"stableId", text(bone.source.identity.stable_id().value)},
+          {"name", text(bone.source.original_name)},
+          {"parent", bone.parent ? QString("bone/%1").arg(*bone.parent) : QString{}},
+          {"bone", true},
+          {"rawTranslation", QVariantList{bone.raw_translation.x, bone.raw_translation.y,
+                                           bone.raw_translation.z}},
+          {"rawRotation", QVariantList{bone.raw_rotation.x, bone.raw_rotation.y,
+                                        bone.raw_rotation.z, bone.raw_rotation.w}},
+          {"local", bone.default_local_valid
+                        ? modelMatrixValues(skeletal::matrix(bone.default_local))
+                        : QVariantList{}},
+          {"active", true}};
 }
 } // namespace
 void finalizeModelGeometry(ModelDocument &document, std::stop_token stop,
@@ -408,6 +460,10 @@ void finalizeModelGeometry(ModelDocument &document, std::stop_token stop,
   if (!d->triangles && !d->skeletonOnly && d->cameras.empty() && !allowEmpty)
     throw skeletal::Failure(ErrorCode::InvalidArgument,
                             "No visible triangles in model");
+  if (d->referenceSkeleton()) {
+    initializeSkeletonBounds(*d, d->referenceWorlds);
+    return;
+  }
   if (d->skeletonOnly || low.x() > high.x()) {
     // Animation-only documents (standalone PSA, animation-only glTF) size
     // their display space from the animated skeleton, not from meshes; an
@@ -432,11 +488,18 @@ std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
   const std::filesystem::path source(path.toStdWString());
   AccessScope scope;
   scope.input_roots = {source.parent_path()};
-  const auto lease =
-      InputLease::open(scope, source, 512ULL * 1024 * 1024, stop);
   skeletal::ReadOptions options;
   options.stop = stop;
   const auto suffix = QFileInfo(path).suffix().toLower();
+  const auto lease = openPreviewInput(scope, source, suffix == "fbx", options);
+  const auto verified = [&] {
+    check(stop);
+    lease.require_unchanged(lease.snapshot());
+    if (d->hash != text(lease.snapshot().content_sha256))
+      throw skeletal::Failure(ErrorCode::InputChanged,
+                              "Model input changed during decoding");
+    return d;
+  };
   if (suffix == "fbx" || suffix == "obj") {
     const auto holder =
         std::make_shared<skeletal::FbxDocument>(suffix == "obj"
@@ -555,13 +618,13 @@ std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
             {"lastFrame", entry.lastFrame}});
       }
       d->worldAt = [holder, visibleNodes](std::size_t clip, double seconds) {
-        const auto pose = holder->evaluate(clip, seconds);
+        const auto pose = holder->evaluate_preview(clip, seconds);
         std::vector<Matrix4> worlds;
         for (const auto i : visibleNodes) worlds.push_back(pose.world.at(i));
         return worlds;
       };
       d->localAt = [holder, visibleNodes, visibleIndex](std::size_t clip, double seconds) {
-        const auto pose = holder->evaluate(clip, seconds);
+        const auto pose = holder->evaluate_preview(clip, seconds);
         std::vector<Matrix4> locals;
         for (const auto i : visibleNodes) {
           const auto parent = holder->data().nodes[i].parent;
@@ -1021,10 +1084,10 @@ std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
                                      {"lastFrame", entry.lastFrame}});
       }
       d->localAt = [holder](std::size_t clip, double seconds) {
-        return holder->evaluate(clip, seconds).local;
+        return holder->evaluate_preview(clip, seconds).local;
       };
       d->worldAt = [holder](std::size_t clip, double seconds) {
-        return holder->evaluate(clip, seconds).world;
+        return holder->evaluate_preview(clip, seconds).world;
       };
       d->nativeFbxLocalAt = d->localAt;
       d->nativeFbxWorldAt = d->worldAt;
@@ -1198,29 +1261,42 @@ std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
         d->referenceLocals[i] = skeletal::matrix(binding->reference_local[i]);
     }
     initializeAnimationBounds(*d);
-    // Skeleton-only document: skip the mesh-oriented tail (triangles check)
-    // after the same input-identity verification.
-    check(stop);
-    lease.require_unchanged(lease.snapshot());
-    if (d->hash != text(lease.snapshot().content_sha256))
-      throw skeletal::Failure(ErrorCode::InputChanged,
-                              "Model input changed during decoding");
-    return d;
+    return verified();
   } else if (suffix == "psk" || suffix == "pskx") {
-    d->pairSource = std::make_shared<const skeletal::ActorAsset>(
+    const auto actor = std::make_shared<const skeletal::ActorAsset>(
         skeletal::read_actor(source, options));
-    const auto &file = *d->pairSource;
-    if (!file.mesh)
+    const auto &file = *actor;
+    if (file.animation)
       throw skeletal::Failure(ErrorCode::InvalidArgument,
-                              "ActorX file has no mesh");
+                              "Expected a PSK/PSKX, not an ActorX animation");
+    d->hash = text(file.source.identity.sha256);
+    d->coordinates = "ActorX · source axes/units unknown · display uses Z up";
+    d->displayBasis.rotate(-90, 1, 0, 0);
+    if (!file.mesh) {
+      d->skeletonOnly = true;
+      d->name = QFileInfo(path).completeBaseName();
+      for (std::size_t i = 0; i < file.bones.size(); ++i) {
+        check(stop);
+        const auto &bone = file.bones[i];
+        if (!bone.bind_world)
+          throw skeletal::Failure(ErrorCode::InvalidArgument, "Missing ActorX bind pose");
+        d->boneNames.push_back(text(bone.source.original_name));
+        d->boneParents.push_back(bone.parent ? static_cast<std::int32_t>(*bone.parent) : -1);
+        d->referenceLocals.push_back(skeletal::matrix(bone.default_local));
+        d->referenceWorlds.push_back(*bone.bind_world);
+        auto node = actorBoneNode(bone, i);
+        node.insert("world", modelMatrixValues(*bone.bind_world));
+        d->nodes.append(node);
+      }
+      finalizeModelGeometry(*d, stop);
+      return verified();
+    }
+    d->pairSource = actor;
     const auto &src = *file.mesh;
     Mesh m;
     m.id = "actor/mesh";
     m.nodeId = "actor/mesh";
     m.name = QFileInfo(path).completeBaseName();
-    d->hash = text(file.source.identity.sha256);
-    d->coordinates = "ActorX · source axes/units unknown · display uses Z up";
-    d->displayBasis.rotate(-90, 1, 0, 0);
     m.raw = src.points;
     for (const auto &p : src.points)
       m.points.emplace_back(static_cast<float>(p.x), static_cast<float>(p.y),
@@ -1267,24 +1343,7 @@ std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
       const auto &bone = file.bones[i];
       skin.bones.append(text(bone.source.original_name) +
                         QString(" [bone/%1]").arg(i));
-      d->nodes.append(QVariantMap{
-          {"id", QString("bone/%1").arg(i)},
-          {"stableId", text(bone.source.identity.stable_id().value)},
-          {"name", text(bone.source.original_name)},
-          {"parent",
-           bone.parent ? QString("bone/%1").arg(*bone.parent) : QString{}},
-          {"bone", true},
-          {"rawTranslation",
-           QVariantList{bone.raw_translation.x, bone.raw_translation.y,
-                        bone.raw_translation.z}},
-          {"rawRotation",
-           QVariantList{bone.raw_rotation.x, bone.raw_rotation.y,
-                        bone.raw_rotation.z, bone.raw_rotation.w}},
-          {"local",
-           bone.default_local_valid
-               ? modelMatrixValues(skeletal::matrix(bone.default_local))
-               : QVariantList{}},
-          {"active", true}});
+      d->nodes.append(actorBoneNode(bone, i));
       QVariantMap palette{{"nodeId", QString("bone/%1").arg(i)}};
       if (bone.bind_world)
         palette["bindWorld"] = modelMatrixValues(*bone.bind_world);
@@ -1399,12 +1458,7 @@ std::shared_ptr<ModelDocument> readModelDocument(const QString &path,
                             "This model format is not connected yet");
   d->name = QFileInfo(path).fileName();
   finalizeModelGeometry(*d, stop);
-  check(stop);
-  lease.require_unchanged(lease.snapshot());
-  if (d->hash != text(lease.snapshot().content_sha256))
-    throw skeletal::Failure(ErrorCode::InputChanged,
-                            "Model input changed during decoding");
-  return d;
+  return verified();
 }
 ModelSession::ModelSession(QObject *parent)
     : QObject(parent), scene_(this), skeleton_(this) {
@@ -1811,6 +1865,15 @@ void ModelSession::poll() {
                 ? QString{}
                 : document_->meshes.at(static_cast<std::size_t>(mesh_)).nodeId;
       updateSkeleton(true,&r.skeleton);
+      if (document_ && document_->referenceSkeleton()) {
+        // A weighted-only filter from the previous mesh would hide the entire rig.
+        skeleton_.setWeightedOnly(false);
+        skeleton_.setSearchText({});
+        if (document_->boneNames.size() == 1) {
+          skeletonJoint_ = 0;
+          selectedNode_ = highlightedNode_ = skeletonNode_ = QStringLiteral("bone/0");
+        }
+      }
       rootIndex_ = -1; // Resolve and cache against the newly landed document.
       rootBaseClip_ = -1;
       rootBaseLocals_.clear();
@@ -2736,10 +2799,9 @@ void ModelSession::startExternalJob(const QString &path) {
       const std::filesystem::path source(path.toStdWString());
       AccessScope scope;
       scope.input_roots = {source.parent_path()};
-      const auto lease = InputLease::open(scope, source,
-                                          512ULL * 1024 * 1024, token);
       skeletal::ReadOptions options;
       options.stop = token;
+      const auto lease = openPreviewInput(scope, source, true, options);
       auto holder = std::make_shared<skeletal::FbxDocument>(
           skeletal::FbxDocument::read(source, options));
       lease.require_unchanged(lease.snapshot());
@@ -2971,7 +3033,7 @@ void ModelSession::applyExternalDrive(
     for (std::size_t i = 0; i <= clip && i < sources.size(); ++i)
       if (sources[i] == sourceIndex)
         externalClip = seen++;
-    const auto external = holder->evaluate(externalClip, seconds).local;
+    const auto external = holder->evaluate_preview(externalClip, seconds).local;
     std::vector<formaview::Matrix4> locals = staticLocals;
     for (std::size_t e = 0; e < mapping.size(); ++e) {
       const auto target = mapping[e];
@@ -3077,10 +3139,9 @@ void ModelSession::compareSkeletonWith(const QString &input) {
       const std::filesystem::path source(path.toStdWString());
       AccessScope scope;
       scope.input_roots = {source.parent_path()};
-      const auto lease = InputLease::open(scope, source,
-                                          512ULL * 1024 * 1024, token);
       skeletal::ReadOptions options;
       options.stop = token;
+      const auto lease = openPreviewInput(scope, source, true, options);
       auto holder = std::make_shared<skeletal::FbxDocument>(
           skeletal::FbxDocument::read(source, options));
       lease.require_unchanged(lease.snapshot());
@@ -3147,6 +3208,12 @@ QVariantMap ModelSession::info() const {
     return {{"sha256", document_->hash}, {"path", path_},
             {"name", document_->name}, {"coordinates", document_->coordinates},
             {"cameraOnly", true}, {"points", 0}, {"triangles", 0}};
+  if (document_->referenceSkeleton())
+    return {{"sha256", document_->hash}, {"path", path_},
+            {"name", document_->name}, {"coordinates", document_->coordinates},
+            {"skeletonOnly", true}, {"referenceSkeleton", true},
+            {"bones", static_cast<int>(document_->boneNames.size())},
+            {"clips", 0}, {"points", 0}, {"triangles", 0}};
   if (document_->skeletonOnly) {
     const auto &clip = document_->animated()
                            ? document_->animationClips[
@@ -3376,6 +3443,8 @@ int ModelSession::uvIndex() const {
              : 0;
 }
 QStringList ModelSession::bones() const {
+  if (document_ && document_->referenceSkeleton())
+    return document_->boneNames;
   if (!document_ || bindingIndex() < 0)
     return {};
   return document_->meshes.at(static_cast<std::size_t>(mesh_))
@@ -3398,6 +3467,10 @@ void ModelSession::selectTreeIndex(const QModelIndex &index) {
   }
   if (!index.data(ModelScene::Bone).toBool())
     return;
+  if (document_ && document_->referenceSkeleton()) {
+    selectSkeletonIndex(skeleton_.indexForNode(selectedNode_));
+    return;
+  }
   const auto suffix = " [" + index.data(ModelScene::NodeId).toString() + "]";
   const auto names = bones();
   int selected = -1;
@@ -3443,9 +3516,13 @@ void ModelSession::selectBone(int i) {
   if (i < 0 || i >= bones().size())
     return;
   bone_ = i;
-  const auto &skin = document_->meshes[static_cast<std::size_t>(mesh_)]
-                         .skins[static_cast<std::size_t>(bindingIndex())];
-  skeletonNode_ = skin.palette[i].toMap().value("nodeId").toString();
+  if (document_->referenceSkeleton()) {
+    skeletonNode_ = QStringLiteral("bone/%1").arg(i);
+  } else {
+    const auto &skin = document_->meshes[static_cast<std::size_t>(mesh_)]
+                           .skins[static_cast<std::size_t>(bindingIndex())];
+    skeletonNode_ = skin.palette[i].toMap().value("nodeId").toString();
+  }
   skeletonJoint_ = i;
   selectedNode_ = highlightedNode_ = skeletonNode_;
   rebuild();
@@ -3493,8 +3570,8 @@ QVariantMap ModelSession::skeletonSelection() const {
 }
 void ModelSession::clearSkeletonSelection() {
   if (skeletonNode_.isEmpty()) return;
-  if (selectedNode_ == skeletonNode_ && selectedMesh())
-    selectedNode_ = selectedMesh()->nodeId;
+  if (selectedNode_ == skeletonNode_)
+    selectedNode_ = selectedMesh() ? selectedMesh()->nodeId : QString{};
   highlightedNode_.clear();
   skeletonNode_.clear();
   skeletonJoint_ = -1;
@@ -3538,7 +3615,7 @@ void ModelSession::setSkeletonOverlay(bool enabled) {
   rebuild(false);
 }
 void ModelSession::setMode(int i) {
-  if (i < 0 || i > 3 || mode_ == i)
+  if (i < 0 || i > 3 || mode_ == i || (document_ && document_->referenceSkeleton() && i != 0))
     return;
   mode_ = i;
   skeletonOverlay_ = false;

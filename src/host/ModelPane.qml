@@ -14,7 +14,9 @@ Rectangle {
     readonly property bool inlineHeader: !!headerSlot && width >= toolsWidth + 230
     signal inspectSection(string section)
     signal contextRequested(Item anchor, point position)
-    property string section: "model"
+    readonly property bool referenceSkeleton: session.info.referenceSkeleton === true
+    property string section: referenceSkeleton ? "skeleton" : "model"
+    onReferenceSkeletonChanged: section = referenceSkeleton ? "skeleton" : "model"
     function selectSection(key, mode) {
         if (key !== "model") session.cameraView = false
         section = key
@@ -106,6 +108,7 @@ Rectangle {
                                     required property var modelData
                                     readonly property string sectionKey: modelData[0]
                                     objectName: ["model","uv","weights","lod"].includes(sectionKey) ? "modelModeTab"+modelData[1] : "modelSection_"+sectionKey
+                                    visible: !root.referenceSkeleton || sectionKey === "skeleton"
                                     text: modelData[2]; height: 26; padding: 4; implicitWidth: implicitContentWidth + 14
                                     checked: modelData[1] === root.session.mode && (modelData[1] !== 0 || root.section === sectionKey || (sectionKey==="model" && ["uv","weights","lod"].includes(root.section)))
                                     enabled: sectionKey === "model" || (!root.session.info.cameraOnly &&
@@ -205,11 +208,16 @@ Rectangle {
             }
             Label {
                 anchors.left: parent.left; anchors.top: parent.top; anchors.margins: 8
+                objectName: "modelViewportNotice"
                 visible: text.length > 0 && !root.session.busy
+                width: Math.min(implicitWidth, Math.max(0, parent.width - 16))
+                wrapMode: Text.Wrap
                 color: Theme.text
                 padding: 4
                 background: Rectangle { color: Theme.panel; radius: Theme.radius }
-                text: [
+                text: root.referenceSkeleton
+                    ? Theme.t("参考骨架 · 骨骼数：%1 · 不含网格", "Reference pose · Bones: %1 · No mesh", "參考骨架 · 骨骼數：%1 · 不含網格").arg(root.session.info.bones ?? 0)
+                    : [
                     (root.session.directionMask & 1) && !root.session.normalDirectionsAvailable ? Theme.t("无可用法线", "No normal data", "無可用法線") : "",
                     !(root.session.directionMask & 2) ? "" :
                     root.session.tangentSource === "source" ? Theme.t("切线 · 源数据", "Tangents · source", "切線 · 來源資料") :
@@ -289,7 +297,7 @@ Rectangle {
                 anchors.leftMargin: 8; anchors.rightMargin: 8; anchors.bottomMargin: 4; spacing: 4
 
             Rectangle {
-                visible: displayTools.width >= 660
+                visible: !root.referenceSkeleton && displayTools.width >= 660
                 Layout.preferredWidth: shadingOptions.implicitWidth + 6; implicitHeight: 30; radius: 9
                 color: Theme.light ? "#365b788c" : "#494e6476"
                 Row {
@@ -310,7 +318,7 @@ Rectangle {
             }
             Tool {
                 id: modeButton
-                visible: displayTools.width < 660
+                visible: !root.referenceSkeleton && displayTools.width < 660
                 objectName: "modelPreviewMode"
                 Layout.preferredWidth: Theme.controlHeight
                 readonly property var icons: ["display-shaded", "display-checker", "display-vertices", "display-wire", "display-shaded"]
@@ -357,13 +365,13 @@ Rectangle {
             Tool { objectName: "modelGroundGrid"; quiet: true; Layout.preferredWidth: 32; visible: root.session.mode!==1 || !root.narrow || !root.showUV; iconName: "ground-grid"; hint: Theme.t("地面网格", "Ground grid", "地面網格"); checkable: true; checked: root.showGrid; enabled: root.session.available; onToggled: root.showGrid=checked }
             Tool {
                 objectName: "modelNormals"; text: "N"; checked: !!(root.session.directionMask & 1); quiet: true
-                enabled: root.session.available; visible: root.session.mode !== 1 || !root.showUV || !root.narrow
+                enabled: root.session.available; visible: !root.referenceSkeleton && (root.session.mode !== 1 || !root.showUV || !root.narrow)
                 hint: Theme.t("法线方向（蓝色）", "Normal directions (blue)", "法線方向（藍色）")
                 onClicked: root.session.directionMask ^= 1
             }
             Tool {
                 objectName: "modelTangents"; text: "T"; checked: !!(root.session.directionMask & 2); quiet: true
-                enabled: root.session.available; visible: root.session.mode !== 1 || !root.showUV || !root.narrow
+                enabled: root.session.available; visible: !root.referenceSkeleton && (root.session.mode !== 1 || !root.showUV || !root.narrow)
                 hint: Theme.t("切线方向（红色）", "Tangent directions (red)", "切線方向（紅色）")
                 onClicked: root.session.directionMask ^= 2
             }
@@ -372,7 +380,13 @@ Rectangle {
             Tool { objectName: "modelFrameAll"; quiet: true; Layout.preferredWidth: 32; iconName: "frame-all"; hint: Theme.t("显示全部（Home）", "Frame all (Home)", "顯示全部（Home）"); enabled: root.session.available; onClicked: root.fit(false) }
             Tool { objectName: "modelCompareSkeleton"; Layout.minimumWidth: 32; Layout.fillWidth: true; Layout.maximumWidth: implicitWidth; visible: root.session.hasComparableSkeleton && !root.session.compareBusy; iconName: "weights"; quiet: true; hint: Theme.t("与另一 FBX / glTF 比较骨架层级", "Compare the skeleton hierarchy with another FBX / glTF", "與另一 FBX / glTF 比較骨架層級"); enabled: root.session.available && !root.session.busy; onClicked: compareDialog.present(); Accessible.name: hint }
                 Item { Layout.fillWidth: true }
-                Label { visible: !root.narrow; text: root.triangleText; color: Theme.muted }
+                Label {
+                    visible: !root.narrow
+                    text: root.referenceSkeleton
+                        ? Theme.t("骨骼局部轴 · X 红 / Y 绿 / Z 蓝", "Bone axes · X red / Y green / Z blue", "骨骼局部軸 · X 紅 / Y 綠 / Z 藍")
+                        : root.triangleText
+                    color: Theme.muted
+                }
             }
             AnimationBar {
                 id: animationBarHost

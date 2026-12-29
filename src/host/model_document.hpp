@@ -181,9 +181,13 @@ struct ModelDocument {
   // evaluator wired yet.
   std::function<std::vector<formaview::Matrix4>(std::size_t, double)>
       localAt;
-  // Verified PSK reference locals (matrix form) when a pairing supplies
-  // them; enables the Reference Pose base.
+  // Verified PSK reference locals, paired or standalone. A standalone
+  // reference pose has bind worlds but no animation clock or mesh palette.
   std::vector<formaview::Matrix4> referenceLocals;
+  std::vector<formaview::Matrix4> referenceWorlds;
+  [[nodiscard]] bool referenceSkeleton() const {
+    return skeletonOnly && !referenceWorlds.empty();
+  }
   // External FBX animation drive channel (attached at runtime, session
   // only): the target keeps its own meshes/materials/skeleton/skins; the
   // external source only contributes evaluated local poses for MAPPED

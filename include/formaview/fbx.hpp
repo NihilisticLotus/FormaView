@@ -89,11 +89,17 @@ public:
   [[nodiscard]] transform::Evidence transform_evidence(std::stop_token stop = {}) const;
   [[nodiscard]] MatrixPose evaluate(std::size_t clip, double seconds,
                                     std::stop_token stop = {}) const;
+  // Sample the active stack's node transforms without cloning all other
+  // animation stacks. Complex inheritance and cameras use full evaluation.
+  [[nodiscard]] MatrixPose evaluate_preview(std::size_t clip, double seconds,
+                                            std::stop_token stop = {}) const;
 
 private:
   struct Impl;
   static FbxDocument read_impl(const std::filesystem::path &,
                                const ReadOptions &, bool obj);
+  MatrixPose evaluate_impl(std::size_t clip, double seconds, std::stop_token stop,
+                           bool preview) const;
   explicit FbxDocument(std::shared_ptr<Impl> impl);
   std::shared_ptr<Impl> impl_;
 };

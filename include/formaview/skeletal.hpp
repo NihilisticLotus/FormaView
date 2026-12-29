@@ -112,7 +112,7 @@ struct ActorAsset {
     std::vector<std::byte> source_bytes; // Retains unsupported chunk payloads, names and padding verbatim.
     std::vector<Chunk> chunks;
     std::vector<Bone> bones;
-    std::optional<Mesh> mesh;
+    std::optional<Mesh> mesh; // Absent for PSA and standalone ACTRHEAD + REFSKELT reference skeletons.
     std::vector<Sequence> sequences;
     std::vector<Key> keys;
     std::vector<ScaleKey> scale_keys;

@@ -64,9 +64,8 @@ ModelSkeleton::Prepared ModelSkeleton::prepare(const ModelDocument *document,
   if (!document)
     return prepared;
   if (document->skeletonOnly) {
-    // Animation documents (standalone PSA, animation-only FBX) expose the
-    // bone hierarchy directly. Raw unpaired records keep their verbatim
-    // order; the document warnings already mark the hierarchy unverified.
+    // Animation and reference-only documents expose the bone hierarchy
+    // directly, without inventing a skin palette.
     QHash<QString, int> duplicates;
     for (const auto &name : document->boneNames)
       ++duplicates[name];
@@ -85,12 +84,16 @@ ModelSkeleton::Prepared ModelSkeleton::prepare(const ModelDocument *document,
       item->setData(false, InPalette);
       item->setData(QVariant::fromValue(qulonglong{0}), InfluencePoints);
       const auto parent = document->boneParents[static_cast<std::size_t>(i)];
-      prepared.details.insert(
-          id, QVariantMap{{"id", id},
-                          {"name", document->boneNames[static_cast<std::size_t>(i)]},
-                          {"boneIndex", i},
-                          {"parentIndex", parent},
-                          {"inPalette", false}});
+      auto detail = document->referenceSkeleton() ? document->nodeById.value(id) : QVariantMap{};
+      detail.insert("id", id);
+      detail.insert("label", label);
+      detail.insert("name", document->boneNames[i]);
+      detail.insert("boneIndex", i);
+      detail.insert("parentIndex", parent);
+      if (parent >= 0 && parent < document->boneNames.size())
+        detail.insert("parentName", document->boneNames[parent]);
+      detail.insert("inPalette", false);
+      prepared.details.insert(id, detail);
       items.insert(id, item.get());
       owners[id] = std::move(item);
     }

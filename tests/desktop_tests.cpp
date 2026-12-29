@@ -3649,6 +3649,163 @@ private slots:
     QTRY_VERIFY(std::abs(brand->mapToItem(rail, {0, 0}).x()-20) < .01);
     evidence_["icon_alignment"] = "narrow rail centred; list icons centred in both densities; offscreen scaling is not native DPI acceptance";
   }
+  void modelReferenceSkeletonPreview() {
+#ifdef FORMAVIEW_MODEL_UI
+    QTemporaryDir dir(root_ + "/reference-skeleton-XXXXXX");
+    QVERIFY(dir.isValid());
+    const auto originalSize = window_->size();
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); window_->resize(originalSize); });
+    window_->resize(1420, 860);
+    auto *session = qobject_cast<ModelSession *>(desktop_->model());
+    QVERIFY(session);
+    const auto writeRig = [&](const QString &path, int count) {
+      QFile file(path);
+      if (!file.open(QIODevice::WriteOnly)) return false;
+      QDataStream out(&file);
+      out.setByteOrder(QDataStream::LittleEndian);
+      out.setFloatingPointPrecision(QDataStream::SinglePrecision);
+      const auto name = [&](QByteArray value, int width) {
+        value.resize(width, '\0');
+        out.writeRawData(value.constData(), width);
+      };
+      name("ACTRHEAD", 20);
+      out << qint32(1999801) << qint32(0) << qint32(0);
+      name("REFSKELT", 20);
+      out << qint32(1999801) << qint32(120) << qint32(count);
+      for (int i = 0; i < count; ++i) {
+        name(i ? "Child" : "Root", 64);
+        out << qint32(0) << qint32(i ? 0 : count - 1) << qint32(i - 1)
+            << 0.f << -0.f << 0.f << -1.f << (i ? 3.f : 0.f) << 0.f << 0.f
+            << 0.f << 0.f << 0.f << 0.f;
+      }
+      return out.status() == QDataStream::Ok && file.size() == 64 + count * 120;
+    };
+    const auto open = [&](const QString &path) {
+      desktop_->openPath(path);
+      return QTest::qWaitFor([&] {
+        return session->path() == path && !session->busy() && !session->preparing() &&
+               (!session->error().isEmpty() || !session->frameError().isEmpty() ||
+                (modelPanelsReady() && session->frame() && !session->frame()->vertices.empty()));
+      }, 30000) && session->inspectable();
+    };
+    auto path = QDir::fromNativeSeparators(qEnvironmentVariable("FORMAVIEW_REVIEW_REFERENCE_PSKX"));
+    if (path.isEmpty()) {
+      path = dir.filePath("Reference.pskx");
+      QVERIFY(writeRig(path, 1));
+    }
+    session->skeleton()->setWeightedOnly(true);
+    session->skeleton()->setSearchText("no-match");
+    QVERIFY2(open(path), qPrintable(session->error() + session->frameError()));
+    QCOMPARE(session->bones().size(), 1);
+    QCOMPARE(session->skeleton()->rowCount(), 1);
+    QVERIFY(session->info().value("referenceSkeleton").toBool());
+    QVERIFY(!session->info().contains("clipFps"));
+    QVERIFY(!session->animated() && !session->canPlayAnimation() && session->meshes().isEmpty());
+    const auto frame = session->frame();
+    QVERIFY(frame->lines && frame->hasDisplayBounds && frame->worlds.size() == 1);
+    QVERIFY(frame->displayHigh != frame->displayLow && frame->sourceTriangles == 0 && frame->clip == -1);
+    for (const auto &v : frame->vertices)
+      QVERIFY(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z));
+    const auto selection = session->skeletonSelection();
+    QCOMPARE(selection["name"].toString(), session->bones().first());
+    QCOMPARE(selection["world"].toList().size(), 16);
+    QCOMPARE(selection["local"].toList().size(), 16);
+    QVERIFY(!selection["inPalette"].toBool());
+    QTRY_VERIFY(item("modelViewportNotice") && item("modelBoneTree") && item("modelSection_skeleton"));
+    QVERIFY(!item("modelBoneHeat") && !item("modelModeTab1") && !item("modelNormals"));
+    QVERIFY(!item("modelAnimationBarHost") && !item("modelInspectorTab2"));
+    session->setMode(2);
+    QCOMPARE(session->mode(), 0);
+    QSignalSpy presented(window_, &QQuickWindow::frameSwapped);
+    window_->update();
+    QTRY_VERIFY(!presented.isEmpty());
+    QVERIFY(window_->grabWindow().save(root_ + "/model-reference-pose.png"));
+    session->clearSkeletonSelection();
+    QVERIFY(session->skeletonSelection().isEmpty());
+    session->selectSkeletonIndex(session->skeleton()->index(0, 0));
+    QCOMPARE(session->skeletonSelection()["name"], selection["name"]);
+
+    const auto pair = dir.filePath("TwoBones.PSK");
+    QVERIFY(writeRig(pair, 2));
+    QVERIFY2(open(pair), qPrintable(session->error() + session->frameError()));
+    QCOMPARE(session->frame()->worlds.size(), 2U);
+    const auto child = session->skeleton()->index(0, 0, session->skeleton()->index(0, 0));
+    QVERIFY(child.isValid());
+    session->selectSkeletonIndex(child);
+    QTRY_VERIFY(session->inspectable() && session->renderedStateCurrent());
+    QCOMPARE(session->skeletonSelection()["name"].toString(), "Child");
+    QCOMPARE(session->skeletonSelection()["parentName"].toString(), "Root");
+    QCOMPARE(session->frame()->worlds[1][3], 3.);
+    QFile mesh(dir.filePath("Triangle.obj"));
+    QVERIFY(mesh.open(QIODevice::WriteOnly));
+    QVERIFY(mesh.write("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n") > 0);
+    mesh.close();
+    QVERIFY2(open(mesh.fileName()), qPrintable(session->error() + session->frameError()));
+    QTRY_VERIFY(item("modelModeTab1") && item("modelInspectorTab0") && !item("modelViewportNotice"));
+    QVERIFY(!session->meshes().isEmpty() && session->skeletonSelection().isEmpty());
+#else
+    QSKIP("Model UI is disabled");
+#endif
+  }
+  void modelFbxStackPlayback() {
+#ifdef FORMAVIEW_MODEL_UI
+    const auto path = requireFixture("FORMAVIEW_REVIEW_MULTI_FBX", true);
+    if (path.isEmpty()) QSKIP("Requires a multi-stack FBX with playable first, middle and last takes");
+    auto *session = qobject_cast<ModelSession *>(desktop_->model());
+    QVERIFY(session);
+    const auto originalSize = window_->size();
+    const auto restore = qScopeGuard([&] { desktop_->clearAsset(); window_->resize(originalSize); });
+    window_->resize(1500, 900);
+    QElapsedTimer clock;
+    clock.start();
+    desktop_->openPath(path);
+    QVERIFY2(QTest::qWaitFor([&] {
+      return session->path() == path && !session->busy() &&
+             (!session->error().isEmpty() || !session->frameError().isEmpty() ||
+              (modelPanelsReady() && session->inspectable() && session->frame()));
+    }, 90000), "Opening multi-stack FBX timed out");
+    QVERIFY2(session->inspectable(), qPrintable(session->error() + session->frameError()));
+    const int count = static_cast<int>(session->clips().size());
+    qInfo() << "FBX preview:" << count << "clips, first frame in" << clock.elapsed() << "ms";
+    QVERIFY(count >= 2 && session->hasPlayableAnimation());
+    QTRY_VERIFY(item("modelAnimationBarHost") && item("animClip"));
+    QPointer<ModelView> view = window_->findChild<ModelView *>("modelViewport");
+    QVERIFY(view && view->isVisible());
+    for (int clip : {0, count / 2, count - 1}) {
+      QVERIFY(QMetaObject::invokeMethod(item("animClip"), "activated", Q_ARG(int, clip)));
+      QTRY_COMPARE(session->clipIndex(), clip);
+      QVERIFY(session->canPlayAnimation() && !session->playing());
+      const auto info = session->clipInfo();
+      QTRY_COMPARE(item("animClip")->property("currentText").toString(), info["name"].toString());
+      const auto prefix = item("animClip")->property("sharedPrefix").toString();
+      QCOMPARE(prefix + item("animClip")->property("displayText").toString(), info["name"].toString());
+      const auto start = info["start"].toDouble();
+      const auto end = info["end"].toDouble();
+      const auto mid = (start + end) * .5;
+      session->seek(mid);
+      QTRY_VERIFY_WITH_TIMEOUT(session->frame() && session->frame()->clip == clip &&
+                               std::abs(session->frame()->seconds - mid) < 1e-6, 15000);
+      QVERIFY(session->frameError().isEmpty());
+      QVERIFY(view);
+      view->fit(); // Frame the sampled pose, including clips with large root motion.
+      QSignalSpy presented(window_, &QQuickWindow::frameSwapped);
+      window_->update();
+      QTRY_VERIFY(!presented.isEmpty());
+      QVERIFY(window_->grabWindow().save(root_ + QString("/model-stack-%1.png").arg(clip)));
+      session->seek(end);
+      QTRY_VERIFY_WITH_TIMEOUT(session->frame() && std::abs(session->frame()->seconds - end) < 1e-6, 15000);
+    }
+    session->setClipIndex(0);
+    session->setLoop(true);
+    session->togglePlay();
+    QTRY_VERIFY_WITH_TIMEOUT(session->playing() && session->frame() && session->frame()->clip == 0 &&
+                             session->frame()->seconds > session->clipInfo()["start"].toDouble(), 10000);
+    session->togglePlay();
+    QVERIFY(session->frameError().isEmpty());
+#else
+    QSKIP("Model UI is disabled");
+#endif
+  }
   void modelAnimationCapability() {
 #ifdef FORMAVIEW_MODEL_UI
     ModelAnimationClip valid;

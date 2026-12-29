@@ -8,6 +8,7 @@ ColumnLayout {
     id: root
     required property var session
     function showBindingDetails(open) { advanced.checked = open }
+    readonly property bool referenceSkeleton: session.info.referenceSkeleton === true
     readonly property var selected: session.skeletonSelection
     readonly property string selectionKey: (selected.id || "") + ":" + (selected.boneIndex ?? -1)
     onSelectionKeyChanged: revealTimer.restart()
@@ -42,6 +43,7 @@ ColumnLayout {
         objectName: "modelBoneSearch"
         Layout.fillWidth: true
         placeholderText: Theme.t("搜索骨骼名称", "Search bone names", "搜尋骨骼名稱")
+        text: root.session.skeleton.searchText
         onTextEdited: root.session.skeleton.searchText=text
         Accessible.name: placeholderText
     }
@@ -49,12 +51,14 @@ ColumnLayout {
         Layout.fillWidth: true
         Choice {
             objectName: "modelBoneFilter"
+            visible: !root.referenceSkeleton
             Layout.fillWidth: true
             model: [Theme.t("全部骨骼", "All bones", "全部骨骼"), Theme.t("仅有权重", "Weighted only", "僅有權重")]
             currentIndex: root.session.skeleton.weightedOnly ? 1 : 0
             onActivated: root.session.skeleton.weightedOnly=currentIndex===1
             Accessible.name: Theme.t("骨骼筛选", "Bone filter", "骨骼篩選")
         }
+        Item { Layout.fillWidth: true; visible: root.referenceSkeleton }
         Tool { objectName: "modelBoneLocate"; iconName: "focus"; hint: Theme.t("定位选中骨骼", "Locate selected bone", "定位選取骨骼"); enabled: !!root.selected.id; onClicked: tree.reveal(true) }
         Tool { objectName: "modelBoneCollapse"; iconName: "collapse"; hint: Theme.t("全部折叠", "Collapse all", "全部摺疊"); onClicked: tree.collapseRecursively() }
     }
@@ -117,14 +121,26 @@ ColumnLayout {
         Label {
             anchors.centerIn: parent; width: parent.width; horizontalAlignment: Text.AlignHCenter
             visible: tree.rows===0; wrapMode: Text.Wrap; color: Theme.muted
-            text: root.session.bindingIndex<0 ? Theme.t("当前网格没有已选蒙皮绑定", "No skin binding selected for this mesh", "目前網格沒有已選蒙皮綁定") : Theme.t("没有匹配的骨骼", "No matching bones", "沒有符合的骨骼")
+            text: !root.referenceSkeleton && root.session.bindingIndex<0 ? Theme.t("当前网格没有已选蒙皮绑定", "No skin binding selected for this mesh", "目前網格沒有已選蒙皮綁定") : Theme.t("没有匹配的骨骼", "No matching bones", "沒有符合的骨骼")
         }
     }
     Label { Layout.fillWidth: true; text: root.selected.label || "—"; textFormat: Text.PlainText; elide: Text.ElideMiddle; color: Theme.text; font.bold: true }
-    Readout { Layout.fillWidth: true; label: Theme.t("父级", "Parent", "父層"); value: root.selected.parentName || "—" }
-    Readout { Layout.fillWidth: true; label: Theme.t("影响源点", "Affected source points", "影響來源點"); value: root.selected.inPalette ? String(root.selected.points ?? 0) : "—" }
+    Readout {
+        Layout.fillWidth: true
+        label: Theme.t("父级", "Parent", "父層")
+        value: root.referenceSkeleton && root.selected.parentIndex === -1
+            ? Theme.t("根骨骼", "Root bone", "根骨骼") : root.selected.parentName || "—"
+    }
+    Readout {
+        Layout.fillWidth: true
+        visible: root.referenceSkeleton
+        label: Theme.t("局部位置 XYZ", "Local position XYZ", "局部位置 XYZ")
+        value: (root.selected.rawTranslation || []).join(", ") || "—"
+    }
+    Readout { Layout.fillWidth: true; visible: !root.referenceSkeleton; label: Theme.t("影响源点", "Affected source points", "影響來源點"); value: root.selected.inPalette ? String(root.selected.points ?? 0) : "—" }
     Tool {
         objectName: "modelBoneHeat"
+        visible: !root.referenceSkeleton
         Layout.fillWidth: true
         checkable: true
         checked: root.session.mode===2
@@ -139,7 +155,7 @@ ColumnLayout {
     Label {
         objectName: "modelBoneHeatFeedback"
         Layout.fillWidth: true
-        visible: !root.selected.inPalette || !(root.selected.points > 0)
+        visible: !root.referenceSkeleton && (!root.selected.inPalette || !(root.selected.points > 0))
         wrapMode: Text.Wrap
         color: Theme.muted
         text: !root.selected.inPalette
